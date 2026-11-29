@@ -938,8 +938,8 @@ func (r *Inputer) handleRemoteRoomUpgrade(ctx context.Context, event gomatrixser
 // the time, so that it can be sent in the output event to downstream
 // components.
 //
-// For partial state rooms (MSC3706 faster joins), the auth checking uses
-// state resolution between the local partial state and the event's auth
+// For partial state rooms (MSC3706 faster joins) and incomplete snapshots, the
+// auth checking fills the gaps in the local state with the event's auth
 // events. This ensures bans and other restrictions are enforced even when
 // we don't have complete room state.
 //
@@ -955,6 +955,9 @@ func (r *Inputer) processStateBefore(
 	event := input.Event.PDU
 	isCreateEvent := event.Type() == spec.MRoomCreate && event.StateKeyEquals("")
 	var stateBeforeEvent []gomatrixserverlib.PDU
+	// stateIncomplete is set when the stored snapshots may omit entries, as
+	// they can in a room that has left partial state.
+	stateIncomplete := false
 	switch {
 	case isCreateEvent:
 		// There's no state before a create event so there is nothing
@@ -1012,6 +1015,7 @@ func (r *Inputer) processStateBefore(
 		if err = r.Queryer.QueryStateAfterEvents(ctx, stateBeforeReq, stateBeforeRes); err != nil {
 			return "", nil, fmt.Errorf("r.Queryer.QueryStateAfterEvents: %w", err)
 		}
+		stateIncomplete = stateBeforeRes.StateIncomplete
 		switch {
 		case !stateBeforeRes.RoomExists:
 			rejectionErr = fmt.Errorf("room %q does not exist", event.RoomID().String())
@@ -1030,17 +1034,18 @@ func (r *Inputer) processStateBefore(
 	// the supplied state in the input request, or from the prev events.
 	// Check whether the event is allowed or not.
 	//
-	// For partial state rooms (MSC3706), the state before the event lacks most
-	// members, so complete it with the auth events the event cites, where it has no
-	// entry of its own. Its own entries stand, so that a ban or a leave still applies.
+	// For partial state rooms (MSC3706), and rooms whose stored snapshots are
+	// marked incomplete, the state before the event may lack members, so
+	// complete it with the auth events the event cites, where it has no entry of
+	// its own. Its own entries stand, so that a ban or a leave still applies.
 	stateForAuth := stateBeforeEvent
 	var authEventPDUs []gomatrixserverlib.PDU
-	if isPartialState {
+	if isPartialState || stateIncomplete {
 		if authEventIDs := event.AuthEventIDs(); len(authEventIDs) > 0 {
 			authStateEvents, authErr := r.DB.EventsFromIDs(ctx, roomInfo, authEventIDs)
 			if authErr != nil {
 				// Without the auth events, use the local state only.
-				logrus.WithError(authErr).WithField("event_id", event.EventID()).Debug("Could not load the auth events of an event in a partial state room")
+				logrus.WithError(authErr).WithField("event_id", event.EventID()).Debug("Could not load the auth events of an event whose prior state may be incomplete")
 			} else {
 				authEventPDUs = make([]gomatrixserverlib.PDU, 0, len(authStateEvents))
 				for _, authEvent := range authStateEvents {
