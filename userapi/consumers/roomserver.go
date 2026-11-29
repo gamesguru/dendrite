@@ -746,34 +746,40 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 		for _, prev := range response.Events {
 			predecessors[prev.EventID()] = prev
 		}
+		unresolvedAncestry := false
 		for _, prevID := range prevIDs {
 			prevDepth, ok := effectiveDepths[prevID]
 			if !ok {
 				prev, found := predecessors[prevID]
 				if !found {
-					return 0, fmt.Errorf("%w: %s", errNotificationPredecessorUnresolved, prevID)
+					unresolvedAncestry = true
+					continue
 				}
 				prevDepth, err = s.effectiveNotificationDepth(ctx, prev, effectiveDepths, make(map[string]bool), &work)
 				if err != nil {
 					if errors.Is(err, errNotificationPredecessorUnresolved) {
-						// A missing event in an older part of the DAG cannot be
-						// recovered by retrying this consumer forever. Use the
-						// event's declared depth as a floor and avoid persisting any
-						// partially recovered ancestor depths as checkpoints.
-						return depth.LiftAbovePrevEvents(event.Depth(), maxPrev), nil
+						unresolvedAncestry = true
+						continue
 					}
 					if checkpointErr := storeNewCheckpoints(); checkpointErr != nil {
 						return 0, fmt.Errorf("store notification depth checkpoints: %w", checkpointErr)
 					}
 					return 0, fmt.Errorf("resolve effective notification depth for predecessor %s: %w", prevID, err)
 				}
-				if checkpointErr := storeNewCheckpoints(); checkpointErr != nil {
-					return 0, fmt.Errorf("store notification depth checkpoints: %w", checkpointErr)
-				}
 			}
 			if prevDepth > maxPrev {
 				maxPrev = prevDepth
 			}
+		}
+		if unresolvedAncestry {
+			// A missing event in an older part of the DAG cannot be recovered
+			// by retrying this consumer forever. Use the event's declared depth
+			// as a floor above every direct predecessor depth that was resolved,
+			// without persisting partially recovered ancestor checkpoints.
+			return depth.LiftAbovePrevEvents(event.Depth(), maxPrev), nil
+		}
+		if checkpointErr := storeNewCheckpoints(); checkpointErr != nil {
+			return 0, fmt.Errorf("store notification depth checkpoints: %w", checkpointErr)
 		}
 	}
 	return depth.LiftAbovePrevEvents(event.Depth(), maxPrev), nil

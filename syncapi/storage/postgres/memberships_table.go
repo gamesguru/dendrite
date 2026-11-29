@@ -154,11 +154,11 @@ const selectMembersSQL = `
 	SELECT event_id FROM (
 		SELECT DISTINCT ON (m.room_id, m.user_id) m.room_id, m.user_id, m.event_id, m.membership FROM syncapi_memberships m
 		WHERE m.room_id = $1 AND (($2 = 9223372036854775807 AND
-			m.stream_pos <= $3)
+			(m.stream_pos <= $3 OR EXISTS (SELECT 1 FROM syncapi_membership_history h WHERE h.room_id = m.room_id AND h.user_id = m.user_id AND h.event_id = m.event_id AND h.stream_pos <= $3)))
 			OR ($2 <> 9223372036854775807 AND
 				((m.topological_pos = 0 AND m.stream_pos <= $3)
 				OR (m.topological_pos > 0 AND
-					(m.topological_pos < $2 OR (m.topological_pos = $2 AND m.stream_pos <= $3))))))
+					(m.topological_pos < $2 OR (m.topological_pos = $2 AND (m.stream_pos <= $3 OR EXISTS (SELECT 1 FROM syncapi_membership_history h WHERE h.room_id = m.room_id AND h.user_id = m.user_id AND h.event_id = m.event_id AND h.stream_pos <= $3)))))))
 		ORDER BY m.room_id, m.user_id, m.stream_pos DESC, ` + isCurrentMemberEventSQL + ` DESC
 	) t
 	WHERE ($4::text IS NULL OR t.membership = $4)

@@ -517,7 +517,7 @@ func TestSelectMembershipsKeepsHistoricalJoinAfterResync(t *testing.T) {
 		for len(r.Events()) < 19 {
 			r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "before join"})
 		}
-		bobJoin := r.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		bobJoin := r.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID), test.WithDepth(100))
 		positions := MustWriteEvents(t, db, r.Events())
 		require.Equal(t, types.StreamPosition(20), positions[len(positions)-1])
 
@@ -525,13 +525,24 @@ func TestSelectMembershipsKeepsHistoricalJoinAfterResync(t *testing.T) {
 		laterEvent := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "after join"})
 		laterPos := MustWriteEvents(t, db, []*rstypes.HeaderedEvent{laterEvent})[0]
 		require.Greater(t, laterPos, types.StreamPosition(20))
-		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin})
+		depthAndStreamToken := types.TopologyToken{Depth: 100, PDUPosition: 20}
+		streamOnlyToken := types.TopologyToken{Depth: math.MaxInt64, PDUPosition: 20}
+		beforeDepthAndStream, err := db.SelectMemberships(ctx, r.ID, depthAndStreamToken, nil, nil)
+		require.NoError(t, err)
+		require.Contains(t, beforeDepthAndStream, bobJoin.EventID())
+		beforeStreamOnly, err := db.SelectMemberships(ctx, r.ID, streamOnlyToken, nil, nil)
+		require.NoError(t, err)
+		require.Contains(t, beforeStreamOnly, bobJoin.EventID())
+
+		_, err = db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin})
 		require.NoError(t, err)
 
-		got, err := db.SelectMemberships(ctx, r.ID,
-			types.TopologyToken{Depth: 150, PDUPosition: 20}, nil, nil)
+		afterDepthAndStream, err := db.SelectMemberships(ctx, r.ID, depthAndStreamToken, nil, nil)
 		require.NoError(t, err)
-		require.Contains(t, got, bobJoin.EventID(), "resync must not erase the join's historical topology")
+		require.Equal(t, beforeDepthAndStream, afterDepthAndStream, "resync must not erase the join at the exact historical topology and stream token")
+		afterStreamOnly, err := db.SelectMemberships(ctx, r.ID, streamOnlyToken, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, beforeStreamOnly, afterStreamOnly, "resync must not erase the join at its historical stream token")
 	})
 }
 
