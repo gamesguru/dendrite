@@ -94,8 +94,8 @@ const selectMembershipSnapshotsForUserSQLite = `
 
 const updateMembershipForgottenSQLite = `
 	UPDATE syncapi_sliding_sync_membership_snapshots
-	SET forgotten = $3
-	WHERE room_id = $1 AND user_id = $2
+	SET forgotten = ?3
+	WHERE room_id = ?1 AND user_id = ?2
 `
 
 const deleteMembershipSnapshotSQLite = `
