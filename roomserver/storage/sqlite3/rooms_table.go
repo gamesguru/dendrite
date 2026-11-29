@@ -73,7 +73,10 @@ const selectResyncStateNIDSQL = "" +
 	"SELECT resync_state_nid FROM roomserver_rooms WHERE room_nid = $1"
 
 const updateResyncStateNIDSQL = "" +
-	"UPDATE roomserver_rooms SET resync_state_nid = $2 WHERE room_nid = $1"
+	// SQLite treats $1/$2 as named parameters and assigns their bind indexes
+	// by order of appearance. Use explicit numbered parameters so the Go
+	// argument order (roomNID, resyncStateNID) is preserved.
+	"UPDATE roomserver_rooms SET resync_state_nid = ?2 WHERE room_nid = ?1"
 
 const selectStateSnapshotsIncompleteSQL = "" +
 	"SELECT state_snapshots_incomplete FROM roomserver_rooms WHERE room_nid = $1"
