@@ -161,12 +161,12 @@
 {"Action":"pass","Test":"TestFederatedEventRelationships"}
 {"Action":"pass","Test":"TestFederationBackfillAheadOfStaleCursor"}
 {"Action":"pass","Test":"TestFederationBackfilledHistoryReachableFromPrevBatch"}
-{"Action":"pass","Test":"TestFederationBackwardMessagesDoesNotReportStartWhileGapOpen"}
+{"Action":"fail","Test":"TestFederationBackwardMessagesDoesNotReportStartWhileGapOpen"}
 {"Action":"pass","Test":"TestFederationBackwardMessagesReturnsEveryEventOnce"}
 {"Action":"pass","Test":"TestFederationForwardGapWithManyOpenGapsStaysBounded"}
 {"Action":"pass","Test":"TestFederationForwardMessagesDoesNotRepeatFailedGap"}
 {"Action":"pass","Test":"TestFederationForwardMessagesFillsGapBehindWedgedOne"}
-{"Action":"fail","Test":"TestFederationJoinedRoomFillsPartitionHoleBehindWedgedGap"}
+{"Action":"pass","Test":"TestFederationJoinedRoomFillsPartitionHoleBehindWedgedGap"}
 {"Action":"pass","Test":"TestFederationKeyUploadQuery"}
 {"Action":"pass","Test":"TestFederationKeyUploadQuery/Can_claim_remote_one_time_key_using_POST"}
 {"Action":"pass","Test":"TestFederationKeyUploadQuery/Can_query_remote_device_keys_using_POST"}
@@ -360,8 +360,8 @@
 {"Action":"pass","Test":"TestLeftRoomFixture/Can_get_rooms/{roomId}/messages_for_a_departed_room"}
 {"Action":"pass","Test":"TestLeftRoomFixture/Can_get_rooms/{roomId}/state_for_a_departed_room"}
 {"Action":"pass","Test":"TestLeftRoomFixture/Getting_messages_going_forward_is_limited_for_a_departed_room"}
-{"Action":"fail","Test":"TestLinkProxy"}
-{"Action":"fail","Test":"TestLinkProxy/BlockedLinkFailsFastAndHealsOnRelease"}
+{"Action":"pass","Test":"TestLinkProxy"}
+{"Action":"pass","Test":"TestLinkProxy/BlockedLinkFailsFastAndHealsOnRelease"}
 {"Action":"pass","Test":"TestLinkProxy/TrafficFlowsThroughProxy"}
 {"Action":"pass","Test":"TestLocalJpegThumbnail"}
 {"Action":"pass","Test":"TestLocalJpegThumbnail/test_/_matrix/client/v1/media_endpoint"}

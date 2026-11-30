@@ -131,13 +131,15 @@ const selectEventRejectedSQL = "" +
 
 const selectRoomsWithEventTypeNIDSQL = `SELECT DISTINCT room_nid FROM roomserver_events WHERE event_type_nid = $1`
 
-// selectEventIDsInRoomSQL returns the room's event set with resolved state.
-// Outliers have no state snapshot and rejected events are not part of the
-// reconciled set, so both are excluded. A state-less backfill entry is also
-// excluded until it gains state.
+// selectEventIDsInRoomSQL returns the room's reconcilable event set. Rejected
+// events are excluded. Outliers and events whose state snapshot has not been
+// computed yet are included: a join stores the room's state and auth chain as
+// outliers, and those events are part of the room even though they are not
+// timeline entries yet. Omitting them made a freshly joined server look almost
+// empty to MSC4521, so the cluster never agreed on a digest.
 const selectEventIDsInRoomSQL = "" +
 	"SELECT event_id FROM roomserver_events" +
-	" WHERE room_nid = $1 AND is_rejected = 0 AND state_snapshot_nid != 0" +
+	" WHERE room_nid = $1 AND is_rejected = 0" +
 	" ORDER BY event_nid"
 
 type eventStatements struct {

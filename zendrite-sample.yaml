@@ -404,6 +404,10 @@ federation_api:
   # unsupported. Default false.
   msc4521_enabled: false
 
+  # How often every federated room is queued for outbound MSC4521
+  # reconciliation. Rooms with local activity are reconciled sooner.
+  msc4521_catch_up_interval: 10m
+
   # Ask the remote server for the full room state on every join instead of using
   # partial state joins (MSC3706). Joins to large rooms then block until all
   # members are known, so they get slower. Mainly useful for debugging. Default false.

@@ -109,6 +109,9 @@ func main() {
 			// Exercise MSC4521 reconciliation. The rezzy build enables the
 			// endpoints; a non-rezzy build does not register them.
 			cfg.FederationAPI.MSC4521Enabled = true
+			// Complement expects a server which was paused or cut off to catch up
+			// within seconds.
+			cfg.FederationAPI.MSC4521CatchUpInterval = time.Second
 			// Allow allow networks when running in CI, as otherwise connections
 			// to other servers might be blocked when running Complement/Sytest.
 			cfg.FederationAPI.DenyNetworkCIDRs = []string{}

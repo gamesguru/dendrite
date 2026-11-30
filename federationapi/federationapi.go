@@ -157,6 +157,12 @@ func NewUnstartedInternalAPI(
 			processContext, cfg, js, nats, queues,
 			federationDB, rsAPI, fedAPI.DeviceLister(),
 		)
+		if cfg.MSC4521Enabled && reconciliation.Enabled {
+			reconciler := internal.NewMSC4521Reconciler(processContext, zendriteCfg, federationDB, rsAPI, federation)
+			fedAPI.SetMSC4521Reconciler(reconciler)
+			reconciler.Start()
+			rsConsumer.SetRoomObserver(fedAPI.ObserveRoom)
+		}
 		if err := rsConsumer.Start(); err != nil {
 			logrus.WithError(err).Panic("failed to start room server consumer")
 		}
@@ -202,13 +208,6 @@ func NewUnstartedInternalAPI(
 
 		if err := partialStateWorker.Start(); err != nil {
 			logrus.WithError(err).Warn("failed to start partial state worker")
-		}
-
-		if cfg.MSC4521Enabled && reconciliation.Enabled {
-			reconciler := internal.NewMSC4521Reconciler(processContext, zendriteCfg, federationDB, rsAPI, federation)
-			fedAPI.SetMSC4521Reconciler(reconciler)
-			reconciler.Start()
-			rsConsumer.SetRoomObserver(fedAPI.ObserveRoom)
 		}
 	}
 	return fedAPI, start

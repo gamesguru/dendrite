@@ -108,8 +108,8 @@ func NewOutputRoomEventConsumer(
 	}
 }
 
-// SetRoomObserver registers a callback invoked for every room event stored by
-// the consumer. It is used to wake outbound MSC4521 reconciliation.
+// SetRoomObserver registers a callback for the room of each event this server
+// sends, used to wake outbound MSC4521 reconciliation. Call it before Start.
 func (s *OutputRoomEventConsumer) SetRoomObserver(observer func(string)) {
 	s.observeRoom = observer
 }
@@ -196,7 +196,10 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			}).Panicf("roomserver output log: write room event failure")
 		}
 
-		if s.observeRoom != nil {
+		// Only events this server sends are reported. Events received over
+		// federation, including reconciled ones, wait for the catch-up sweep.
+		sendAs := output.NewRoomEvent.SendAsServer
+		if s.observeRoom != nil && sendAs != "" && sendAs != api.DoNotSendToOtherServers {
 			s.observeRoom(ev.RoomID().String())
 		}
 
