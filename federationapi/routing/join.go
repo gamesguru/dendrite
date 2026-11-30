@@ -23,6 +23,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	federationAPI "codefloe.com/pat-s/zendrite/federationapi/api"
+	"codefloe.com/pat-s/zendrite/federationapi/producers"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
@@ -202,6 +203,7 @@ func SendJoin(
 	rsAPI api.FederationRoomserverAPI,
 	fsAPI federationAPI.ClientFederationAPI,
 	keys gomatrixserverlib.JSONVerifier,
+	producer *producers.SyncAPIProducer,
 	roomID spec.RoomID,
 	eventID string,
 ) util.JSONResponse {
@@ -357,6 +359,18 @@ func SendJoin(
 			return util.JSONResponse{
 				Code: http.StatusInternalServerError,
 				JSON: spec.InternalServerError{},
+			}
+		}
+		// The roomserver has accepted the join before this response is sent, but
+		// the sync API projects roomserver output asynchronously. Wait for that
+		// projection so a client that observes the join immediately can read it
+		// through /messages. This is best-effort: the join is already committed,
+		// so a sync API timeout must not turn a successful join into an error.
+		if producer != nil {
+			if err := producer.WaitForEventVisibility(httpReq.Context(), response.JoinEvent.EventID()); err != nil {
+				util.GetLogger(httpReq.Context()).WithError(err).
+					WithField("event_id", response.JoinEvent.EventID()).
+					Warn("send_join: join accepted but not yet visible to the sync API")
 			}
 		}
 	}

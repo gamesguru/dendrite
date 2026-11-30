@@ -444,7 +444,7 @@ func Setup(
 			}
 
 			res := SendJoin(
-				httpReq, request, cfg, rsAPI, fsAPI, keys, *roomID, eventID,
+				httpReq, request, cfg, rsAPI, fsAPI, keys, producer, *roomID, eventID,
 			)
 			// not all responses get wrapped in [code, body]
 			var body any
@@ -486,7 +486,7 @@ func Setup(
 			}
 
 			return SendJoin(
-				httpReq, request, cfg, rsAPI, fsAPI, keys, *roomID, eventID,
+				httpReq, request, cfg, rsAPI, fsAPI, keys, producer, *roomID, eventID,
 			)
 		},
 	)).Methods(http.MethodPut)

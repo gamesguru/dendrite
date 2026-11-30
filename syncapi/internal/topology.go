@@ -38,9 +38,10 @@ func WaitForMembershipInTopology(ctx context.Context, db storage.Database, event
 
 // WaitForTopologyEvent is WaitForMembershipInTopology with the lookup supplied
 // by the caller. The lookup returns sql.ErrNoRows while the event is missing.
-func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(context.Context, string) error) {
+// It reports whether the event was found before the wait ended.
+func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(context.Context, string) error) bool {
 	if eventID == "" {
-		return
+		return false
 	}
 	// Bound the lookups as well as the waits between them, as a lookup can itself
 	// block, for instance on a busy connection pool.
@@ -49,12 +50,16 @@ func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(conte
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if err := lookup(ctx, eventID); !errors.Is(err, sql.ErrNoRows) {
-			return
+		err := lookup(ctx, eventID)
+		if err == nil {
+			return true
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-ticker.C:
 		}
 	}

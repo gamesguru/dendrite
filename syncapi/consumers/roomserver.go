@@ -48,21 +48,24 @@ const largeStateUpdate = 1000
 
 // OutputRoomEventConsumer consumes events that originated in the room server.
 type OutputRoomEventConsumer struct {
-	ctx            context.Context
-	cfg            *config.SyncAPI
-	rsAPI          api.SyncRoomserverAPI
-	jetstream      nats.JetStreamContext
-	durable        string
-	topic          string
-	db             storage.Database
-	pduStream      streams.StreamProvider
-	inviteStream   streams.StreamProvider
-	stickyStream   streams.StreamProvider
-	notifier       *notifier.Notifier
-	fts            fulltext.Indexer
-	asProducer     *producers.AppserviceEventProducer
-	pushProducer   *producers.PushEventProducer
-	metadataQueuer internal.RoomMetadataQueuer
+	ctx             context.Context
+	process         *process.ProcessContext
+	cfg             *config.SyncAPI
+	rsAPI           api.SyncRoomserverAPI
+	jetstream       nats.JetStreamContext
+	nats            *nats.Conn
+	durable         string
+	topic           string
+	visibilityTopic string
+	db              storage.Database
+	pduStream       streams.StreamProvider
+	inviteStream    streams.StreamProvider
+	stickyStream    streams.StreamProvider
+	notifier        *notifier.Notifier
+	fts             fulltext.Indexer
+	asProducer      *producers.AppserviceEventProducer
+	pushProducer    *producers.PushEventProducer
+	metadataQueuer  internal.RoomMetadataQueuer
 }
 
 // NewOutputRoomEventConsumer creates a new OutputRoomEventConsumer. Call Start() to begin consuming from room servers.
@@ -70,6 +73,7 @@ func NewOutputRoomEventConsumer(
 	process *process.ProcessContext,
 	cfg *config.SyncAPI,
 	js nats.JetStreamContext,
+	natsClient *nats.Conn,
 	store storage.Database,
 	notifier *notifier.Notifier,
 	pduStream streams.StreamProvider,
@@ -81,29 +85,68 @@ func NewOutputRoomEventConsumer(
 	pushProducer *producers.PushEventProducer,
 ) *OutputRoomEventConsumer {
 	return &OutputRoomEventConsumer{
-		ctx:          process.Context(),
-		cfg:          cfg,
-		jetstream:    js,
-		topic:        cfg.Matrix.JetStream.Prefixed(jetstream.OutputRoomEvent),
-		durable:      cfg.Matrix.JetStream.Durable("SyncAPIRoomServerConsumer"),
-		db:           store,
-		notifier:     notifier,
-		pduStream:    pduStream,
-		inviteStream: inviteStream,
-		stickyStream: stickyStream,
-		rsAPI:        rsAPI,
-		fts:          fts,
-		asProducer:   asProducer,
-		pushProducer: pushProducer,
+		ctx:             process.Context(),
+		process:         process,
+		cfg:             cfg,
+		jetstream:       js,
+		nats:            natsClient,
+		topic:           cfg.Matrix.JetStream.Prefixed(jetstream.OutputRoomEvent),
+		visibilityTopic: cfg.Matrix.JetStream.Prefixed(jetstream.RequestEventVisibility),
+		durable:         cfg.Matrix.JetStream.Durable("SyncAPIRoomServerConsumer"),
+		db:              store,
+		notifier:        notifier,
+		pduStream:       pduStream,
+		inviteStream:    inviteStream,
+		stickyStream:    stickyStream,
+		rsAPI:           rsAPI,
+		fts:             fts,
+		asProducer:      asProducer,
+		pushProducer:    pushProducer,
 	}
 }
 
 // Start consuming from room servers.
 func (s *OutputRoomEventConsumer) Start() error {
+	if s.nats != nil && s.visibilityTopic != "" {
+		if _, err := s.nats.Subscribe(s.visibilityTopic, s.onWaitForEvent); err != nil {
+			return err
+		}
+	}
 	return jetstream.JetStreamConsumer(
 		s.ctx, s.jetstream, s.topic, s.durable, 1,
 		s.onMessage, nats.DeliverAll(), nats.ManualAck(),
 	)
+}
+
+// onWaitForEvent answers a federation join that is waiting for the sync API to
+// project its accepted event. The join itself is already committed, so a
+// timeout is reported to the caller as a warning rather than as a failed join.
+func (s *OutputRoomEventConsumer) onWaitForEvent(msg *nats.Msg) {
+	if s.process == nil {
+		return
+	}
+	s.process.Go(func() {
+		response := &nats.Msg{Header: nats.Header{}}
+		eventID := msg.Header.Get(jetstream.EventID)
+		if eventID == "" {
+			response.Header.Set("error", "missing event ID")
+		} else if !internal.WaitForTopologyEvent(s.ctx, eventID, s.eventPositionInTopology) {
+			response.Header.Set("error", "event not visible before timeout")
+		}
+		if err := msg.RespondMsg(response); err != nil {
+			log.WithError(err).WithField("event_id", eventID).Warn("failed to answer event-visibility request")
+		}
+	})
+}
+
+func (s *OutputRoomEventConsumer) eventPositionInTopology(ctx context.Context, eventID string) error {
+	snapshot, err := s.db.NewDatabaseSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snapshot.Rollback() //nolint:errcheck
+	_, err = snapshot.EventPositionInTopology(ctx, eventID)
+	return err
 }
 
 // SetMetadataQueuer sets the room metadata queuer for notifying the worker of state changes.

@@ -31,6 +31,7 @@ var (
 	OutputStreamEvent       = "OutputStreamEvent"
 	OutputReadUpdate        = "OutputReadUpdate"
 	RequestPresence         = "GetPresence"
+	RequestEventVisibility  = "WaitForEvent"
 	OutputPresenceEvent     = "OutputPresenceEvent"
 	InputFulltextReindex    = "InputFulltextReindex"
 )

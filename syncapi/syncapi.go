@@ -141,7 +141,7 @@ func AddPublicRoutes(
 	}
 
 	roomConsumer := consumers.NewOutputRoomEventConsumer(
-		processContext, &zendriteCfg.SyncAPI, js, syncDB, notifier, streams.PDUStreamProvider,
+		processContext, &zendriteCfg.SyncAPI, js, natsClient, syncDB, notifier, streams.PDUStreamProvider,
 		streams.InviteStreamProvider, streams.StickyEventsStreamProvider, rsAPI, index, asProducer, pushProducer,
 	)
 	// Wire up the metadata worker for continuous updates (Phase 12 optimization)
