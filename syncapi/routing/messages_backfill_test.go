@@ -713,6 +713,20 @@ func TestHandleEmptyEventsSliceAsksForGapJustAboveCursor(t *testing.T) {
 	assert.Equal(t, 1, probe.calls)
 }
 
+// A page may get the same event from a local read and a backfill batch. The
+// client must see it once, in the page's order.
+func TestDedupeEventsKeepsOneCopy(t *testing.T) {
+	alice := test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	first := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "one"})
+	second := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "two"})
+
+	got := dedupeEvents([]*rstypes.HeaderedEvent{first, second, first})
+	require.Len(t, got, 2)
+	assert.Equal(t, first.EventID(), got[0].EventID())
+	assert.Equal(t, second.EventID(), got[1].EventID())
+}
+
 // fullPageSnapshot stubs the lookups handleNonEmptyEventsSlice makes for a
 // page that already contains a backward extremity.
 type fullPageSnapshot struct {

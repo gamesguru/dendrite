@@ -1704,6 +1704,9 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
+		// Successive backfill rounds can return the same event, for example when
+		// a concurrent import stores part of an earlier batch.
+		events = dedupeEvents(events)
 	default:
 		// No reachable marker or missing parent can make progress. Treat this
 		// empty window as the end of the history this server can currently
@@ -1945,6 +1948,10 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 	if err = r.sortByTopology(events); err != nil {
 		return nil, err
 	}
+	// A backfill batch can overlap events already stored locally, either because
+	// the remote returned them again or because a concurrent import stored them
+	// while this page was being assembled. Send each event only once.
+	events = dedupeEvents(events)
 
 	return
 }
@@ -2153,6 +2160,26 @@ func (e eventsByDepth) Less(i, j int) bool {
 func matchesGlob(pattern, name string) bool {
 	ok, _ := path.Match(pattern, name)
 	return ok
+}
+
+// dedupeEvents removes repeated event IDs, keeping the first occurrence. A
+// page can receive the same event from a local read and a backfill batch, which
+// must not make the client see it twice.
+func dedupeEvents(events []*rstypes.HeaderedEvent) []*rstypes.HeaderedEvent {
+	if len(events) == 0 {
+		return events
+	}
+	seen := make(map[string]struct{}, len(events))
+	deduped := events[:0]
+	for _, event := range events {
+		eventID := event.EventID()
+		if _, duplicate := seen[eventID]; duplicate {
+			continue
+		}
+		seen[eventID] = struct{}{}
+		deduped = append(deduped, event)
+	}
+	return deduped
 }
 
 // filterHeaderedEvents filters events by the sender and type constraints in
