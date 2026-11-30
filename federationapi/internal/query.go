@@ -307,6 +307,32 @@ func (a *FederationInternalAPI) fetchServerKeysFromCache(
 	return results, nil
 }
 
+// storeFetchedKeys copies an admitted notary payload into the key cache.
+func (a *FederationInternalAPI) storeFetchedKeys(serverKeys *gomatrixserverlib.ServerKeys) {
+	if serverKeys == nil {
+		return
+	}
+	results := make(map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult,
+		len(serverKeys.VerifyKeys)+len(serverKeys.OldVerifyKeys))
+	for keyID, key := range serverKeys.VerifyKeys {
+		results[gomatrixserverlib.PublicKeyLookupRequest{ServerName: serverKeys.ServerName, KeyID: keyID}] = gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    key,
+			ExpiredTS:    gomatrixserverlib.PublicKeyNotExpired,
+			ValidUntilTS: serverKeys.ValidUntilTS,
+		}
+	}
+	for keyID, key := range serverKeys.OldVerifyKeys {
+		results[gomatrixserverlib.PublicKeyLookupRequest{ServerName: serverKeys.ServerName, KeyID: keyID}] = gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    key.VerifyKey,
+			ExpiredTS:    key.ExpiredTS,
+			ValidUntilTS: gomatrixserverlib.PublicKeyNotValid,
+		}
+	}
+	if err := a.StoreKeys(context.Background(), results); err != nil { //nolint:contextcheck
+		util.GetLogger(context.Background()).WithError(err).Warn("failed to cache notary-admitted keys in the key database")
+	}
+}
+
 func (a *FederationInternalAPI) QueryServerKeys(
 	ctx context.Context, req *api.QueryServerKeysRequest, res *api.QueryServerKeysResponse,
 ) error {
@@ -330,6 +356,11 @@ func (a *FederationInternalAPI) QueryServerKeys(
 		res.ServerKeys = serverKeysResponses
 		return nil
 	}
+	// A notary fetch is also authenticated key evidence for this server. Put
+	// the admitted bodies in the key cache so event verification can use a
+	// newer body immediately, even when it has not queried the notary itself.
+	a.storeFetchedKeys(serverKeys)
+
 	// cache it!
 	if err = a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); err != nil { //nolint:contextcheck
 		// non-fatal, still return the response

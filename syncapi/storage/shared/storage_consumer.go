@@ -270,7 +270,6 @@ func (d *Database) handleBackwardExtremities(ctx context.Context, txn *sql.Tx, e
 
 		// If the event is missing, consider it a backward extremity.
 		if !found {
-			logrus.WithFields(logrus.Fields{"room_id": ev.RoomID().String(), "event_id": ev.EventID(), "prev_event_id": eID}).Debug("Recording backward extremity")
 			if err = d.BackwardExtremities.InsertsBackwardExtremity(ctx, txn, ev.RoomID().String(), ev.EventID(), eID); err != nil {
 				return err
 			}

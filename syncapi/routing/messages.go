@@ -635,11 +635,6 @@ func (r *messagesReq) openBackwardExtremities(
 			have[ev.EventID()] = struct{}{}
 		}
 	}
-	util.GetLogger(ctx).WithFields(logrus.Fields{
-		"room_id": r.roomID,
-		"markers": backwardExtremities,
-		"stored":  have,
-	}).Debug("openBackwardExtremities")
 	open := make(map[string]struct{}, len(backwardExtremities))
 	for extremityID, prevIDs := range backwardExtremities {
 		if len(prevIDs) == 0 {
@@ -1276,10 +1271,6 @@ func (r *messagesReq) forwardGapCandidates(ctx context.Context) (*forwardGapScan
 		return r.forwardGapScan, nil
 	}
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(ctx, r.roomID)
-	util.GetLogger(ctx).WithFields(logrus.Fields{
-		"room_id": r.roomID,
-		"count":   len(backwardExtremities),
-	}).Debug("forwardGapCandidates: markers")
 	if err != nil || len(backwardExtremities) == 0 {
 		return nil, err
 	}
@@ -1598,6 +1589,7 @@ func (r *messagesReq) extremityAtCursor() map[string][]string {
 	events, _, _, err := r.snapshot.GetEventsInTopologicalRange(
 		r.ctx, &start, &types.TopologyToken{}, r.roomID, filter, true,
 	)
+	util.GetLogger(r.ctx).WithFields(logrus.Fields{"from": r.from, "start": start, "events": len(events), "err": err}).Debug("extremityAtCursor scan")
 	if err != nil || len(events) == 0 {
 		return nil
 	}

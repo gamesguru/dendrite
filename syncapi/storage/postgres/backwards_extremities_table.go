@@ -8,7 +8,6 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"github.com/sirupsen/logrus"
 
 	"codefloe.com/pat-s/zendrite/internal"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
@@ -123,7 +122,6 @@ func (s *backwardExtremitiesStatements) SelectBackwardExtremitiesForRoom(
 func (s *backwardExtremitiesStatements) DeleteBackwardExtremity(
 	ctx context.Context, txn *sql.Tx, roomID, knownEventID string,
 ) (err error) {
-	logrus.WithFields(logrus.Fields{"room_id": roomID, "prev_event_id": knownEventID}).Debug("Deleting backward extremity")
 	deleteStmt := sqlutil.TxStmt(txn, s.deleteBackwardExtremityStmt)
 	_, err = deleteStmt.ExecContext(ctx, roomID, knownEventID)
 	return
