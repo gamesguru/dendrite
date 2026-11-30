@@ -38,19 +38,13 @@ func GetEvent(
 	rsAPI api.SyncRoomserverAPI,
 ) util.JSONResponse {
 	ctx := req.Context()
-	db, err := syncDB.NewDatabaseSnapshot(ctx)
+	// No transaction may be held here: this handler calls the roomserver, which
+	// needs connections of its own from a pool it may share with the sync API.
+	db := syncDB.NewDatabaseReader(ctx)
 	logger := util.GetLogger(ctx).WithFields(logrus.Fields{
 		"event_id": eventID,
 		"room_id":  rawRoomID,
 	})
-	if err != nil {
-		logger.WithError(err).Error("GetEvent: syncDB.NewDatabaseTransaction failed")
-		return util.JSONResponse{
-			Code: http.StatusInternalServerError,
-			JSON: spec.InternalServerError{},
-		}
-	}
-	defer db.Rollback() //nolint:errcheck
 
 	roomID, err := spec.NewRoomID(rawRoomID)
 	if err != nil {
@@ -76,18 +70,7 @@ func GetEvent(
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
-		// A PostgreSQL snapshot's view is fixed at its first query, so each
-		// retry needs a fresh one to see the event once it is committed.
-		retry, snapErr := syncDB.NewDatabaseSnapshot(ctx)
-		if snapErr != nil {
-			logger.WithError(snapErr).Error("GetEvent: syncDB.NewDatabaseSnapshot failed")
-			return util.JSONResponse{
-				Code: http.StatusInternalServerError,
-				JSON: spec.InternalServerError{},
-			}
-		}
-		events, err = retry.EventsWithDevice(ctx, device, []string{eventID}, rsAPI)
-		retry.Rollback() //nolint:errcheck
+		events, err = db.EventsWithDevice(ctx, device, []string{eventID}, rsAPI)
 		if err != nil {
 			logger.WithError(err).Error("GetEvent: syncDB.Events failed")
 			return util.JSONResponse{

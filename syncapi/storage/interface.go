@@ -190,6 +190,8 @@ type Database interface {
 	SlidingSync
 
 	NewDatabaseSnapshot(ctx context.Context) (*shared.DatabaseTransaction, error)
+	// NewDatabaseReader reads without holding a connection between queries.
+	NewDatabaseReader(ctx context.Context) *shared.DatabaseTransaction
 	NewDatabaseTransaction(ctx context.Context) (*shared.DatabaseTransaction, error)
 
 	// Events lookups a list of event by their event ID.

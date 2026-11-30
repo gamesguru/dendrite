@@ -81,6 +81,15 @@ func (d *Database) NewDatabaseSnapshot(ctx context.Context) (*DatabaseTransactio
 	}, nil
 }
 
+// NewDatabaseReader returns a handle which reads without a transaction: each
+// query borrows a pool connection only while it runs. Use it where reads are
+// mixed with calls which need a connection of their own, such as roomserver
+// queries. Holding a snapshot across those deadlocks the pool once every
+// connection is held by such a caller. The reads do not share a snapshot.
+func (d *Database) NewDatabaseReader(ctx context.Context) *DatabaseTransaction {
+	return &DatabaseTransaction{Database: d, ctx: ctx}
+}
+
 func (d *Database) NewDatabaseTransaction(ctx context.Context) (*DatabaseTransaction, error) {
 	txn, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
