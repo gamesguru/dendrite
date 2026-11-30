@@ -535,6 +535,17 @@ func (s *extremitySnapshot) BackwardExtremitiesForRoom(context.Context, string) 
 	return s.extremities, nil
 }
 
+func (s *extremitySnapshot) Events(context.Context, []string) ([]*rstypes.HeaderedEvent, error) {
+	return nil, nil
+}
+
+func (s *extremitySnapshot) GetEventsInTopologicalRange(
+	context.Context, *types.TopologyToken, *types.TopologyToken, string,
+	*synctypes.RoomEventFilter, bool,
+) ([]types.StreamEvent, types.TopologyToken, types.TopologyToken, error) {
+	return nil, types.TopologyToken{}, types.TopologyToken{}, nil
+}
+
 // backfillProbe records whether a backfill was attempted at all.
 type backfillProbe struct {
 	noPrevStateRoomserver
@@ -645,6 +656,61 @@ func TestHandleEmptyEventsSliceDoesNotBackfillNewerGaps(t *testing.T) {
 		assert.Empty(t, events)
 		assert.Zero(t, probe.calls, "a depth-%d request must not backfill a depth-2800 gap", depth)
 	}
+}
+
+func TestHandleEmptyEventsSliceEndsWhenNoGapCanMakeProgress(t *testing.T) {
+	probe := &backfillProbe{}
+	r := &messagesReq{
+		ctx:              context.Background(),
+		db:               emptyExtremityDB{},
+		snapshot:         &extremitySnapshot{},
+		rsAPI:            probe,
+		roomID:           "!room:test",
+		device:           &userapi.Device{UserID: "@alice:test"},
+		backwardOrdering: true,
+		from:             &types.TopologyToken{Depth: 10, PDUPosition: 1},
+		filter:           &synctypes.RoomEventFilter{Limit: 10},
+	}
+
+	events, err := r.handleEmptyEventsSlice()
+	require.NoError(t, err, "an empty bounded window without a reachable gap cannot progress by retrying")
+	assert.Empty(t, events)
+	assert.Zero(t, probe.calls)
+}
+
+// A cursor just below a stored event with a missing parent must ask for that
+// parent before it may report the start of the history.
+func TestHandleEmptyEventsSliceAsksForGapJustAboveCursor(t *testing.T) {
+	probe := &backfillProbe{}
+	r := &messagesReq{
+		ctx: context.Background(),
+		db:  emptyExtremityDB{},
+		snapshot: &extremitySnapshot{
+			positions:   map[string]types.TopologyToken{"$gap": {Depth: 10, PDUPosition: 11}},
+			extremities: map[string][]string{"$gap": {"$prev"}},
+		},
+		rsAPI:            probe,
+		cfg:              &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
+		roomID:           "!adjacent-gap:test",
+		device:           &userapi.Device{UserID: "@alice:test"},
+		backwardOrdering: true,
+		from:             &types.TopologyToken{Depth: 10, PDUPosition: 10},
+		filter:           &synctypes.RoomEventFilter{Limit: 10},
+	}
+	defer defaultTerminalBackfillCache.forget(terminalBackfillKey(
+		"test", "test", r.roomID, map[string][]string{"$gap": {"$prev"}},
+	))
+
+	events, err := r.handleEmptyEventsSlice()
+	require.NoError(t, err)
+	assert.Empty(t, events)
+	assert.Equal(t, 1, probe.calls, "the missing parent was never requested")
+
+	// The empty answer is remembered, so the history ends without asking again.
+	events, err = r.handleEmptyEventsSlice()
+	require.NoError(t, err)
+	assert.Empty(t, events)
+	assert.Equal(t, 1, probe.calls)
 }
 
 // fullPageSnapshot stubs the lookups handleNonEmptyEventsSlice makes for a

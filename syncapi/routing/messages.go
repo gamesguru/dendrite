@@ -56,6 +56,11 @@ const maxForwardBackfillRounds = 10
 // page whose cursor could pass that gap.
 const maxBackwardBackfillRounds = 3
 
+// adjacentExtremityDepth is how far above a backward cursor a gap may sit and
+// still be the one the cursor has just reached. The end token is decremented
+// from the last returned event.
+const adjacentExtremityDepth = 2
+
 // forwardBackfillBatch is the number of events requested per federation
 // backfill while closing a forward gap. It is independent of the page limit,
 // which can be as low as 10 and would need hundreds of round trips. It mirrors
@@ -1627,8 +1632,6 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	events []*rstypes.HeaderedEvent, err error,
 ) {
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
-	// Whether the room records any gap, including ones the cursor has passed.
-	hasMarkers := err == nil && len(backwardExtremities) > 0
 	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil {
 		// The cursor may sit exactly on an event whose parent was never stored
 		// even though its backward-extremity row is absent (for example after a
@@ -1636,8 +1639,20 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// gap open rather than reporting the start of the room over it.
 		backwardExtremities = r.extremityAtCursor()
 	}
+	// Set when the only gap to fill is the one the cursor has just passed.
+	justAbove := false
 	if err == nil {
-		backwardExtremities = r.reachableBackwardExtremities(backwardExtremities)
+		recorded := backwardExtremities
+		backwardExtremities = r.reachableBackwardExtremities(recorded)
+		if len(backwardExtremities) == 0 {
+			// The history must not end over a gap the cursor has just paged
+			// past without the remote being asked for it again.
+			backwardExtremities, err = r.extremitiesJustAbove(recorded)
+			if err != nil {
+				return nil, err
+			}
+			justAbove = len(backwardExtremities) > 0
+		}
 	}
 
 	util.GetLogger(r.ctx).WithFields(logrus.Fields{
@@ -1671,6 +1686,12 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		if incomplete {
 			return nil, errBackwardBackfillIncomplete
 		}
+		if justAbove && len(events) == 0 {
+			// Later requests end here without asking every server again.
+			defaultTerminalBackfillCache.recordFailure(terminalBackfillKey(
+				r.cfg.Matrix.ServerName, r.device.UserDomain(), r.roomID, backwardExtremities,
+			))
+		}
 		r.didBackfill = true
 		r.backfillHadEvents = len(events) > 0
 		if r.backfillHadEvents {
@@ -1683,28 +1704,71 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
-	case !hasMarkers && r.backwardOrdering && r.from != nil &&
-		r.from.Depth > minBranchesForSelection && r.from.Depth < types.StreamPosition(math.MaxInt64) &&
-		r.from.PDUPosition != 0 && !r.wasToProvided && !r.hasRestrictiveFilter():
-		// An empty page from a client cursor that is not the start of the room,
-		// with no marker to explain it, may still sit over a hole. Keep the
-		// cursor in place instead of claiming the beginning of history.
-		return nil, errBackwardBackfillIncomplete
 	default:
-		// If not, it means the slice was empty because we reached the room's
-		// creation, so return an empty slice.
+		// No reachable marker or missing parent can make progress. Treat this
+		// empty window as the end of the history this server can currently
+		// provide, rather than retrying an unchanged cursor indefinitely.
 		events = []*rstypes.HeaderedEvent{}
 	}
 
 	return
 }
 
-func (r *messagesReq) hasRestrictiveFilter() bool {
-	if r.filter == nil {
-		return false
+// extremitiesJustAbove returns the open backward extremities directly above a
+// backward cursor. A backward token sits below the last event it returned, so a
+// gap under that event is no longer reachable by position, although nothing
+// older can be served without filling it. The end of history is reported only
+// after the remote has been asked for it and had nothing. Gaps further above
+// belong to history the walk already covered.
+func (r *messagesReq) extremitiesJustAbove(recorded map[string][]string) (map[string][]string, error) {
+	if !r.backwardOrdering || r.wasToProvided || r.from == nil || r.from.Depth == 0 {
+		return nil, nil
 	}
-	return r.filter.Senders != nil || r.filter.NotSenders != nil || r.filter.Types != nil || r.filter.NotTypes != nil ||
-		len(r.filter.RelationTypes) > 0 || len(r.filter.NotRelationTypes) > 0
+	var positions map[string]types.TopologyToken
+	if batch, ok := r.snapshot.(interface {
+		EventPositionsInTopology(context.Context, []string) (map[string]types.TopologyToken, error)
+	}); ok {
+		ids := make([]string, 0, len(recorded))
+		for extremityID := range recorded {
+			ids = append(ids, extremityID)
+		}
+		var err error
+		if positions, err = batch.EventPositionsInTopology(r.ctx, ids); err != nil {
+			return nil, fmt.Errorf("positions of backward extremities: %w", err)
+		}
+	}
+	near := make(map[string][]string)
+	for extremityID, prevs := range recorded {
+		pos, found := positions[extremityID]
+		if positions == nil {
+			var err error
+			pos, err = r.snapshot.EventPositionInTopology(r.ctx, extremityID)
+			switch {
+			case err == nil:
+				found = true
+			case !errors.Is(err, sql.ErrNoRows):
+				// The gap cannot be ruled out, so let the client retry.
+				return nil, fmt.Errorf("position of backward extremity %s: %w", extremityID, err)
+			}
+		}
+		// A marker for an event with no position is not part of this history.
+		if found && pos.Depth >= r.from.Depth && pos.Depth-r.from.Depth <= adjacentExtremityDepth {
+			near[extremityID] = prevs
+		}
+	}
+	if len(near) == 0 {
+		return nil, nil
+	}
+	open, err := r.openBackwardExtremities(r.ctx, near)
+	if err != nil {
+		return nil, err
+	}
+	for extremityID := range near {
+		if _, ok := open[extremityID]; !ok {
+			delete(near, extremityID)
+		}
+	}
+	return near, nil
 }
 
 // isTerminalBackfillFailure reports whether attempted backfill servers
