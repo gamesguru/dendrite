@@ -41,6 +41,44 @@ func TestNotificationDepthCheckpointsPersistRecoveredAncestors(t *testing.T) {
 	})
 }
 
+func TestNotificationDepthWalkProgressCRUD(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
+		db, cleanup := mustCreateUserDatabase(t, backend)
+		defer cleanup()
+		ctx := t.Context()
+
+		progress, err := db.NotificationDepthWalkProgress(ctx, "!room:test", "$event")
+		require.NoError(t, err)
+		require.Nil(t, progress)
+
+		first := []byte(`{"stack":["$first"],"partial":{"$first":12}}`)
+		require.NoError(t, db.StoreNotificationDepthWalkProgress(ctx, "!room:test", "$event", first))
+		got, err := db.NotificationDepthWalkProgress(ctx, "!room:test", "$event")
+		require.NoError(t, err)
+		require.Equal(t, first, got)
+
+		// A progress update replaces the previous continuation for this walk.
+		second := []byte(`{"stack":["$second"],"partial":{"$second":34}}`)
+		require.NoError(t, db.StoreNotificationDepthWalkProgress(ctx, "!room:test", "$event", second))
+		got, err = db.NotificationDepthWalkProgress(ctx, "!room:test", "$event")
+		require.NoError(t, err)
+		require.Equal(t, second, got)
+
+		// Progress is scoped to both room and event.
+		otherRoom, err := db.NotificationDepthWalkProgress(ctx, "!other:test", "$event")
+		require.NoError(t, err)
+		require.Nil(t, otherRoom)
+		otherEvent, err := db.NotificationDepthWalkProgress(ctx, "!room:test", "$other")
+		require.NoError(t, err)
+		require.Nil(t, otherEvent)
+
+		require.NoError(t, db.DeleteNotificationDepthWalkProgress(ctx, "!room:test", "$event"))
+		got, err = db.NotificationDepthWalkProgress(ctx, "!room:test", "$event")
+		require.NoError(t, err)
+		require.Nil(t, got)
+	})
+}
+
 func TestThreadedNotificationReceipts(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
 		db, cleanup := mustCreateUserDatabase(t, backend)
