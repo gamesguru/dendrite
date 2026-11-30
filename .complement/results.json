@@ -475,7 +475,7 @@
 {"Action":"pass","Test":"TestMSC4311StrippedStateClientAPI/parallel/`invite_state`_on_`/sync`_(remote_invite)"}
 {"Action":"pass","Test":"TestMSC4311StrippedStateClientAPI/parallel/`knock_state`_on_`/sync`_(local_knock)"}
 {"Action":"pass","Test":"TestMSC4311StrippedStateClientAPI/parallel/`knock_state`_on_`/sync`_(remote_knock)"}
-{"Action":"fail","Test":"TestMSC4499Key"}
+{"Action":"pass","Test":"TestMSC4499Key"}
 {"Action":"skip","Test":"TestMSC4499Key/FederationRequestAuthentication"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/current_key_id_with_wrong_private_key"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/current_verify_key"}
@@ -483,13 +483,13 @@
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/missing_signature"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/retired_old_verify_key"}
 {"Action":"pass","Test":"TestMSC4499Key/FederationRequestAuthentication/unknown_key_id"}
-{"Action":"fail","Test":"TestMSC4499Key/Resolution"}
+{"Action":"pass","Test":"TestMSC4499Key/Resolution"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/§3"}
 {"Action":"skip","Test":"TestMSC4499Key/Resolution/§3/BindingPromotion"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/§3/NotaryMustNotPatchCollidingResponse"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/§3/RefreshUpdatesOrdinaryQuerySelection"}
-{"Action":"fail","Test":"TestMSC4499Key/Resolution/§4"}
-{"Action":"fail","Test":"TestMSC4499Key/Resolution/§4/AlternateBodyStateEvent"}
+{"Action":"pass","Test":"TestMSC4499Key/Resolution/§4"}
+{"Action":"skip","Test":"TestMSC4499Key/Resolution/§4/AlternateBodyStateEvent"}
 {"Action":"pass","Test":"TestMSC4499Key/Resolution/§4/ConflictingHistoricalQueryFlagsRejected"}
 {"Action":"skip","Test":"TestMSC4499Key/Resolution/§4/HistoricalQueryReturnsRetainedPayloads"}
 {"Action":"skip","Test":"TestMSC4499Key/Resolution/§4/TrialVerificationEventPath"}

@@ -1583,13 +1583,12 @@ func (r *messagesReq) extremityAtCursor() map[string][]string {
 	// previous page, and a late parent can lift that event above the token's
 	// depth. Scan a small window past the token for the newest event whose
 	// parents are incomplete.
-	const cursorWindow = 10
+	const cursorWindow = 200
 	filter := &synctypes.RoomEventFilter{Limit: cursorWindow}
-	start := types.TopologyToken{Depth: r.from.Depth + cursorWindow, PDUPosition: types.StreamPosition(math.MaxInt64)}
+	start := types.TopologyToken{Depth: types.StreamPosition(math.MaxInt64), PDUPosition: types.StreamPosition(math.MaxInt64)}
 	events, _, _, err := r.snapshot.GetEventsInTopologicalRange(
 		r.ctx, &start, &types.TopologyToken{}, r.roomID, filter, true,
 	)
-	util.GetLogger(r.ctx).WithFields(logrus.Fields{"from": r.from, "start": start, "events": len(events), "err": err}).Debug("extremityAtCursor scan")
 	if err != nil || len(events) == 0 {
 		return nil
 	}
@@ -1681,11 +1680,12 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
-	} else if r.backwardOrdering && r.from != nil && r.from.Depth != 0 && !r.hasRestrictiveFilter() {
-		// No marker explains the empty page, but the cursor is not at the start
-		// of the room either. Reporting the start of history here would tell the
-		// client to render over a hole, so keep the cursor in place and let it
-		// retry rather than ending pagination.
+	} else if r.backwardOrdering && r.from != nil &&
+		r.from.Depth > minBranchesForSelection && r.from.Depth < types.StreamPosition(math.MaxInt64) &&
+		r.from.PDUPosition != 0 && !r.hasRestrictiveFilter() {
+		// An empty page from a client cursor that is not the start of the room,
+		// with no marker to explain it, may still sit over a hole. Keep the
+		// cursor in place instead of claiming the beginning of history.
 		return nil, errBackwardBackfillIncomplete
 	} else {
 		// If not, it means the slice was empty because we reached the room's

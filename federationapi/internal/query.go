@@ -19,8 +19,6 @@ import (
 const (
 	// The maxVerifyKeys constant is the MSC4499 per-response ceiling on active keys.
 	maxVerifyKeys = 50
-	// The maxExpiredTSSkew constant is the MSC4499 allowed clock skew for expired_ts.
-	maxExpiredTSSkew = 5 * time.Minute
 )
 
 // QueryJoinedHostServerNamesInRoom implements api.FederationInternalAPI.
