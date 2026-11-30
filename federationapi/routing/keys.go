@@ -310,8 +310,7 @@ func NotaryKeys(
 		// The body decoded above, so a failure here only means a criteria
 		// value that is not an object; treat its minimum as omitted.
 		_ = json.Unmarshal(body, &sent)
-		for rawServerName, criteria := range sent.ServerKeys {
-			serverName := spec.ServerName(rawServerName)
+		for serverName, criteria := range sent.ServerKeys {
 			for _, rawCriteria := range criteria {
 				if conflictingHistoricalFlags(rawCriteria) {
 					return util.JSONResponse{

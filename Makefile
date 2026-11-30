@@ -32,7 +32,6 @@ COMPLEMENT_CGO ?= 0
 COMPLEMENT_TAG ?= $(COMPLEMENT_POSTGRES)$(COMPLEMENT_CGO)
 COMPLEMENT_BASE_IMAGE ?= $(COMPLEMENT_IMAGE):$(COMPLEMENT_TAG)
 COMPLEMENT_DIR ?= complement
-GMSL_DIR ?= ../gmsl
 COMPLEMENT_RESULTS ?= $(CURDIR)/.complement/results.json
 COMPLEMENT_LOGS ?= $(CURDIR)/.complement/logs.jsonl
 # COMPLEMENT_PACKAGES are the test packages to run. With COMPLEMENT_RUN set they are the
@@ -141,7 +140,7 @@ sytest: ## Run Sytest via the repo helper script
 
 .PHONY: complement-build
 complement-build: ## Build the Complement Dendrite image
-	$(DOCKER) build --build-context rezzy=./rezzy --build-context gmsl=$(GMSL_DIR) --build-arg=CGO=$(COMPLEMENT_CGO) -t $(COMPLEMENT_BASE_IMAGE) -f build/scripts/Complement$(COMPLEMENT_POSTGRES).Dockerfile .
+	$(DOCKER) build --build-context rezzy=./rezzy --build-arg=CGO=$(COMPLEMENT_CGO) -t $(COMPLEMENT_BASE_IMAGE) -f build/scripts/Complement$(COMPLEMENT_POSTGRES).Dockerfile .
 
 .PHONY: complement-run
 complement-run: ## Run Complement, building the image first

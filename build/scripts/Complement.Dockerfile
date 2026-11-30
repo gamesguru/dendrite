@@ -11,9 +11,6 @@
 #
 # The Rust stage uses a glibc base (not Alpine/musl) because the Go build stage
 # below is Debian; a musl static library would not link into it.
-#
-# The Go stage also expects a sibling gomatrixserverlib checkout at ../gmsl,
-# which go.mod replaces.
 FROM docker.io/rust:1.89-trixie AS rezzy-build
 WORKDIR /rezzy
 COPY --from=rezzy Cargo.toml Cargo.lock /rezzy/
@@ -33,15 +30,6 @@ RUN apt-get update && apt-get install -y make python3 \
 FROM golang:1.27-trixie AS build
 RUN apt-get update && apt-get install -y sqlite3 pkg-config
 WORKDIR /build
-
-# gomatrixserverlib is developed alongside Dendrite; go.mod replaces it with
-# ../gmsl, so make that sibling available at the same relative path here.
-COPY --from=gmsl go.mod go.sum /gmsl/
-COPY --from=gmsl *.go /gmsl/
-COPY --from=gmsl fclient /gmsl/fclient
-COPY --from=gmsl internal /gmsl/internal
-COPY --from=gmsl spec /gmsl/spec
-COPY --from=gmsl tokens /gmsl/tokens
 
 ENV PKG_CONFIG_PATH=/rezzy/target/pkgconfig
 # go.mod uses the Rezzy FFI from the checked-out submodule.

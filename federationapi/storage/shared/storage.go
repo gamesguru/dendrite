@@ -417,8 +417,8 @@ func (d *Database) GetNotaryKeysIncludingExpired(
 // GetNotaryKeyHistory returns one deterministic page of retained responses for
 // the server that contain one of optKeyIDs. It does not use the ordinary
 // metadata selection. The page is ordered by descending valid_until_ts, then
-// ascending canonical payload digest. from resumes after that digest; the
-// returned cursor is empty when no further payloads remain.
+// ascending canonical payload digest. The from argument resumes after that
+// digest; the returned cursor is empty when no further payloads remain.
 func (d *Database) GetNotaryKeyHistory(
 	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string,
 ) (sks []gomatrixserverlib.ServerKeys, next string, err error) {

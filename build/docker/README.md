@@ -8,14 +8,13 @@ Docker images for Dendrite are available from:
 ## Dockerfile
 
 The `Dockerfile` is a multistage file which can build Dendrite.
-From the root of the Dendrite repository, initialize the Rezzy submodule and
-ensure the hooked gomatrixserverlib checkout is at `../gmsl`, then run:
+From the root of the Dendrite repository, initialize the Rezzy submodule, then
+run:
 
 ```bash
 git submodule update --init rezzy
 docker buildx build --load \
   --build-context rezzy=./rezzy \
-  --build-context gmsl=../gmsl \
   -t pats22/dendrite:latest .
 ```
 
@@ -34,7 +33,6 @@ image:
 git submodule update --init rezzy
 docker buildx build --load \
   --build-context rezzy=./rezzy \
-  --build-context gmsl=../gmsl \
   -f build/scripts/ComplementRezzy.Dockerfile \
   -t complement-dendrite:rezzy .
 ```
