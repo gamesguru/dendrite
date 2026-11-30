@@ -57,13 +57,16 @@ func TestGetEventHoldsNoConnectionAcrossRoomserverCalls(t *testing.T) {
 		_, err = db.WriteEvent(context.Background(), event, nil, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 		require.NoError(t, err)
 
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Second, context.DeadlineExceeded)
+		// Against the old transaction-holding GetEvent, the roomserver's query
+		// cannot borrow the only connection and returns an error at this deadline.
+		ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Second, context.DeadlineExceeded)
 		defer cancel()
 		rsAPI := &pooledRoomserver{db: db, probeErr: make(chan error, 1)}
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
-		GetEvent(req, &userapi.Device{UserID: alice.ID}, room.ID, event.EventID(), &config.SyncAPI{}, db, rsAPI)
+		response := GetEvent(req, &userapi.Device{UserID: alice.ID}, room.ID, event.EventID(), &config.SyncAPI{}, db, rsAPI)
 
 		require.Len(t, rsAPI.probeErr, 1, "the roomserver was never called")
 		assert.NoError(t, <-rsAPI.probeErr, "no connection was left for the roomserver")
+		assert.Equal(t, http.StatusNotFound, response.Code, "the roomserver lookup should complete and report its empty result")
 	})
 }
