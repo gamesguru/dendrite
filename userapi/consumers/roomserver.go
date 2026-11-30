@@ -421,8 +421,9 @@ func (s *OutputRoomEventConsumer) copyPushrulesFromPredecessor(ctx context.Conte
 	return s.syncProducer.SendAccountData(member.UserID, eventutil.AccountData{Type: "m.push_rules"})
 }
 
-// copyPushrules copies the push rule for oldRoomID to newRoomID. needsPublish
-// is also true when the copy already exists, as publishing it may have failed.
+// copyPushrules copies the push rule for oldRoomID to newRoomID. The result
+// is true if the rule needs publishing, including when the copy already exists,
+// as an earlier publication may have failed.
 func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, newRoomID, userID, localpart string, serverName spec.ServerName) (needsPublish bool, err error) {
 	defer pushrules.LockForUser(userID)()
 
@@ -466,8 +467,8 @@ func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, 
 }
 
 // updateMDirect copies the "is_direct" flag from oldRoomID to newRoomID.
-// needsPublish is also true when newRoomID is already present, as publishing it
-// may have failed.
+// The result is true if m.direct needs publishing, including when newRoomID is
+// already present, as an earlier publication may have failed.
 func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, newRoomID, localpart string, serverName spec.ServerName, roomSize int) (needsPublish bool, err error) {
 	// this is most likely not a DM, so skip updating m.direct state
 	if roomSize > 2 { //nolint:mnd
