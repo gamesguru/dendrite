@@ -1343,14 +1343,11 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				// Preserve subscription handling for rooms whose previous config
 				// was not loaded into the connection snapshot.
 				if len(v4Req.RoomSubscriptions) > 0 {
-					subscriptionRoomIDs := make([]string, 0, len(v4Req.RoomSubscriptions))
-					for roomID := range v4Req.RoomSubscriptions {
-						subscriptionRoomIDs = append(subscriptionRoomIDs, roomID)
-					}
-
-					prevConfigs, batchErr := rp.db.GetLatestRoomConfigsBatch(ctx, connState.ConnectionKey, subscriptionRoomIDs)
-					if batchErr != nil {
-						logrus.WithError(batchErr).Debug("[V4_SYNC] Failed to batch get previous room configs")
+					// Compare with what the client has acknowledged. A newer
+					// position may belong to a response it never received.
+					prevConfigs, configErr := rp.db.GetRoomConfigsByPosition(ctx, since.ConnectionPosition)
+					if configErr != nil {
+						logrus.WithError(configErr).Debug("[V4_SYNC] Failed to get previous room configs")
 					} else {
 						for roomID, subConfig := range v4Req.RoomSubscriptions {
 							prevConfig := prevConfigs[roomID]

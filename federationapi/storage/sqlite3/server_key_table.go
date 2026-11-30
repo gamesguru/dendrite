@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS keydb_server_key_bodies (
 	PRIMARY KEY (server_name, server_key_id, server_key)
 );
 CREATE INDEX IF NOT EXISTS keydb_server_key_bodies_name_and_key_id ON keydb_server_key_bodies (server_name_and_key_id);
+
+-- Retain current keys stored before bodies were kept separately, before a
+-- replacement can overwrite them. Rows already retained are left unchanged.
+INSERT OR IGNORE INTO keydb_server_key_bodies
+	(server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key)
+	SELECT server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key
+	FROM keydb_server_keys;
 `
 
 const bulkSelectServerSigningKeysSQL = "" +
@@ -65,8 +72,23 @@ const upsertServerSigningKeysSQL = "" +
 	" server_name_and_key_id, valid_until_ts, expired_ts, server_key)" +
 	" VALUES ($1, $2, $3, $4, $5, $6)" +
 	" ON CONFLICT (server_name, server_key_id)" +
-	" DO UPDATE SET valid_until_ts = $4, expired_ts = MAX(keydb_server_keys.expired_ts, $5), server_key = excluded.server_key" +
+	" DO UPDATE SET valid_until_ts = $4," +
+	// An expiry belongs to the key material, so new material does not inherit it.
+	" expired_ts = CASE WHEN keydb_server_keys.server_key = excluded.server_key" +
+	" THEN MAX(keydb_server_keys.expired_ts, $5) ELSE $5 END," +
+	" server_key = excluded.server_key" +
 	" WHERE keydb_server_keys.server_key = excluded.server_key OR keydb_server_keys.valid_until_ts <= $4"
+
+// backfillServerKeyBodiesSQL seeds retained bodies from the current key rows.
+// Bodies written by newer builds are already present; DO NOTHING keeps repeated
+// startups idempotent and preserves the oldest retained evidence.
+const backfillServerKeyBodiesSQL = `
+	INSERT INTO keydb_server_key_bodies (server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key)
+	SELECT server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key
+	FROM keydb_server_keys
+	WHERE 1
+	ON CONFLICT (server_name, server_key_id, server_key) DO NOTHING
+`
 
 const bulkSelectServerKeyBodiesSQL = "" +
 	"SELECT server_name, server_key_id, valid_until_ts, expired_ts, " +
@@ -95,6 +117,9 @@ func NewSQLiteServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatements,
 	}
 	_, err = db.Exec(serverSigningKeysSchema)
 	if err != nil {
+		return
+	}
+	if _, err = db.Exec(backfillServerKeyBodiesSQL); err != nil {
 		return
 	}
 	return s, sqlutil.StatementList{

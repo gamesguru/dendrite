@@ -104,12 +104,38 @@ func appendKeyCandidate(
 		if !bytes.Equal(existing[i].Key, result.Key) {
 			continue
 		}
-		if result.ExpiredTS != gomatrixserverlib.PublicKeyNotExpired {
-			existing[i].ExpiredTS = result.ExpiredTS
+		// Merge same-material bodies into the union of their eligibility so
+		// the result does not depend on append order. ExpiredTS == 0 marks an
+		// active body; otherwise ValidUntilTS is the body's expiry bound.
+		incomingExpired := result.ExpiredTS != gomatrixserverlib.PublicKeyNotExpired
+		existingExpired := existing[i].ExpiredTS != gomatrixserverlib.PublicKeyNotExpired
+		switch {
+		case !incomingExpired && !existingExpired:
+			if result.ValidUntilTS > existing[i].ValidUntilTS {
+				existing[i].ValidUntilTS = result.ValidUntilTS
+			}
+		case !incomingExpired:
+			// Existing body is retired but the incoming document still makes
+			// it active; keep whichever bound reaches further.
+			if result.ValidUntilTS > existing[i].ExpiredTS {
+				existing[i].ValidUntilTS = result.ValidUntilTS
+			} else {
+				existing[i].ValidUntilTS = existing[i].ExpiredTS
+			}
+			existing[i].ExpiredTS = gomatrixserverlib.PublicKeyNotExpired
+		case !existingExpired:
+			// Existing body is active; extend its bound to the incoming expiry
+			// instead of discarding the eligibility it already grants.
+			if result.ExpiredTS > existing[i].ValidUntilTS {
+				existing[i].ValidUntilTS = result.ExpiredTS
+			}
+		default:
+			// Both documents retire the body; the later expiry is the more
+			// permissive bound.
+			if result.ExpiredTS > existing[i].ExpiredTS {
+				existing[i].ExpiredTS = result.ExpiredTS
+			}
 			existing[i].ValidUntilTS = gomatrixserverlib.PublicKeyNotValid
-		} else if existing[i].ExpiredTS == gomatrixserverlib.PublicKeyNotExpired &&
-			result.ValidUntilTS > existing[i].ValidUntilTS {
-			existing[i].ValidUntilTS = result.ValidUntilTS
 		}
 		candidates[lookup] = existing
 		return
