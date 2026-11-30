@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -165,6 +166,27 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 					log.WithError(prodErr).Warn("failed to produce OutputAppserviceEvent")
 					err = prodErr
 				}
+			}
+			// WriteEvent has committed the event's topology position. Carry it
+			// to userapi so notification ordering doesn't have to reconstruct
+			// the position by walking the event's entire ancestry. Do this after
+			// publishing to appservices, which should receive the original event.
+			position, positionErr := s.db.NewDatabaseSnapshot(s.ctx)
+			if positionErr == nil {
+				defer position.Rollback() //nolint:errcheck
+				topology, topologyErr := position.EventPositionInTopology(s.ctx, output.NewRoomEvent.Event.EventID())
+				if topologyErr == nil {
+					if msg.Header == nil {
+						msg.Header = nats.Header{}
+					}
+					msg.Header.Set(producers.NotificationRoomDepthHeader, strconv.FormatInt(int64(topology.Depth), 10))
+				} else {
+					log.WithError(topologyErr).WithField("event_id", output.NewRoomEvent.Event.EventID()).
+						Warn("failed to read stored topology position for push event; userapi will resolve it")
+				}
+			} else {
+				log.WithError(positionErr).WithField("event_id", output.NewRoomEvent.Event.EventID()).
+					Warn("failed to open topology snapshot for push event; userapi will resolve it")
 			}
 			if prodErr := s.producePushEvent(msg); prodErr != nil {
 				err = prodErr
@@ -1064,7 +1086,7 @@ func (s *OutputRoomEventConsumer) onUnPartialStatedRoom(
 			populateRegion, _ := zendriteInternal.StartRegion(ctx, "PopulateRoomStateAfterResync")
 			populateRegion.SetTag("event_count", len(stateRes.StateEvents))
 			populateRegion.SetTag("member_events", memberEventCount)
-			if _, err := s.db.PopulateRoomStateAfterResync(ctx, stateRes.StateEvents); err != nil {
+			if _, err := s.db.PopulateRoomStateAfterResync(ctx, stateRes.StateEvents, msg.JoinedUserIDs); err != nil {
 				populateRegion.EndRegion()
 				logger.WithError(err).Error("Failed to populate room state after resync")
 				return err

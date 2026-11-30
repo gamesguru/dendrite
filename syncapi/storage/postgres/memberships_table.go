@@ -86,6 +86,23 @@ WHERE room_id = $1 AND user_id = $2 AND stream_pos <= $3
 ORDER BY stream_pos DESC LIMIT 1
 `
 
+const selectLatestJoinStreamPositionSQL = `
+SELECT MIN(h.stream_pos) FROM syncapi_membership_history h
+WHERE h.room_id = $1 AND h.user_id = $2 AND h.membership = 'join'
+  AND h.stream_pos > COALESCE((SELECT MAX(stream_pos) FROM syncapi_membership_history
+      WHERE room_id = $1 AND user_id = $2 AND membership <> 'join'), 0)
+  AND (SELECT membership FROM syncapi_membership_history
+      WHERE room_id = $1 AND user_id = $2 ORDER BY stream_pos DESC LIMIT 1) = 'join'
+`
+
+const insertMissingResyncMembershipHistorySQL = `
+INSERT INTO syncapi_membership_history(room_id, user_id, membership, event_id, stream_pos)
+SELECT $1, $2, $3, $4, $5
+WHERE NOT EXISTS (SELECT 1 FROM syncapi_membership_history
+    WHERE room_id = $1 AND user_id = $2 AND event_id = $4)
+ON CONFLICT (room_id, user_id, stream_pos) DO NOTHING
+`
+
 const purgeMembershipHistorySQL = "DELETE FROM syncapi_membership_history WHERE room_id = $1"
 
 const upsertMembershipSQL = "" +
@@ -158,7 +175,9 @@ const selectMembersSQL = `
 				m.stream_pos <= $3 OR EXISTS (SELECT 1 FROM syncapi_membership_history h WHERE h.room_id = m.room_id AND h.user_id = m.user_id AND h.event_id = m.event_id AND h.stream_pos <= $3)
 			))
 			OR ($2 <> 9223372036854775807 AND (
-				(m.topological_pos = 0 AND m.stream_pos <= $3)
+				(m.topological_pos = 0 AND (
+					m.stream_pos <= $3 OR EXISTS (SELECT 1 FROM syncapi_membership_history h WHERE h.room_id = m.room_id AND h.user_id = m.user_id AND h.event_id = m.event_id AND h.stream_pos <= $3)
+				))
 				OR (m.topological_pos > 0 AND m.topological_pos < $2)
 				OR (m.topological_pos > 0 AND m.topological_pos = $2 AND (
 					m.stream_pos <= $3 OR EXISTS (SELECT 1 FROM syncapi_membership_history h WHERE h.room_id = m.room_id AND h.user_id = m.user_id AND h.event_id = m.event_id AND h.stream_pos <= $3)
@@ -184,6 +203,8 @@ type membershipsStatements struct {
 	insertMembershipHistoryStmt         *sql.Stmt
 	insertMembershipHistoryBatchStmt    *sql.Stmt
 	selectMembershipHistoryAtStreamStmt *sql.Stmt
+	selectLatestJoinStreamPositionStmt  *sql.Stmt
+	insertMissingResyncHistoryStmt      *sql.Stmt
 	purgeMembershipHistoryStmt          *sql.Stmt
 }
 
@@ -205,6 +226,8 @@ func NewPostgresMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.insertMembershipHistoryStmt, insertMembershipHistorySQL},
 		{&s.insertMembershipHistoryBatchStmt, insertMembershipHistoryBatchSQL},
 		{&s.selectMembershipHistoryAtStreamStmt, selectMembershipHistoryAtStreamSQL},
+		{&s.selectLatestJoinStreamPositionStmt, selectLatestJoinStreamPositionSQL},
+		{&s.insertMissingResyncHistoryStmt, insertMissingResyncMembershipHistorySQL},
 		{&s.updateMembershipTopologicalPosStmt, updateMembershipTopologicalPosSQL},
 		{&s.purgeMembershipsStmt, purgeMembershipsSQL},
 		{&s.purgeMembershipHistoryStmt, purgeMembershipHistorySQL},
@@ -275,6 +298,38 @@ func (s *membershipsStatements) UpsertMemberships(
 			roomIDs[i], userIDs[i], memberships[i], eventIDs[i] = r.roomID, r.userID, r.membership, r.eventID
 		}
 		if _, err := stmt.ExecContext(ctx, roomIDs, userIDs, memberships, eventIDs, streamPos, topologicalPos); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *membershipsStatements) LatestJoinStreamPosition(
+	ctx context.Context, txn *sql.Tx, roomID, userID string,
+) (types.StreamPosition, error) {
+	var pos sql.NullInt64
+	if err := sqlutil.TxStmt(txn, s.selectLatestJoinStreamPositionStmt).QueryRowContext(ctx, roomID, userID).Scan(&pos); err != nil {
+		return 0, err
+	}
+	if !pos.Valid {
+		return 0, sql.ErrNoRows
+	}
+	return types.StreamPosition(pos.Int64), nil
+}
+
+func (s *membershipsStatements) InsertMissingResyncMembershipHistory(
+	ctx context.Context, txn *sql.Tx, events []*rstypes.HeaderedEvent, streamPos types.StreamPosition,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.insertMissingResyncHistoryStmt)
+	for _, event := range events {
+		if event.StateKeyResolved == nil {
+			continue
+		}
+		membership, err := event.Membership()
+		if err != nil {
+			return fmt.Errorf("event.Membership: %w", err)
+		}
+		if _, err := stmt.ExecContext(ctx, event.RoomID().String(), *event.StateKeyResolved, membership, event.EventID(), streamPos); err != nil {
 			return err
 		}
 	}

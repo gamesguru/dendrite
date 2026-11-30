@@ -303,7 +303,7 @@ type Database interface {
 	// PopulateRoomStateAfterResync populates the sync API's current_room_state table after a
 	// partial state resync completes (MSC3706). This is needed because state events stored as
 	// outliers don't go through the normal WriteEvent flow that populates this table.
-	PopulateRoomStateAfterResync(ctx context.Context, stateEvents []*rstypes.HeaderedEvent) (types.StreamPosition, error)
+	PopulateRoomStateAfterResync(ctx context.Context, stateEvents []*rstypes.HeaderedEvent, joinedUserIDs []string) (types.StreamPosition, error)
 }
 
 type Presence interface {

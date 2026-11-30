@@ -311,6 +311,13 @@ type Memberships interface {
 	// as the backend allows, with the same last-wins semantics as repeated
 	// UpsertMembership calls.
 	UpsertMemberships(ctx context.Context, txn *sql.Tx, events []*rstypes.HeaderedEvent, streamPos, topologicalPos types.StreamPosition) error
+	// LatestJoinStreamPosition returns the beginning of the user's current
+	// uninterrupted joined interval, or sql.ErrNoRows when it is unknown.
+	LatestJoinStreamPosition(ctx context.Context, txn *sql.Tx, roomID, userID string) (types.StreamPosition, error)
+	// InsertMissingResyncMembershipHistory seeds state first learned during a
+	// partial-state resync at the joining user's stream position. Existing event
+	// history is left untouched.
+	InsertMissingResyncMembershipHistory(ctx context.Context, txn *sql.Tx, events []*rstypes.HeaderedEvent, streamPos types.StreamPosition) error
 	SelectMembershipCount(ctx context.Context, txn *sql.Tx, roomID, membership string, pos types.StreamPosition) (count int, err error)
 	SelectMembershipForUser(ctx context.Context, txn *sql.Tx, roomID, userID string, pos int64) (membership string, topologicalPos int64, err error)
 	// SelectMembershipForUserAtStreamPosition returns the membership of the

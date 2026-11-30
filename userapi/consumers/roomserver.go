@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	syncproducers "codefloe.com/pat-s/zendrite/syncapi/producers"
 	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
 	"codefloe.com/pat-s/zendrite/syncapi/types"
 	"codefloe.com/pat-s/zendrite/userapi/api"
@@ -177,7 +179,14 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
-	if err := s.processMessage(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp))); err != nil {
+	var topologyDepth int64
+	hasTopologyDepth := false
+	if rawDepth := msg.Header.Get(syncproducers.NotificationRoomDepthHeader); rawDepth != "" {
+		if parsedDepth, parseErr := strconv.ParseInt(rawDepth, 10, 64); parseErr == nil && parsedDepth > 0 {
+			topologyDepth, hasTopologyDepth = parsedDepth, true
+		}
+	}
+	if err := s.processMessageWithTopologyDepth(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp)), topologyDepth, hasTopologyDepth); err != nil {
 		log.WithFields(log.Fields{
 			"event_id": event.EventID(),
 		}).WithError(err).Errorf("userapi consumer: process room event failure")
@@ -480,6 +489,12 @@ func (s *OutputRoomEventConsumer) copyTags(ctx context.Context, oldRoomID, newRo
 }
 
 func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64) (retErr error) {
+	return s.processMessageWithTopologyDepth(ctx, event, streamPos, 0, false)
+}
+
+func (s *OutputRoomEventConsumer) processMessageWithTopologyDepth(
+	ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64, topologyDepth int64, hasTopologyDepth bool,
+) (retErr error) {
 	members, roomSize, err := s.localRoomMembers(ctx, event.RoomID().String())
 	if err != nil {
 		return fmt.Errorf("s.localRoomMembers: %w", err)
@@ -546,9 +561,13 @@ func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rst
 	threadID, threadErr := receipts.EventThreadID(ctx, s.rsAPI, event)
 	var roomDepth int64
 	if threadErr == nil {
-		roomDepth, err = s.notificationRoomDepth(ctx, event)
-		if err != nil {
-			return fmt.Errorf("%w: %w", errRetryNotificationDepth, err)
+		if hasTopologyDepth {
+			roomDepth = topologyDepth
+		} else {
+			roomDepth, err = s.notificationRoomDepth(ctx, event)
+			if err != nil {
+				return fmt.Errorf("%w: %w", errRetryNotificationDepth, err)
+			}
 		}
 	}
 

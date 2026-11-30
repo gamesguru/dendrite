@@ -484,15 +484,29 @@ func TestSelectMembershipsIncludesResyncedStateAtEarlierStreamToken(t *testing.T
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)
 		bob := test.NewUser(t)
+		charlie := test.NewUser(t)
 		r := test.NewRoom(t, alice)
 
 		db, close := MustCreateDatabase(t, dbType)
 		defer close()
-		positions := MustWriteEvents(t, db, r.Events())
-		atToken := positions[len(positions)-1]
+		MustWriteEvents(t, db, r.Events())
+		charlieInvite := r.CreateAndInsert(t, alice, spec.MRoomMember, map[string]any{"membership": spec.Invite}, test.WithStateKey(charlie.ID))
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{charlieInvite})
+		charlieJoin := r.CreateEvent(t, charlie, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(charlie.ID))
+		bobJoin := r.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		joinPos := MustWriteEvents(t, db, []*rstypes.HeaderedEvent{bobJoin})[0]
+		laterMessage := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "between join and resync"})
+		atToken := MustWriteEvents(t, db, []*rstypes.HeaderedEvent{laterMessage})[0]
+		require.Greater(t, atToken, joinPos)
 
-		bobJoin := r.CreateEvent(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
-		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin})
+		stateEvents := []*rstypes.HeaderedEvent{bobJoin, charlieJoin}
+		_, err := db.PopulateRoomStateAfterResync(ctx, stateEvents, []string{bob.ID})
+		require.NoError(t, err)
+		// A later resync moves the compact row again. The seeded membership
+		// history must keep state first learned in the initial resync visible.
+		newerMessage := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "before second resync"})
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{newerMessage})
+		_, err = db.PopulateRoomStateAfterResync(ctx, stateEvents, []string{bob.ID})
 		require.NoError(t, err)
 
 		snapshot, err := db.NewDatabaseSnapshot(ctx)
@@ -502,7 +516,13 @@ func TestSelectMembershipsIncludesResyncedStateAtEarlierStreamToken(t *testing.T
 		streamOnly := types.TopologyToken{Depth: math.MaxInt64, PDUPosition: atToken}
 		got, err := snapshot.SelectMemberships(ctx, r.ID, streamOnly, nil, nil)
 		require.NoError(t, err)
-		require.Contains(t, got, bobJoin.EventID(), "resynced state belongs to the room at the earlier token")
+		require.Contains(t, got, charlieJoin.EventID(), "state first learned by resync belongs to the room at the earlier token")
+		require.NotContains(t, got, charlieInvite.EventID(), "resync state must supersede an older invite at the earlier token")
+		topologyToken := types.TopologyToken{Depth: types.StreamPosition(laterMessage.Depth()), PDUPosition: atToken}
+		got, err = snapshot.SelectMemberships(ctx, r.ID, topologyToken, nil, nil)
+		require.NoError(t, err)
+		require.Contains(t, got, charlieJoin.EventID(), "position-zero resync rows use saved history for topology tokens")
+		require.NotContains(t, got, charlieInvite.EventID())
 	})
 }
 
@@ -534,7 +554,7 @@ func TestSelectMembershipsKeepsHistoricalJoinAfterResync(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, beforeStreamOnly, bobJoin.EventID())
 
-		_, err = db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin})
+		_, err = db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin}, []string{bob.ID})
 		require.NoError(t, err)
 
 		afterDepthAndStream, err := db.SelectMemberships(ctx, r.ID, depthAndStreamToken, nil, nil)
@@ -564,7 +584,7 @@ func TestSelectMembershipsExcludesResyncedStateAddedAfterToken(t *testing.T) {
 		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{bobJoin})
 		// The resync stamps its current members at a later stream position with
 		// topological position zero, as PopulateRoomStateAfterResync does.
-		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin})
+		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{bobJoin}, []string{bob.ID})
 		require.NoError(t, err)
 
 		snapshot, err := db.NewDatabaseSnapshot(ctx)

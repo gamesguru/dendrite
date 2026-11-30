@@ -1548,7 +1548,9 @@ func (d *Database) InsertUnPartialStatedRoom(ctx context.Context, roomID, userID
 // PopulateRoomStateAfterResync populates the sync API's current_room_state table after a
 // partial state resync completes (MSC3706). This is needed because state events stored as
 // outliers don't go through the normal WriteEvent flow that populates this table.
-func (d *Database) PopulateRoomStateAfterResync(ctx context.Context, stateEvents []*rstypes.HeaderedEvent) (types.StreamPosition, error) {
+func (d *Database) PopulateRoomStateAfterResync(
+	ctx context.Context, stateEvents []*rstypes.HeaderedEvent, joinedUserIDs []string,
+) (types.StreamPosition, error) {
 	var pduPosition types.StreamPosition
 	var err error
 
@@ -1569,6 +1571,29 @@ func (d *Database) PopulateRoomStateAfterResync(ctx context.Context, stateEvents
 		upserts, members, upsertErr := stateUpserts(stateEvents)
 		if upsertErr != nil {
 			return upsertErr
+		}
+		// Events first learned from this resync have no timeline position in
+		// syncapi. Seed only those missing histories at the beginning of the
+		// current local users' joined interval; later known membership changes
+		// remain authoritative at their own positions.
+		var joinPosition types.StreamPosition
+		roomID := stateEvents[0].RoomID().String()
+		for _, userID := range joinedUserIDs {
+			pos, posErr := d.Memberships.LatestJoinStreamPosition(ctx, txn, roomID, userID)
+			if errors.Is(posErr, sql.ErrNoRows) {
+				continue
+			}
+			if posErr != nil {
+				return fmt.Errorf("d.Memberships.LatestJoinStreamPosition: %w", posErr)
+			}
+			if joinPosition == 0 || pos < joinPosition {
+				joinPosition = pos
+			}
+		}
+		if joinPosition > 0 {
+			if upsertErr = d.Memberships.InsertMissingResyncMembershipHistory(ctx, txn, members, joinPosition); upsertErr != nil {
+				return fmt.Errorf("d.Memberships.InsertMissingResyncMembershipHistory: %w", upsertErr)
+			}
 		}
 		// Also update the memberships table for sync API
 		if upsertErr = d.Memberships.UpsertMemberships(ctx, txn, members, pduPosition, 0); upsertErr != nil {
