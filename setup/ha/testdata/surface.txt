@@ -325,6 +325,7 @@ column syncapi_sliding_sync_connection_lists | room_ids | text | NO |
 column syncapi_sliding_sync_connection_positions | connection_key | bigint | NO |
 column syncapi_sliding_sync_connection_positions | connection_position | bigint | NO | nextval('syncapi_sliding_sync_connection_positio_connection_position_seq'::regclass)
 column syncapi_sliding_sync_connection_positions | created_ts | bigint | NO |
+column syncapi_sliding_sync_connection_positions | incomplete | boolean | NO | false
 column syncapi_sliding_sync_connection_receipts | connection_key | bigint | NO |
 column syncapi_sliding_sync_connection_receipts | last_delivered_event_id | text | NO |
 column syncapi_sliding_sync_connection_receipts | last_delivered_ts | bigint | NO |
@@ -948,6 +949,7 @@ migration syncapi: create sliding sync room metadata tables
 migration syncapi: create sliding sync tables
 migration syncapi: drop sent_by_token
 migration syncapi: fix sequences
+migration syncapi: mark unfinished sliding sync positions
 migration syncapi: notification thread counts
 migration syncapi: rename dupe index (output_room_events)
 migration syncapi: restore event IDs of redacted output events

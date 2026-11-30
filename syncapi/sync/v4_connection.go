@@ -2,8 +2,11 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
 type v4ConnectionGate struct {
@@ -12,8 +15,11 @@ type v4ConnectionGate struct {
 }
 
 type v4ConnectionRun struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel      context.CancelCauseFunc
+	done        chan struct{}
+	requestID   string
+	requestHash string
+	started     time.Time
 }
 
 type v4RequestIDContextKey struct{}
@@ -26,7 +32,9 @@ func v4RequestID(ctx context.Context) string {
 // acquireV4Connection cancels and waits for an older request using the same
 // sliding-sync connection before allowing this request to mutate its position
 // history. The wait is bounded by the new request's context.
-func (rp *RequestPool) acquireV4Connection(ctx context.Context, key string) (context.Context, func(), time.Duration, error) {
+func (rp *RequestPool) acquireV4Connection(
+	ctx context.Context, key, requestID, requestHash string,
+) (context.Context, func(), time.Duration, error) {
 	started := time.Now()
 	rp.v4GateInit.Do(func() {
 		if rp.v4Connections == nil {
@@ -34,7 +42,10 @@ func (rp *RequestPool) acquireV4Connection(ctx context.Context, key string) (con
 		}
 	})
 	value, _ := rp.v4Connections.LoadOrStore(key, &v4ConnectionGate{})
-	gate := value.(*v4ConnectionGate)
+	gate, ok := value.(*v4ConnectionGate)
+	if !ok {
+		return nil, nil, time.Since(started), fmt.Errorf("unexpected sliding-sync connection gate type %T", value)
+	}
 	for {
 		gate.mu.Lock()
 		// A request that is already canceled must neither take the gate nor
@@ -44,8 +55,14 @@ func (rp *RequestPool) acquireV4Connection(ctx context.Context, key string) (con
 			return nil, nil, time.Since(started), err
 		}
 		if gate.active == nil {
-			runCtx, cancel := context.WithCancel(ctx)
-			run := &v4ConnectionRun{cancel: cancel, done: make(chan struct{})}
+			runCtx, cancel := context.WithCancelCause(ctx)
+			run := &v4ConnectionRun{
+				cancel:      cancel,
+				done:        make(chan struct{}),
+				requestID:   requestID,
+				requestHash: requestHash,
+				started:     time.Now(),
+			}
 			gate.active = run
 			gate.mu.Unlock()
 			release := func() {
@@ -55,12 +72,20 @@ func (rp *RequestPool) acquireV4Connection(ctx context.Context, key string) (con
 					close(run.done)
 				}
 				gate.mu.Unlock()
-				cancel()
+				cancel(nil)
 			}
 			return runCtx, release, time.Since(started), nil
 		}
 		previous := gate.active
-		previous.cancel()
+		logrus.WithFields(logrus.Fields{
+			"request_id":            requestID,
+			"request_hash":          requestHash,
+			"previous_request_id":   previous.requestID,
+			"previous_request_hash": previous.requestHash,
+			"same_request":          requestHash != "" && requestHash == previous.requestHash,
+			"previous_running_ms":   time.Since(previous.started).Milliseconds(),
+		}).Info("[V4_SYNC] Superseding active sync request for connection")
+		previous.cancel(nil)
 		gate.mu.Unlock()
 		select {
 		case <-previous.done:

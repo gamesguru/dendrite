@@ -337,6 +337,9 @@ type SlidingSync interface {
 	CreateConnectionPosition(ctx context.Context, connectionKey int64) (connectionPosition int64, err error)
 	// ValidateConnectionPosition checks if a position token is valid for a connection
 	ValidateConnectionPosition(ctx context.Context, connectionPosition int64, expectedConnectionKey int64) error
+	// MarkConnectionPositionComplete records that a position was fully written
+	// and handed to the client.
+	MarkConnectionPositionComplete(ctx context.Context, connectionKey, connectionPosition int64) error
 
 	// ===== Stream Management (Delta Tracking) =====
 	// GetConnectionStreams retrieves all stream states for a connection (latest across all positions).

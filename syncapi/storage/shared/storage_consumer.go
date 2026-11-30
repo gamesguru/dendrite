@@ -1284,6 +1284,12 @@ func (d *Database) CreateConnectionPosition(ctx context.Context, connectionKey i
 	return connectionPosition, err
 }
 
+func (d *Database) MarkConnectionPositionComplete(ctx context.Context, connectionKey, connectionPosition int64) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		return d.SlidingSync.MarkConnectionPositionComplete(ctx, txn, connectionKey, connectionPosition)
+	})
+}
+
 func (d *Database) ValidateConnectionPosition(ctx context.Context, connectionPosition int64, expectedConnectionKey int64) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		pos, err := d.SlidingSync.SelectConnectionPosition(ctx, txn, connectionPosition)

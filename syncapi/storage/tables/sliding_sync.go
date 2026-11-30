@@ -94,6 +94,11 @@ type SlidingSync interface {
 	// Used to validate incoming pos tokens
 	SelectConnectionPosition(ctx context.Context, txn *sql.Tx, connectionPosition int64) (*SlidingSyncConnectionPosition, error)
 
+	// MarkConnectionPositionComplete records that a position was fully written
+	// and handed to the client. Unfinished positions are removed by later
+	// cleanup so a canceled request cannot leave a newer stale position behind.
+	MarkConnectionPositionComplete(ctx context.Context, txn *sql.Tx, connectionKey, connectionPosition int64) error
+
 	// SelectLatestConnectionPosition retrieves the most recent position for a connection
 	SelectLatestConnectionPosition(ctx context.Context, txn *sql.Tx, connectionKey int64) (*SlidingSyncConnectionPosition, error)
 

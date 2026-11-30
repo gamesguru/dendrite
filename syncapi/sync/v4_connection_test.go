@@ -9,14 +9,14 @@ import (
 
 func TestAcquireV4ConnectionCancelsAndWaitsForPreviousRequest(t *testing.T) {
 	rp := &RequestPool{v4Connections: &sync.Map{}}
-	firstCtx, releaseFirst, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn")
+	firstCtx, releaseFirst, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn", "req-1", "hash-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	secondAcquired := make(chan struct{})
 	var releaseSecond func()
 	go func() {
-		_, release, _, acquireErr := rp.acquireV4Connection(context.Background(), "user|device|conn")
+		_, release, _, acquireErr := rp.acquireV4Connection(context.Background(), "user|device|conn", "req-1", "hash-1")
 		if acquireErr == nil {
 			releaseSecond = release
 			close(secondAcquired)
@@ -43,13 +43,13 @@ func TestAcquireV4ConnectionCancelsAndWaitsForPreviousRequest(t *testing.T) {
 
 func TestAcquireV4ConnectionCanceledCallerLeavesHolderRunning(t *testing.T) {
 	rp := &RequestPool{v4Connections: &sync.Map{}}
-	holderCtx, release, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn")
+	holderCtx, release, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn", "req-1", "hash-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, _, _, err = rp.acquireV4Connection(ctx, "user|device|conn"); err == nil {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(nil)
+	if _, _, _, err = rp.acquireV4Connection(ctx, "user|device|conn", "req-2", "hash-2"); err == nil {
 		t.Fatal("expected canceled waiter to return")
 	}
 	if holderCtx.Err() != nil {

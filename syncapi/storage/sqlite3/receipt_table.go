@@ -114,6 +114,10 @@ func NewSqliteReceiptsTable(db *sql.DB, streamID *StreamIDStatements) (tables.Re
 		},
 		sqlutil.Migration{Version: "syncapi: create sliding sync list windows", Up: deltas.UpCreateSlidingSyncListWindows},
 		sqlutil.Migration{
+			Version: "syncapi: mark unfinished sliding sync positions",
+			Up:      deltas.UpAddConnectionPositionCompletion,
+		},
+		sqlutil.Migration{
 			Version: "syncapi: add connection receipts table for sliding sync",
 			Up:      deltas.UpAddConnectionReceipts,
 		},

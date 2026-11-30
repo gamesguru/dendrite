@@ -8,7 +8,9 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,20 @@ import (
 )
 
 const maxSlidingSyncRequestEntries = 100
+
+// v4RequestHash fingerprints the semantic request content so retries can be
+// compared without logging room IDs, filters, or tokens. The long-poll timeout
+// is excluded: a retry that only shortens its deadline is still the same
+// question.
+func v4RequestHash(req types.SlidingSyncRequest) string {
+	req.Timeout = 0
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
+}
 
 // mustAwaitFullState checks if a required_state configuration requires full room state.
 // Returns true if the subscription should be skipped for partial state rooms.
@@ -461,6 +477,19 @@ func abandonV4Sync(ctx context.Context, since *types.SlidingSyncStreamToken, con
 	}
 }
 
+// completeConnectionPosition records that a position was fully written before
+// its response is handed to the client. A canceled request leaves its position
+// incomplete so later cleanup can remove it safely.
+func (rp *RequestPool) completeConnectionPosition(ctx context.Context, connectionKey, position int64) {
+	if position == 0 || ctx.Err() != nil {
+		return
+	}
+	if err := rp.db.MarkConnectionPositionComplete(ctx, connectionKey, position); err != nil {
+		logrus.WithError(err).WithField("connection_position", position).
+			Warn("[V4_SYNC] Failed to mark connection position complete")
+	}
+}
+
 // recordDeliveredReceipts marks receipts as delivered on this connection, in a
 // write transaction separate from the response's read-only snapshot.
 //
@@ -568,8 +597,9 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 	trace.SetTag("is_initial", v4Req.Pos == "")
 	trace.SetTag("num_lists", len(v4Req.Lists))
 	requestID := fmt.Sprintf("v4-%d", rp.v4RequestSeq.Add(1))
+	requestHash := v4RequestHash(v4Req)
 	connectionCtx, releaseConnection, waitDuration, gateErr := rp.acquireV4Connection(
-		ctx, device.UserID+"|"+device.ID+"|"+connID,
+		ctx, device.UserID+"|"+device.ID+"|"+connID, requestID, requestHash,
 	)
 	if gateErr != nil {
 		return util.JSONResponse{Code: http.StatusOK, JSON: types.SlidingSyncResponse{
@@ -587,7 +617,8 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 		logrus.WithFields(logrus.Fields{
 			"request_id": requestID, "user_id": device.UserID, "device_id": device.ID,
 			"conn_id": connID, "incoming_pos": v4Req.Pos,
-			"wait_ms": waitDuration.Milliseconds(), "elapsed_ms": time.Since(requestStarted).Milliseconds(),
+			"request_hash": requestHash,
+			"wait_ms":      waitDuration.Milliseconds(), "elapsed_ms": time.Since(requestStarted).Milliseconds(),
 			"canceled": ctx.Err() != nil, "end_reason": endReason,
 		}).Info("[V4_SYNC] Request finished")
 		releaseConnection()
@@ -1807,6 +1838,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				logrus.WithField("elapsed_ms", time.Since(startTime).Milliseconds()).
 					Info("[V4_SYNC] Timeout expired after building response, returning without updates")
 				logV4Response(response, device.UserID, device.ID)
+				rp.completeConnectionPosition(ctx, connState.ConnectionKey, connState.ConnectionPosition)
 				return util.JSONResponse{
 					Code: http.StatusOK,
 					JSON: response,
@@ -1823,6 +1855,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 
 		// Return response (either has updates or timeout expired or first sync)
 		logV4Response(response, device.UserID, device.ID)
+		rp.completeConnectionPosition(ctx, connState.ConnectionKey, connState.ConnectionPosition)
 		return util.JSONResponse{
 			Code: http.StatusOK,
 			JSON: response,
@@ -2599,6 +2632,7 @@ func (rp *RequestPool) acknowledgeInterruptLists(
 		return
 	}
 	resp.Pos = types.NewSlidingSyncStreamToken(position, since.StreamToken).String()
+	rp.completeConnectionPosition(ctx, connState.ConnectionKey, position)
 }
 
 // committedPDUPosition returns the later of pos and the highest PDU stream

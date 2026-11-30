@@ -97,10 +97,11 @@ var release = Contract{
 // positions conservatively; older writers can still use the additive columns.
 // Level 29 stores effective depths for notification predecessor checkpoints.
 // Level 30 stores notification depth walk progress, which older builds ignore.
-// Level 31 adds retained server-key bodies and event-backed key retention,
-// which older builds ignore.
+// Level 31 adds retained server-key bodies and event-backed key retention.
+// Level 32 marks unfinished sliding-sync positions so cleanup can remove only
+// those. Older builds ignore both changes.
 const (
-	releaseLevel           = 31
+	releaseLevel           = 32
 	rollbackToLevel        = 27
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

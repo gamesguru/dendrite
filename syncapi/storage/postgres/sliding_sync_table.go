@@ -46,8 +46,8 @@ const deleteOldConnectionsSQL = `
 
 // SQL statements for position management.
 const insertConnectionPositionSQL = `
-	INSERT INTO syncapi_sliding_sync_connection_positions (connection_key, created_ts)
-	VALUES ($1, $2)
+	INSERT INTO syncapi_sliding_sync_connection_positions (connection_key, created_ts, incomplete)
+	VALUES ($1, $2, TRUE)
 	RETURNING connection_position
 `
 
@@ -170,7 +170,14 @@ const selectConnectionStreamsByPositionSQL = `
 // preserving newer positions which may belong to concurrent in-flight responses.
 const deleteOtherConnectionPositionsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_positions
-	WHERE connection_key = $1 AND connection_position < $2
+	WHERE connection_key = $1
+	  AND (connection_position < $2 OR (connection_position > $2 AND incomplete = TRUE))
+`
+
+const markConnectionPositionCompleteSQL = `
+	UPDATE syncapi_sliding_sync_connection_positions
+	SET incomplete = FALSE
+	WHERE connection_key = $1 AND connection_position = $2
 `
 
 // SQL statements for list management.
@@ -213,6 +220,7 @@ type slidingSyncStatements struct {
 	deleteOldConnectionsStmt              *sql.Stmt
 	insertConnectionPositionStmt          *sql.Stmt
 	selectConnectionPositionStmt          *sql.Stmt
+	markConnectionPositionCompleteStmt    *sql.Stmt
 	selectLatestConnectionPositionStmt    *sql.Stmt
 	insertRequiredStateStmt               *sql.Stmt
 	selectRequiredStateStmt               *sql.Stmt
@@ -247,6 +255,7 @@ func NewPostgresSlidingSyncTable(db *sql.DB) (tables.SlidingSync, error) {
 		{&s.deleteOldConnectionsStmt, deleteOldConnectionsSQL},
 		{&s.insertConnectionPositionStmt, insertConnectionPositionSQL},
 		{&s.selectConnectionPositionStmt, selectConnectionPositionSQL},
+		{&s.markConnectionPositionCompleteStmt, markConnectionPositionCompleteSQL},
 		{&s.selectLatestConnectionPositionStmt, selectLatestConnectionPositionSQL},
 		{&s.insertRequiredStateStmt, insertRequiredStateSQL},
 		{&s.selectRequiredStateStmt, selectRequiredStateSQL},
@@ -348,6 +357,14 @@ func (s *slidingSyncStatements) SelectConnectionPosition(
 		return nil, nil
 	}
 	return &pos, err
+}
+
+func (s *slidingSyncStatements) MarkConnectionPositionComplete(
+	ctx context.Context, txn *sql.Tx, connectionKey, connectionPosition int64,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.markConnectionPositionCompleteStmt)
+	_, err := stmt.ExecContext(ctx, connectionKey, connectionPosition)
+	return err
 }
 
 func (s *slidingSyncStatements) SelectLatestConnectionPosition(
