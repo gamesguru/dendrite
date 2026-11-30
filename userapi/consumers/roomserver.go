@@ -748,6 +748,12 @@ func (s *OutputRoomEventConsumer) localRoomMembers(ctx context.Context, roomID s
 func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, event *rstypes.HeaderedEvent) (int64, error) {
 	roomID := event.RoomID().String()
 	prevIDs := event.PrevEventIDs()
+	// Missing ancestry falls back to the deepest branch that can be resolved.
+	// That positive position is persisted with the notification and is not
+	// corrected if the missing event arrives later. A retry resumes the saved
+	// walk without rechecking that predecessor, so even a brief gap can leave a
+	// low position; propagating late-parent corrections into notification order
+	// and read status needs separate work.
 
 	// A previously completed attempt is authoritative and avoids re-walking
 	// this event's ancestry when JetStream redelivers the room event.
@@ -772,7 +778,7 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 	if len(progress) > 0 {
 		validProgress := json.Unmarshal(progress, &state) == nil && len(state.Stack) > 0 && state.Stack[0].EventID == event.EventID()
 		if validProgress {
-			validProgress = state.Stack[0].EventDepth == event.Depth() && state.Stack[0].matchesPrevEvents(prevIDs)
+			validProgress = state.Stack[0].EventDepth == event.Depth() && slices.Equal(state.Stack[0].PrevIDs, prevIDs)
 			seen := make(map[string]struct{}, len(state.Stack))
 			for _, frame := range state.Stack {
 				if frame.EventID == "" || frame.Next < 0 || frame.Next > len(frame.PrevIDs) || frame.MaxPrev < -1 {
@@ -789,18 +795,6 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 				if eventID == "" || partialDepth < 0 {
 					validProgress = false
 					break
-				}
-			}
-			for _, frame := range state.Stack {
-				if frame.RecheckNext < 0 || frame.RecheckNext > len(frame.MissingPrevIDs) {
-					validProgress = false
-					break
-				}
-				for _, missingID := range frame.MissingPrevIDs {
-					if missingID == "" {
-						validProgress = false
-						break
-					}
 				}
 			}
 		}
@@ -886,44 +880,6 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 		}
 
 		if frame.Next >= len(frame.PrevIDs) {
-			if frame.NeedsMissingRetry {
-				frame.NeedsMissingRetry = false
-				if err := persistProgress(); err != nil {
-					return 0, err
-				}
-				return 0, fmt.Errorf("notification predecessor lookup found missing ancestry; saved progress for retry")
-			}
-			if frame.RecheckNext < len(frame.MissingPrevIDs) {
-				if work >= maxNotificationDepthWork {
-					if err := persistProgress(); err != nil {
-						return 0, err
-					}
-					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
-				}
-				prevID := frame.MissingPrevIDs[frame.RecheckNext]
-				cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{prevID})
-				if err != nil {
-					return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
-				}
-				work++
-				frame.RecheckNext++
-				if prevDepth, ok := cachedDepths[prevID]; ok {
-					if prevDepth > frame.MaxPrev {
-						frame.MaxPrev = prevDepth
-					}
-					continue
-				}
-				var response rsapi.QueryEventsByIDResponse
-				if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: roomID, EventIDs: []string{prevID}}, &response); err != nil {
-					return 0, fmt.Errorf("query notification event predecessor %s: %w", prevID, err)
-				}
-				if slices.ContainsFunc(response.Events, func(found *rstypes.HeaderedEvent) bool {
-					return found.EventID() == prevID
-				}) {
-					frame.PrevIDs = append(slices.Clone(frame.PrevIDs), prevID)
-				}
-				continue
-			}
 			if work >= maxNotificationDepthWork {
 				if err := persistProgress(); err != nil {
 					return 0, err
@@ -1016,10 +972,8 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 		if predecessor == nil {
 			// Keep walking the other branches: one unavailable predecessor must
 			// not hide a deeper, resolvable branch. Persist the incomplete bit
-			// with the frame so a retry cannot turn its fallback into a checkpoint.
+			// with the frame so its fallback is never stored as a checkpoint.
 			frame.Incomplete = true
-			frame.NeedsMissingRetry = true
-			frame.MissingPrevIDs = append(frame.MissingPrevIDs, prevID)
 			frame.Next++
 			continue
 		}
@@ -1038,29 +992,12 @@ type notificationDepthWalk struct {
 }
 
 type notificationDepthFrame struct {
-	EventID           string   `json:"event_id"`
-	EventDepth        int64    `json:"event_depth"`
-	PrevIDs           []string `json:"prev_ids"`
-	Next              int      `json:"next"`
-	MaxPrev           int64    `json:"max_prev"`
-	Incomplete        bool     `json:"incomplete,omitempty"`
-	NeedsMissingRetry bool     `json:"needs_missing_retry,omitempty"`
-	MissingPrevIDs    []string `json:"missing_prev_ids,omitempty"`
-	RecheckNext       int      `json:"recheck_next,omitempty"`
-}
-
-// matchesPrevEvents reports whether a saved frame belongs to an event with these
-// prev events. Predecessors found when rechecked follow them in PrevIDs.
-func (f notificationDepthFrame) matchesPrevEvents(prevIDs []string) bool {
-	if len(f.PrevIDs) < len(prevIDs) || !slices.Equal(f.PrevIDs[:len(prevIDs)], prevIDs) {
-		return false
-	}
-	for _, recovered := range f.PrevIDs[len(prevIDs):] {
-		if !slices.Contains(f.MissingPrevIDs, recovered) {
-			return false
-		}
-	}
-	return true
+	EventID    string   `json:"event_id"`
+	EventDepth int64    `json:"event_depth"`
+	PrevIDs    []string `json:"prev_ids"`
+	Next       int      `json:"next"`
+	MaxPrev    int64    `json:"max_prev"`
+	Incomplete bool     `json:"incomplete,omitempty"`
 }
 
 type notificationDepthResult struct {

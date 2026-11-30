@@ -74,11 +74,20 @@ latest events before deciding whether recovery succeeded; do not edit or replace
 
 `last` writes that file before it asks you to confirm. If you did not confirm,
 or the import did not happen, and the room then changed, `last` stops because the
-file is out of date. Review the change and check that 4866 is still not
-recovered. Only then move the file aside and rerun `last`:
+saved baseline and expected frontier are out of date. Review the change and
+check that 4866 is still rejected and has not been sent to output. Then preserve
+the old baseline, record a new one, preserve the old expected frontier, and rerun
+`last`:
 
 ```bash
-mv "$WORKDIR/expected_latest" "$WORKDIR/expected_latest.old"
+stamp=$(date +%Y%m%d%H%M%S%N)
+mv "$WORKDIR/baseline_state" "$WORKDIR/baseline_state.old.$stamp"
+mv "$WORKDIR/baseline_latest" "$WORKDIR/baseline_latest.old.$stamp"
+$S baseline
+if [[ -e $WORKDIR/expected_latest ]]; then
+  mv "$WORKDIR/expected_latest" "$WORKDIR/expected_latest.old.$stamp"
+fi
+$S last
 ```
 
 Run `verify` before you resume anything that sends to the room. New events move
@@ -89,8 +98,9 @@ real change (such as a join or a new message) that moved current state or the
 latest events. Then keep the old files and record a new baseline:
 
 ```bash
-mv "$WORKDIR/baseline_state" "$WORKDIR/baseline_state.old"
-mv "$WORKDIR/baseline_latest" "$WORKDIR/baseline_latest.old"
+stamp=$(date +%Y%m%d%H%M%S%N)
+mv "$WORKDIR/baseline_state" "$WORKDIR/baseline_state.old.$stamp"
+mv "$WORKDIR/baseline_latest" "$WORKDIR/baseline_latest.old.$stamp"
 $S baseline
 ```
 
