@@ -379,18 +379,18 @@ jobs:
             -f build/scripts/Complement${{ matrix.postgres }}.Dockerfile \
             -t complement-dendrite:${{ matrix.image }} .
 
-      # Run Complement. tests/msc4521 has its own commands below so each group
-      # is reported and timed separately; tests/linkproxy is not run here.
+      # Run Complement. tests/msc4521 has its own command below, deliberately
+      # without -run: a name filter silently drops groups it does not list.
+      # tests/linkproxy is not run here.
       - run: |
           set -o pipefail &&
           (set +e; \
            go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
            go test -v -json -timeout 1h -tags zendrite_blacklist -run '^TestMSC3389RedactionStripsRelationInOlderVersions$' ./tests/msc3389; target_status=$?; \
-           go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Primitives|Compatibility)' ./tests/msc4521/...; msc_status=$?; \
-           go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Convergence|Adversarial)' ./tests/msc4521/...; msc_status2=$?; \
+           go test -v -json -timeout 1h -tags zendrite_blacklist ./tests/msc4521/...; msc_status=$?; \
            if [ $test_status -ne 0 ]; then exit $test_status; fi; \
            if [ $target_status -ne 0 ]; then exit $target_status; fi; \
-           if [ $msc_status -ne 0 ]; then exit $msc_status; fi; exit $msc_status2) 2>&1 | gotestfmt -hide all
+           exit $msc_status) 2>&1 | gotestfmt -hide all
         shell: bash
         name: Run Complement Tests
         env:
