@@ -2971,6 +2971,21 @@ func (d *Database) GetAllPartialStateRooms(ctx context.Context) ([]types.RoomNID
 	return d.PartialStateTable.SelectAllPartialStateRooms(ctx, nil)
 }
 
+// GetPartialStateRoomIDs returns the IDs of all rooms that currently have partial
+// state. It reads the IDs in one query: callers run on the device-list and sync
+// hot paths, where looking each room up separately gets slow as the number of
+// unfinished partial-state rooms grows.
+func (d *Database) GetPartialStateRoomIDs(ctx context.Context) ([]string, error) {
+	roomNIDs, err := d.PartialStateTable.SelectAllPartialStateRooms(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(roomNIDs) == 0 {
+		return nil, nil
+	}
+	return d.RoomsTable.BulkSelectRoomIDs(ctx, nil, roomNIDs)
+}
+
 // RoomIDFromNID returns the room ID for a given room NID.
 func (d *Database) RoomIDFromNID(ctx context.Context, roomNID types.RoomNID) (string, error) {
 	roomIDs, err := d.RoomsTable.BulkSelectRoomIDs(ctx, nil, []types.RoomNID{roomNID})

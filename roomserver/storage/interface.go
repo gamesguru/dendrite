@@ -292,6 +292,9 @@ type Database interface {
 	GetPartialStateDeviceListStreamID(ctx context.Context, roomNID types.RoomNID) (int64, error)
 	// GetAllPartialStateRooms returns all rooms that currently have partial state
 	GetAllPartialStateRooms(ctx context.Context) ([]types.RoomNID, error)
+	// GetPartialStateRoomIDs returns the IDs of all rooms that currently have
+	// partial state, in one query rather than one query per room.
+	GetPartialStateRoomIDs(ctx context.Context) ([]string, error)
 	// RoomIDFromNID returns the room ID for a given room NID
 	RoomIDFromNID(ctx context.Context, roomNID types.RoomNID) (string, error)
 }

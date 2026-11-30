@@ -640,20 +640,7 @@ func (r *RoomserverInternalAPI) RoomIDFromNID(ctx context.Context, roomNID types
 // GetPartialStateRoomIDs returns the room IDs of all rooms currently in partial state (MSC3706 faster joins).
 // This is used by sync to filter rooms that may have incomplete state.
 func (r *RoomserverInternalAPI) GetPartialStateRoomIDs(ctx context.Context) ([]string, error) {
-	roomNIDs, err := r.DB.GetAllPartialStateRooms(ctx)
-	if err != nil {
-		return nil, err
-	}
-	roomIDs := make([]string, 0, len(roomNIDs))
-	for _, nid := range roomNIDs {
-		roomID, err := r.DB.RoomIDFromNID(ctx, nid)
-		if err != nil {
-			// Skip rooms we can't look up
-			continue
-		}
-		roomIDs = append(roomIDs, roomID)
-	}
-	return roomIDs, nil
+	return r.DB.GetPartialStateRoomIDs(ctx)
 }
 
 // AwaitRoomFullState blocks until the room has full state, which is at once for a
