@@ -37,6 +37,13 @@ func (a *UserInternalAPI) QueryKeyChanges(ctx context.Context, req *api.QueryKey
 	}
 	res.Offset = latest
 	res.UserIDs = userIDs
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"from":            req.Offset,
+		"to":              req.ToOffset,
+		"response_offset": latest,
+		"user_count":      len(userIDs),
+		"user_ids":        userIDs,
+	}).Trace("Read key changes")
 	return nil
 }
 
@@ -443,7 +450,8 @@ func (a *UserInternalAPI) remoteKeysFromDatabase(
 			// Keys for specific devices can come from the db when we hold them all. When all
 			// devices are requested we can only do so for users whose device list we track,
 			// as otherwise we don't know if a device has just been added.
-			if _, isTracked := tracked[userID]; len(deviceIDs) > 0 || isTracked {
+			_, isTracked := tracked[userID]
+			if len(deviceIDs) > 0 || isTracked {
 				err := a.populateResponseWithDeviceKeysFromDatabase(ctx, res, respMu, userID, deviceIDs)
 				if err == nil {
 					continue
@@ -455,6 +463,10 @@ func (a *UserInternalAPI) remoteKeysFromDatabase(
 				}
 			}
 			// fetch device lists from remote
+			util.GetLogger(ctx).WithFields(logrus.Fields{
+				"user_id":             userID,
+				"tracked_device_list": isTracked,
+			}).Trace("Fetching device list from the remote server")
 			if _, ok := fetchRemote[domain]; !ok {
 				fetchRemote[domain] = make(map[string][]string)
 			}

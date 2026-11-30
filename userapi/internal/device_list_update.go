@@ -1071,6 +1071,7 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	util.GetLogger(ctx).WithFields(logrus.Fields{
 		"user_id":      res.UserID,
 		"device_count": len(keys),
+		"stream_id":    res.StreamID,
 	}).Trace("DeviceListUpdater announced fresh device list")
 	return nil
 }

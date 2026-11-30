@@ -28,6 +28,11 @@ type KeyChange struct {
 // ProduceKeyChanges creates new change events for each key.
 func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
 	userToDeviceCount := make(map[string]int)
+	// The change ID and the update's stream ID link this notification to the
+	// device-list update that caused it. /sync logs the key-change range it read,
+	// so a notification can be matched to the update instead of just to a user.
+	deviceChangeIDs := make(map[string][]int64)
+	streamIDs := make(map[string][]int64)
 	for _, key := range keys {
 		id, err := p.DB.StoreKeyChange(context.Background(), key.UserID)
 		if err != nil {
@@ -52,11 +57,15 @@ func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
 		}
 
 		userToDeviceCount[key.UserID]++
+		deviceChangeIDs[key.UserID] = append(deviceChangeIDs[key.UserID], id)
+		streamIDs[key.UserID] = append(streamIDs[key.UserID], key.StreamID)
 	}
 	for userID, count := range userToDeviceCount {
 		logrus.WithFields(logrus.Fields{
-			"user_id":         userID,
-			"num_key_changes": count,
+			"user_id":           userID,
+			"num_key_changes":   count,
+			"device_change_ids": deviceChangeIDs[userID],
+			"stream_ids":        streamIDs[userID],
 		}).Tracef("Produced to key change topic '%s'", p.Topic)
 	}
 	return nil
