@@ -341,11 +341,19 @@ func (a *FederationInternalAPI) QueryServerKeys(
 				util.GetLogger(ctx).WithError(updateErr).Warn("failed to UpdateNotaryKeys for historical query")
 			}
 		}
-		history, err := a.db.GetNotaryKeyHistory(ctx, req.ServerName, req.KeyIDs())
+		limit := req.HistoricalLimit
+		if limit <= 0 {
+			limit = api.DefaultNotaryHistoricalLimit
+		}
+		if limit > api.DefaultNotaryHistoricalLimit {
+			limit = api.DefaultNotaryHistoricalLimit
+		}
+		history, next, err := a.db.GetNotaryKeyHistory(ctx, req.ServerName, req.KeyIDs(), limit, req.HistoricalFrom)
 		if err != nil {
 			return fmt.Errorf("failed to read retained notary history: %w", err)
 		}
 		res.ServerKeys = history
+		res.NextHistoricalFrom = next
 		return nil
 	}
 	// attempt to satisfy the entire request from the cache first

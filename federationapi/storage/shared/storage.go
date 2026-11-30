@@ -8,13 +8,18 @@ package shared
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	federationapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/shared/receipt"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/tables"
 	"codefloe.com/pat-s/zendrite/federationapi/types"
@@ -409,43 +414,121 @@ func (d *Database) GetNotaryKeysIncludingExpired(
 	return sks, err
 }
 
-// GetNotaryKeyHistory returns every retained response for the server that
-// contains one of optKeyIDs. It does not use the ordinary metadata selection.
+// GetNotaryKeyHistory returns one deterministic page of retained responses for
+// the server that contain one of optKeyIDs. It does not use the ordinary
+// metadata selection. The page is ordered by descending valid_until_ts, then
+// ascending canonical payload digest. from resumes after that digest; the
+// returned cursor is empty when no further payloads remain.
 func (d *Database) GetNotaryKeyHistory(
-	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID,
-) (sks []gomatrixserverlib.ServerKeys, err error) {
+	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string,
+) (sks []gomatrixserverlib.ServerKeys, next string, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
 		if err != nil {
 			return err
 		}
-		if len(optKeyIDs) == 0 {
-			sks = all
-			return nil
-		}
 		want := make(map[gomatrixserverlib.KeyID]struct{}, len(optKeyIDs))
 		for _, id := range optKeyIDs {
 			want[id] = struct{}{}
 		}
+		type payloadWithDigest struct {
+			keys   gomatrixserverlib.ServerKeys
+			digest string
+		}
+		seen := make(map[string]struct{}, len(all))
+		items := make([]payloadWithDigest, 0, len(all))
 		for _, sk := range all {
-			matched := false
-			for id := range want {
-				if _, ok := sk.VerifyKeys[id]; ok {
-					matched = true
-					break
+			if len(want) > 0 {
+				matched := false
+				for id := range want {
+					if _, ok := sk.VerifyKeys[id]; ok {
+						matched = true
+						break
+					}
+					if _, ok := sk.OldVerifyKeys[id]; ok {
+						matched = true
+						break
+					}
 				}
-				if _, ok := sk.OldVerifyKeys[id]; ok {
-					matched = true
+				if !matched {
+					continue
+				}
+			}
+			digest, digestErr := canonicalPayloadDigest(sk)
+			if digestErr != nil {
+				return digestErr
+			}
+			if _, ok := seen[digest]; ok {
+				continue
+			}
+			seen[digest] = struct{}{}
+			items = append(items, payloadWithDigest{keys: sk, digest: digest})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].keys.ValidUntilTS != items[j].keys.ValidUntilTS {
+				return items[i].keys.ValidUntilTS > items[j].keys.ValidUntilTS
+			}
+			return items[i].digest < items[j].digest
+		})
+
+		start := 0
+		if from != "" {
+			start = -1
+			for i := range items {
+				if items[i].digest == from {
+					start = i + 1
 					break
 				}
 			}
-			if matched {
-				sks = append(sks, sk)
+			if start < 0 {
+				return federationapi.ErrUnknownHistoricalCursor
 			}
+		}
+		if limit <= 0 {
+			limit = len(items)
+		}
+		end := start + limit
+		if end > len(items) {
+			end = len(items)
+		}
+		for i := start; i < end; i++ {
+			sks = append(sks, items[i].keys)
+		}
+		if end < len(items) && end > start {
+			next = items[end-1].digest
 		}
 		return nil
 	})
-	return sks, err
+	return sks, next, err
+}
+
+// canonicalPayloadDigest implements the MSC4499 payload identity: SHA-256 over
+// canonical JSON with signatures and unsigned removed.
+func canonicalPayloadDigest(sk gomatrixserverlib.ServerKeys) (string, error) {
+	var payload map[string]json.RawMessage
+	raw := sk.Raw
+	if len(raw) == 0 {
+		encoded, err := json.Marshal(sk.ServerKeyFields)
+		if err != nil {
+			return "", err
+		}
+		raw = encoded
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	delete(payload, "signatures")
+	delete(payload, "unsigned")
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	canonical, err := gomatrixserverlib.CanonicalJSON(encoded)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
 func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {

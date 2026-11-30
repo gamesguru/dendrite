@@ -40,6 +40,19 @@ CREATE TABLE IF NOT EXISTS keydb_server_keys (
 );
 
 CREATE INDEX IF NOT EXISTS keydb_server_name_and_key_id ON keydb_server_keys (server_name_and_key_id);
+
+-- Every body ever retained for a key ID, including superseded colliding
+-- bodies. The ordinary key cache above keeps only the current body.
+CREATE TABLE IF NOT EXISTS keydb_server_key_bodies (
+	server_name TEXT NOT NULL,
+	server_key_id TEXT NOT NULL,
+	server_name_and_key_id TEXT NOT NULL,
+	valid_until_ts BIGINT NOT NULL,
+	expired_ts BIGINT NOT NULL,
+	server_key TEXT NOT NULL,
+	PRIMARY KEY (server_name, server_key_id, server_key)
+);
+CREATE INDEX IF NOT EXISTS keydb_server_key_bodies_name_and_key_id ON keydb_server_key_bodies (server_name_and_key_id);
 `
 
 const bulkSelectServerSigningKeysSQL = "" +
@@ -52,12 +65,27 @@ const upsertServerSigningKeysSQL = "" +
 	" server_name_and_key_id, valid_until_ts, expired_ts, server_key)" +
 	" VALUES ($1, $2, $3, $4, $5, $6)" +
 	" ON CONFLICT ON CONSTRAINT keydb_server_keys_unique" +
-	" DO UPDATE SET valid_until_ts = $4, expired_ts = GREATEST(keydb_server_keys.expired_ts, $5)" +
+	" DO UPDATE SET valid_until_ts = $4, expired_ts = GREATEST(keydb_server_keys.expired_ts, $5), server_key = EXCLUDED.server_key" +
 	" WHERE keydb_server_keys.server_key = EXCLUDED.server_key OR keydb_server_keys.valid_until_ts <= $4"
 
+const bulkSelectServerKeyBodiesSQL = "" +
+	"SELECT server_name, server_key_id, valid_until_ts, expired_ts, " +
+	"   server_key FROM keydb_server_key_bodies" +
+	" WHERE server_name_and_key_id = ANY($1)"
+
+const upsertServerKeyBodiesSQL = "" +
+	"INSERT INTO keydb_server_key_bodies (server_name, server_key_id," +
+	" server_name_and_key_id, valid_until_ts, expired_ts, server_key)" +
+	" VALUES ($1, $2, $3, $4, $5, $6)" +
+	" ON CONFLICT (server_name, server_key_id, server_key)" +
+	" DO UPDATE SET valid_until_ts = GREATEST(keydb_server_key_bodies.valid_until_ts, $4)," +
+	" expired_ts = GREATEST(keydb_server_key_bodies.expired_ts, $5)"
+
 type serverSigningKeyStatements struct {
-	bulkSelectServerKeysStmt *sql.Stmt
-	upsertServerKeysStmt     *sql.Stmt
+	bulkSelectServerKeysStmt      *sql.Stmt
+	bulkSelectServerKeyBodiesStmt *sql.Stmt
+	upsertServerKeysStmt          *sql.Stmt
+	upsertServerKeyBodiesStmt     *sql.Stmt
 }
 
 func NewPostgresServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatements, err error) {
@@ -68,7 +96,9 @@ func NewPostgresServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatement
 	}
 	return s, sqlutil.StatementList{
 		{&s.bulkSelectServerKeysStmt, bulkSelectServerSigningKeysSQL},
+		{&s.bulkSelectServerKeyBodiesStmt, bulkSelectServerKeyBodiesSQL},
 		{&s.upsertServerKeysStmt, upsertServerSigningKeysSQL},
+		{&s.upsertServerKeyBodiesStmt, upsertServerKeyBodiesSQL},
 	}.Prepare(db)
 }
 
@@ -121,6 +151,62 @@ func (s *serverSigningKeyStatements) UpsertServerKeys(
 	key gomatrixserverlib.PublicKeyLookupResult,
 ) error {
 	stmt := sqlutil.TxStmt(txn, s.upsertServerKeysStmt)
+	_, err := stmt.ExecContext(
+		ctx,
+		string(request.ServerName),
+		string(request.KeyID),
+		nameAndKeyID(request),
+		key.ValidUntilTS,
+		key.ExpiredTS,
+		key.Key.Encode(),
+	)
+	return err
+}
+
+func (s *serverSigningKeyStatements) BulkSelectServerKeyBodies(
+	ctx context.Context, txn *sql.Tx,
+	requests map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp,
+) (map[gomatrixserverlib.PublicKeyLookupRequest][]gomatrixserverlib.PublicKeyLookupResult, error) {
+	var nameAndKeyIDs []string
+	for request := range requests {
+		nameAndKeyIDs = append(nameAndKeyIDs, nameAndKeyID(request))
+	}
+	stmt := sqlutil.TxStmt(txn, s.bulkSelectServerKeyBodiesStmt)
+	rows, err := stmt.QueryContext(ctx, nameAndKeyIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "BulkSelectServerKeyBodies: rows.close() failed")
+	results := map[gomatrixserverlib.PublicKeyLookupRequest][]gomatrixserverlib.PublicKeyLookupResult{}
+	for rows.Next() {
+		var serverName, keyID, key string
+		var validUntilTS, expiredTS int64
+		if err = rows.Scan(&serverName, &keyID, &validUntilTS, &expiredTS, &key); err != nil {
+			return nil, err
+		}
+		var vk gomatrixserverlib.VerifyKey
+		if err = vk.Key.Decode(key); err != nil {
+			return nil, err
+		}
+		request := gomatrixserverlib.PublicKeyLookupRequest{
+			ServerName: spec.ServerName(serverName),
+			KeyID:      gomatrixserverlib.KeyID(keyID),
+		}
+		results[request] = append(results[request], gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    vk,
+			ValidUntilTS: spec.Timestamp(validUntilTS),
+			ExpiredTS:    spec.Timestamp(expiredTS),
+		})
+	}
+	return results, rows.Err()
+}
+
+func (s *serverSigningKeyStatements) UpsertServerKeyBody(
+	ctx context.Context, txn *sql.Tx,
+	request gomatrixserverlib.PublicKeyLookupRequest,
+	key gomatrixserverlib.PublicKeyLookupResult,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.upsertServerKeyBodiesStmt)
 	_, err := stmt.ExecContext(
 		ctx,
 		string(request.ServerName),

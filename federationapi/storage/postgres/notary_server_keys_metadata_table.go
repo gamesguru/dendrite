@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS federationsender_notary_server_keys_retention (
 	key_id TEXT NOT NULL,
 	expired_ts BIGINT NOT NULL,
 	corroborated BOOLEAN NOT NULL,
+	event_backed BOOLEAN NOT NULL DEFAULT FALSE,
 	UNIQUE (server_name, key_id)
 );
 `
@@ -88,10 +89,16 @@ ON CONFLICT (server_name, key_id) DO UPDATE SET
 	corroborated = federationsender_notary_server_keys_retention.corroborated OR EXCLUDED.corroborated
 `
 
+const markKeyEventBackedSQL = `
+INSERT INTO federationsender_notary_server_keys_retention (server_name, key_id, expired_ts, corroborated, event_backed)
+VALUES ($1, $2, 0, FALSE, TRUE)
+ON CONFLICT (server_name, key_id) DO UPDATE SET event_backed = TRUE
+`
+
 const evictRetiredMetadataSQL = `
 DELETE FROM federationsender_notary_server_keys_metadata WHERE server_name = $1 AND key_id IN (
 	SELECT key_id FROM federationsender_notary_server_keys_retention
-	WHERE server_name = $1 AND expired_ts > 0
+	WHERE server_name = $1 AND expired_ts > 0 AND event_backed = FALSE
 	ORDER BY expired_ts DESC, key_id ASC OFFSET $2
 )
 `
@@ -99,7 +106,7 @@ DELETE FROM federationsender_notary_server_keys_metadata WHERE server_name = $1 
 const evictRetiredRetentionSQL = `
 DELETE FROM federationsender_notary_server_keys_retention WHERE server_name = $1 AND key_id IN (
 	SELECT key_id FROM federationsender_notary_server_keys_retention
-	WHERE server_name = $1 AND expired_ts > 0
+	WHERE server_name = $1 AND expired_ts > 0 AND event_backed = FALSE
 	ORDER BY expired_ts DESC, key_id ASC OFFSET $2
 )
 `
@@ -113,6 +120,7 @@ type notaryServerKeysMetadataStatements struct {
 	selectNotaryKeyMetadataStmt            *sql.Stmt
 	deleteUnusedServerKeysJSONStmt         *sql.Stmt
 	upsertKeyRetentionStmt                 *sql.Stmt
+	markKeyEventBackedStmt                 *sql.Stmt
 	evictRetiredMetadataStmt               *sql.Stmt
 	evictRetiredRetentionStmt              *sql.Stmt
 }
@@ -125,6 +133,11 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 	if err != nil {
 		return
 	}
+	// Existing databases predate event-backed retention; add the column once.
+	if _, err = db.Exec(`ALTER TABLE federationsender_notary_server_keys_retention
+		ADD COLUMN IF NOT EXISTS event_backed BOOLEAN NOT NULL DEFAULT FALSE`); err != nil {
+		return
+	}
 
 	return s, sqlutil.StatementList{
 		{&s.upsertServerKeysStmt, upsertServerKeysSQL},
@@ -134,6 +147,7 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 		{&s.selectNotaryKeyMetadataStmt, selectNotaryKeyMetadataSQL},
 		{&s.deleteUnusedServerKeysJSONStmt, deleteUnusedServerKeysJSONSQL},
 		{&s.upsertKeyRetentionStmt, upsertKeyRetentionSQL},
+		{&s.markKeyEventBackedStmt, markKeyEventBackedSQL},
 		{&s.evictRetiredMetadataStmt, evictRetiredMetadataSQL},
 		{&s.evictRetiredRetentionStmt, evictRetiredRetentionSQL},
 	}.Prepare(db)
@@ -146,6 +160,15 @@ func (s *notaryServerKeysMetadataStatements) UpsertKeyRetention(
 	stmt := txn.Stmt(s.upsertKeyRetentionStmt)
 	defer internal.CloseAndLogIfError(ctx, stmt, "UpsertKeyRetention: failed to close statement")
 	_, err := stmt.ExecContext(ctx, serverName, keyID, expiredTS, corroborated)
+	return err
+}
+
+func (s *notaryServerKeysMetadataStatements) MarkKeyEventBacked(
+	ctx context.Context, txn *sql.Tx, serverName spec.ServerName, keyID gomatrixserverlib.KeyID,
+) error {
+	stmt := txn.Stmt(s.markKeyEventBackedStmt)
+	defer internal.CloseAndLogIfError(ctx, stmt, "MarkKeyEventBacked: failed to close statement")
+	_, err := stmt.ExecContext(ctx, serverName, keyID)
 	return err
 }
 

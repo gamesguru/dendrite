@@ -20,6 +20,7 @@ column federationsender_notary_server_keys_metadata | key_id | text | NO |
 column federationsender_notary_server_keys_metadata | notary_id | bigint | NO |
 column federationsender_notary_server_keys_metadata | server_name | text | NO |
 column federationsender_notary_server_keys_retention | corroborated | boolean | NO |
+column federationsender_notary_server_keys_retention | event_backed | boolean | NO | false
 column federationsender_notary_server_keys_retention | expired_ts | bigint | NO |
 column federationsender_notary_server_keys_retention | key_id | text | NO |
 column federationsender_notary_server_keys_retention | server_name | text | NO |
@@ -43,6 +44,12 @@ column federationsender_relay_servers | server_name | text | NO |
 column federationsender_retry_state | failure_count | integer | NO | 0
 column federationsender_retry_state | retry_until | bigint | NO | 0
 column federationsender_retry_state | server_name | text | NO |
+column keydb_server_key_bodies | expired_ts | bigint | NO |
+column keydb_server_key_bodies | server_key | text | NO |
+column keydb_server_key_bodies | server_key_id | text | NO |
+column keydb_server_key_bodies | server_name | text | NO |
+column keydb_server_key_bodies | server_name_and_key_id | text | NO |
+column keydb_server_key_bodies | valid_until_ts | bigint | NO |
 column keydb_server_keys | expired_ts | bigint | NO |
 column keydb_server_keys | server_key | text | NO |
 column keydb_server_keys | server_key_id | text | NO |
@@ -572,6 +579,8 @@ index federationsender_queue_pdus | federationsender_queue_pdus_server_name_idx 
 index federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | CREATE UNIQUE INDEX federationsender_relay_server_server_name_relay_server_name_key ON public.federationsender_relay_servers USING btree (server_name, relay_server_name)
 index federationsender_relay_servers | federationsender_relay_servers_server_name_idx | CREATE INDEX federationsender_relay_servers_server_name_idx ON public.federationsender_relay_servers USING btree (server_name)
 index federationsender_retry_state | federationsender_retry_state_pkey | CREATE UNIQUE INDEX federationsender_retry_state_pkey ON public.federationsender_retry_state USING btree (server_name)
+index keydb_server_key_bodies | keydb_server_key_bodies_name_and_key_id | CREATE INDEX keydb_server_key_bodies_name_and_key_id ON public.keydb_server_key_bodies USING btree (server_name_and_key_id)
+index keydb_server_key_bodies | keydb_server_key_bodies_pkey | CREATE UNIQUE INDEX keydb_server_key_bodies_pkey ON public.keydb_server_key_bodies USING btree (server_name, server_key_id, server_key)
 index keydb_server_keys | keydb_server_keys_unique | CREATE UNIQUE INDEX keydb_server_keys_unique ON public.keydb_server_keys USING btree (server_name, server_key_id)
 index keydb_server_keys | keydb_server_name_and_key_id | CREATE INDEX keydb_server_name_and_key_id ON public.keydb_server_keys USING btree (server_name_and_key_id)
 index keyserver_cross_signing_keys | keyserver_cross_signing_keys_pkey | CREATE UNIQUE INDEX keyserver_cross_signing_keys_pkey ON public.keyserver_cross_signing_keys USING btree (user_id, key_type)
@@ -774,6 +783,7 @@ constraint federationsender_notary_server_keys_retention | federationsender_nota
 constraint federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | UNIQUE (room_id, server_name, peek_id)
 constraint federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | UNIQUE (server_name, relay_server_name)
 constraint federationsender_retry_state | federationsender_retry_state_pkey | PRIMARY KEY (server_name)
+constraint keydb_server_key_bodies | keydb_server_key_bodies_pkey | PRIMARY KEY (server_name, server_key_id, server_key)
 constraint keydb_server_keys | keydb_server_keys_unique | UNIQUE (server_name, server_key_id)
 constraint keyserver_cross_signing_keys | keyserver_cross_signing_keys_pkey | PRIMARY KEY (user_id, key_type)
 constraint keyserver_cross_signing_sigs | keyserver_cross_signing_sigs_pkey | PRIMARY KEY (origin_user_id, origin_key_id, target_user_id, target_key_id)

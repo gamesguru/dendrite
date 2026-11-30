@@ -505,8 +505,8 @@ func (d *InMemoryFederationDatabase) GetNotaryKeysIncludingExpired(ctx context.C
 	return nil, nil
 }
 
-func (d *InMemoryFederationDatabase) GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error) {
-	return nil, nil
+func (d *InMemoryFederationDatabase) GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string) ([]gomatrixserverlib.ServerKeys, string, error) {
+	return nil, "", nil
 }
 
 func (d *InMemoryFederationDatabase) DeleteExpiredEDUs(ctx context.Context) error {
