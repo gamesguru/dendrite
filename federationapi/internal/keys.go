@@ -65,7 +65,7 @@ func (s *FederationInternalAPI) FetchKeys(
 		}
 
 		// Ask the fetcher to look up our keys.
-		if err := s.handleFetcherKeys(ctx, now, fetcher, requests, results); err != nil { //nolint:contextcheck
+		if err := s.handleFetcherKeys(ctx, fetcher, requests, results); err != nil { //nolint:contextcheck
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"fetcher_name": fetcher.FetcherName(),
 			}).Errorf("Failed to retrieve %d key(s)", len(requests))
@@ -185,7 +185,6 @@ func (s *FederationInternalAPI) handleDatabaseKeys(
 // the remaining requests.
 func (s *FederationInternalAPI) handleFetcherKeys(
 	ctx context.Context,
-	now spec.Timestamp,
 	fetcher gomatrixserverlib.KeyFetcher,
 	requests map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp,
 	results map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult,

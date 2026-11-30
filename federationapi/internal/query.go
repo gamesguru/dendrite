@@ -124,7 +124,7 @@ func (a *FederationInternalAPI) fetchServerKeysDirectlyUncoalesced(
 	if err = a.federation.DoRequestAndParseResponse(ctx, req, &raw); err != nil {
 		return nil, err
 	}
-	keys, err := validateServerKeyJSON(raw, time.Now())
+	keys, err := validateServerKeyJSON(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (a *FederationInternalAPI) fetchServerKeysDirectlyUncoalesced(
 
 // validateServerKeyJSON applies the MSC4499 structural constraints that
 // encoding/json cannot express: duplicate object keys and malformed key maps.
-func validateServerKeyJSON(raw json.RawMessage, now time.Time) (gomatrixserverlib.ServerKeys, error) {
+func validateServerKeyJSON(raw json.RawMessage) (gomatrixserverlib.ServerKeys, error) {
 	var keys gomatrixserverlib.ServerKeys
 	if err := checkDuplicateJSONKeys(raw); err != nil {
 		return keys, err
@@ -306,7 +306,7 @@ func (a *FederationInternalAPI) fetchServerKeysFromCache(
 }
 
 // storeFetchedKeys copies an admitted notary payload into the key cache.
-func (a *FederationInternalAPI) storeFetchedKeys(serverKeys *gomatrixserverlib.ServerKeys) {
+func (a *FederationInternalAPI) storeFetchedKeys(ctx context.Context, serverKeys *gomatrixserverlib.ServerKeys) {
 	if serverKeys == nil {
 		return
 	}
@@ -326,8 +326,8 @@ func (a *FederationInternalAPI) storeFetchedKeys(serverKeys *gomatrixserverlib.S
 			ValidUntilTS: gomatrixserverlib.PublicKeyNotValid,
 		}
 	}
-	if err := a.StoreKeys(context.Background(), results); err != nil { //nolint:contextcheck
-		util.GetLogger(context.Background()).WithError(err).Warn("failed to cache notary-admitted keys in the key database")
+	if err := a.StoreKeys(ctx, results); err != nil {
+		util.GetLogger(ctx).WithError(err).Warn("failed to cache notary-admitted keys in the key database")
 	}
 }
 
@@ -336,7 +336,7 @@ func (a *FederationInternalAPI) QueryServerKeys(
 ) error {
 	if req.IncludeHistorical {
 		if serverKeys, err := a.fetchServerKeysDirectly(ctx, req.ServerName); err == nil {
-			a.storeFetchedKeys(serverKeys)
+			a.storeFetchedKeys(ctx, serverKeys)
 			if updateErr := a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); updateErr != nil { //nolint:contextcheck
 				util.GetLogger(ctx).WithError(updateErr).Warn("failed to UpdateNotaryKeys for historical query")
 			}
@@ -379,7 +379,7 @@ func (a *FederationInternalAPI) QueryServerKeys(
 	// A notary fetch is also authenticated key evidence for this server. Put
 	// the admitted bodies in the key cache so event verification can use a
 	// newer body immediately, even when it has not queried the notary itself.
-	a.storeFetchedKeys(serverKeys)
+	a.storeFetchedKeys(ctx, serverKeys)
 
 	// cache it!
 	if err = a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); err != nil { //nolint:contextcheck

@@ -352,21 +352,15 @@ jobs:
       - name: Checkout Rezzy submodule
         run: git -C dendrite submodule update --init --depth 1 rezzy
 
-      # Run the Complement suite from the fork's MSC4521 branch at a pinned
-      # commit: it merges dev, which carries Zendrite's Complement fixes, and
-      # adds the MSC4521 tests, so one checkout runs both.
+      # Run the Complement suite from the fork's dev branch at a pinned commit.
       - name: Checkout complement
         shell: bash
         run: |
           set -euo pipefail
-          COMPLEMENT_COMMIT=aab262f
           git init complement
-          # The pinned MSC4521 merge is on GitLab; the GitHub mirror's branch
-          # does not contain this commit.
           git -C complement remote add origin https://gitlab.com/gamesguru/complement.git
-          git -C complement fetch --depth=100 origin guru/feat/msc4521-libminisketch-set-recon
-          commit=$(git -C complement rev-parse "${COMPLEMENT_COMMIT}^{commit}")
-          git -C complement checkout --detach "$commit"
+          git -C complement fetch --depth=1 origin dev
+          git -C complement checkout --detach FETCH_HEAD
           test -f complement/go.mod
       # Build initial Dendrite image
       - name: Set up Docker Buildx

@@ -123,7 +123,12 @@ func recentlyFailed(cache *sync.Map, key string) bool {
 	if !ok {
 		return false
 	}
-	if time.Since(value.(time.Time)) >= missingStateFailureTTL {
+	failedAt, ok := value.(time.Time)
+	if !ok {
+		cache.Delete(key)
+		return false
+	}
+	if time.Since(failedAt) >= missingStateFailureTTL {
 		cache.Delete(key)
 		return false
 	}

@@ -1645,7 +1645,8 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		"backwards":   r.backwardOrdering,
 	}).Debug("handleEmptyEventsSlice: backward extremities")
 	// Check if we have backward extremities for this room.
-	if len(backwardExtremities) > 0 {
+	switch {
+	case len(backwardExtremities) > 0:
 		// If so, retrieve as much events as needed through backfilling.
 		var incomplete bool
 		events, incomplete, err = r.backfillBackwardUntilComplete(backwardExtremities, nil, r.filter.Limit)
@@ -1680,14 +1681,14 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
-	} else if r.backwardOrdering && r.from != nil &&
+	case r.backwardOrdering && r.from != nil &&
 		r.from.Depth > minBranchesForSelection && r.from.Depth < types.StreamPosition(math.MaxInt64) &&
-		r.from.PDUPosition != 0 && !r.hasRestrictiveFilter() {
+		r.from.PDUPosition != 0 && !r.hasRestrictiveFilter():
 		// An empty page from a client cursor that is not the start of the room,
 		// with no marker to explain it, may still sit over a hole. Keep the
 		// cursor in place instead of claiming the beginning of history.
 		return nil, errBackwardBackfillIncomplete
-	} else {
+	default:
 		// If not, it means the slice was empty because we reached the room's
 		// creation, so return an empty slice.
 		events = []*rstypes.HeaderedEvent{}
