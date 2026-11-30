@@ -624,7 +624,9 @@ func TestHandleEmptyEventsSliceDoesNotBackfillNewerGaps(t *testing.T) {
 		positions:   map[string]types.TopologyToken{"$recent-gap": {Depth: 2800}},
 		extremities: map[string][]string{"$recent-gap": {"$prev"}},
 	}
-	for _, depth := range []types.StreamPosition{1, 2} {
+	// Depth 10 is a cursor which has paged past every recorded gap, for
+	// instance below one that no server can fill: the history ends there.
+	for _, depth := range []types.StreamPosition{1, 2, 10} {
 		probe := &backfillProbe{}
 		r := &messagesReq{
 			ctx:              context.Background(),

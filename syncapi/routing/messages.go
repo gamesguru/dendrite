@@ -1627,6 +1627,8 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	events []*rstypes.HeaderedEvent, err error,
 ) {
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
+	// Whether the room records any gap, including ones the cursor has passed.
+	hasMarkers := err == nil && len(backwardExtremities) > 0
 	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil {
 		// The cursor may sit exactly on an event whose parent was never stored
 		// even though its backward-extremity row is absent (for example after a
@@ -1681,9 +1683,9 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
-	case r.backwardOrdering && r.from != nil &&
+	case !hasMarkers && r.backwardOrdering && r.from != nil &&
 		r.from.Depth > minBranchesForSelection && r.from.Depth < types.StreamPosition(math.MaxInt64) &&
-		r.from.PDUPosition != 0 && !r.hasRestrictiveFilter():
+		r.from.PDUPosition != 0 && !r.wasToProvided && !r.hasRestrictiveFilter():
 		// An empty page from a client cursor that is not the start of the room,
 		// with no marker to explain it, may still sit over a hole. Keep the
 		// cursor in place instead of claiming the beginning of history.
