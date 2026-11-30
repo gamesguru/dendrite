@@ -88,6 +88,9 @@ type Database interface {
 	// GetNotaryKeysIncludingExpired is GetNotaryKeys without the check that a
 	// response's valid_until_ts is still in the future.
 	GetNotaryKeysIncludingExpired(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error)
+	// GetNotaryKeyHistory returns every retained response for the server that
+	// contains one of optKeyIDs, including payloads superseded in metadata.
+	GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error)
 	// DeleteExpiredEDUs cleans up expired EDUs
 	DeleteExpiredEDUs(ctx context.Context) error
 

@@ -334,6 +334,20 @@ func (a *FederationInternalAPI) storeFetchedKeys(serverKeys *gomatrixserverlib.S
 func (a *FederationInternalAPI) QueryServerKeys(
 	ctx context.Context, req *api.QueryServerKeysRequest, res *api.QueryServerKeysResponse,
 ) error {
+	if req.IncludeHistorical {
+		if serverKeys, err := a.fetchServerKeysDirectly(ctx, req.ServerName); err == nil {
+			a.storeFetchedKeys(serverKeys)
+			if updateErr := a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); updateErr != nil { //nolint:contextcheck
+				util.GetLogger(ctx).WithError(updateErr).Warn("failed to UpdateNotaryKeys for historical query")
+			}
+		}
+		history, err := a.db.GetNotaryKeyHistory(ctx, req.ServerName, req.KeyIDs())
+		if err != nil {
+			return fmt.Errorf("failed to read retained notary history: %w", err)
+		}
+		res.ServerKeys = history
+		return nil
+	}
 	// attempt to satisfy the entire request from the cache first
 	results, err := a.fetchServerKeysFromCache(ctx, req)
 	if err == nil {

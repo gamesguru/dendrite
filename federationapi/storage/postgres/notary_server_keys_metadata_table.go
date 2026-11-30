@@ -67,6 +67,12 @@ const selectNotaryKeyResponsesWithKeyIDsSQL = `
 	GROUP BY federationsender_notary_server_keys_json.notary_id
 `
 
+// Select all retained JSON responses for a server.
+const selectAllServerKeysJSONSQL = `
+	SELECT response_json FROM federationsender_notary_server_keys_json
+	WHERE server_name = $1
+`
+
 // JOINs with the metadata table.
 const deleteUnusedServerKeysJSONSQL = `
 	DELETE FROM federationsender_notary_server_keys_json WHERE federationsender_notary_server_keys_json.notary_id NOT IN (
@@ -86,7 +92,7 @@ const evictRetiredMetadataSQL = `
 DELETE FROM federationsender_notary_server_keys_metadata WHERE server_name = $1 AND key_id IN (
 	SELECT key_id FROM federationsender_notary_server_keys_retention
 	WHERE server_name = $1 AND expired_ts > 0
-	ORDER BY corroborated DESC, expired_ts DESC, key_id ASC OFFSET $2
+	ORDER BY expired_ts DESC, key_id ASC OFFSET $2
 )
 `
 
@@ -94,7 +100,7 @@ const evictRetiredRetentionSQL = `
 DELETE FROM federationsender_notary_server_keys_retention WHERE server_name = $1 AND key_id IN (
 	SELECT key_id FROM federationsender_notary_server_keys_retention
 	WHERE server_name = $1 AND expired_ts > 0
-	ORDER BY corroborated DESC, expired_ts DESC, key_id ASC OFFSET $2
+	ORDER BY expired_ts DESC, key_id ASC OFFSET $2
 )
 `
 
@@ -103,6 +109,7 @@ type notaryServerKeysMetadataStatements struct {
 	upsertServerKeysStmt                   *sql.Stmt
 	selectNotaryKeyResponsesStmt           *sql.Stmt
 	selectNotaryKeyResponsesWithKeyIDsStmt *sql.Stmt
+	selectAllNotaryKeyResponsesStmt        *sql.Stmt
 	selectNotaryKeyMetadataStmt            *sql.Stmt
 	deleteUnusedServerKeysJSONStmt         *sql.Stmt
 	upsertKeyRetentionStmt                 *sql.Stmt
@@ -123,6 +130,7 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 		{&s.upsertServerKeysStmt, upsertServerKeysSQL},
 		{&s.selectNotaryKeyResponsesStmt, selectNotaryKeyResponsesSQL},
 		{&s.selectNotaryKeyResponsesWithKeyIDsStmt, selectNotaryKeyResponsesWithKeyIDsSQL},
+		{&s.selectAllNotaryKeyResponsesStmt, selectAllServerKeysJSONSQL},
 		{&s.selectNotaryKeyMetadataStmt, selectNotaryKeyMetadataSQL},
 		{&s.deleteUnusedServerKeysJSONStmt, deleteUnusedServerKeysJSONSQL},
 		{&s.upsertKeyRetentionStmt, upsertKeyRetentionSQL},
@@ -207,6 +215,29 @@ func (s *notaryServerKeysMetadataStatements) SelectKeys(ctx context.Context, txn
 		return nil, err
 	}
 	defer internal.CloseAndLogIfError(ctx, rows, "selectNotaryKeyResponsesStmt close failed")
+	var results []gomatrixserverlib.ServerKeys
+	for rows.Next() {
+		var sk gomatrixserverlib.ServerKeys
+		var raw string
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(raw), &sk); err != nil {
+			return nil, err
+		}
+		results = append(results, sk)
+	}
+	return results, rows.Err()
+}
+
+func (s *notaryServerKeysMetadataStatements) SelectAllKeys(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) ([]gomatrixserverlib.ServerKeys, error) {
+	stmt := txn.Stmt(s.selectAllNotaryKeyResponsesStmt)
+	defer internal.CloseAndLogIfError(ctx, stmt, "SelectAllKeys: failed to close statement")
+	rows, err := stmt.QueryContext(ctx, string(serverName))
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectAllKeys: rows.close() failed")
 	var results []gomatrixserverlib.ServerKeys
 	for rows.Next() {
 		var sk gomatrixserverlib.ServerKeys

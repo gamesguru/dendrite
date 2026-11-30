@@ -370,8 +370,9 @@ func (d *Database) UpdateNotaryKeys(
 			return err
 		}
 
-		// clean up old responses
-		return d.NotaryServerKeysMetadata.DeleteOldJSONResponses(ctx, txn)
+		// Keep superseded responses: MSC4499 requires historical notary
+		// queries and trial verification to see every retained body.
+		return nil
 	})
 }
 
@@ -404,6 +405,45 @@ func (d *Database) GetNotaryKeysIncludingExpired(
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		sks, err = d.NotaryServerKeysMetadata.SelectKeys(ctx, txn, serverName, optKeyIDs)
 		return err
+	})
+	return sks, err
+}
+
+// GetNotaryKeyHistory returns every retained response for the server that
+// contains one of optKeyIDs. It does not use the ordinary metadata selection.
+func (d *Database) GetNotaryKeyHistory(
+	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID,
+) (sks []gomatrixserverlib.ServerKeys, err error) {
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
+		if err != nil {
+			return err
+		}
+		if len(optKeyIDs) == 0 {
+			sks = all
+			return nil
+		}
+		want := make(map[gomatrixserverlib.KeyID]struct{}, len(optKeyIDs))
+		for _, id := range optKeyIDs {
+			want[id] = struct{}{}
+		}
+		for _, sk := range all {
+			matched := false
+			for id := range want {
+				if _, ok := sk.VerifyKeys[id]; ok {
+					matched = true
+					break
+				}
+				if _, ok := sk.OldVerifyKeys[id]; ok {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				sks = append(sks, sk)
+			}
+		}
+		return nil
 	})
 	return sks, err
 }

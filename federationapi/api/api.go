@@ -135,8 +135,9 @@ func (e FederationClientError) Unwrap() error {
 }
 
 type QueryServerKeysRequest struct {
-	ServerName      spec.ServerName
-	KeyIDToCriteria map[gomatrixserverlib.KeyID]gomatrixserverlib.PublicKeyNotaryQueryCriteria
+	ServerName        spec.ServerName
+	KeyIDToCriteria   map[gomatrixserverlib.KeyID]gomatrixserverlib.PublicKeyNotaryQueryCriteria
+	IncludeHistorical bool
 }
 
 func (q *QueryServerKeysRequest) KeyIDs() []gomatrixserverlib.KeyID {

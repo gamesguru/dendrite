@@ -201,6 +201,19 @@ type NotaryKeysResponse struct {
 	ServerKeys []json.RawMessage `json:"server_keys"`
 }
 
+// includesHistorical reports whether either historical query name is true.
+func includesHistorical(criteria map[string]json.RawMessage) bool {
+	for _, name := range []string{"include_historical", "tk.nutra.msc4499.include_historical"} {
+		if raw, ok := criteria[name]; ok {
+			var value bool
+			if json.Unmarshal(raw, &value) == nil && value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // conflictingHistoricalFlags reports whether a criteria object sets both the
 // stable and unstable include_historical names to different booleans.
 func conflictingHistoricalFlags(criteria map[string]json.RawMessage) bool {
@@ -233,6 +246,7 @@ func NotaryKeys(
 	// here, so that a zero reaching the federation API is one the requester
 	// sent explicitly.
 	now := spec.AsTimestamp(time.Now())
+	includeHistorical := false
 	if req == nil {
 		body, readErr := io.ReadAll(httpReq.Body)
 		if readErr != nil {
@@ -256,6 +270,9 @@ func NotaryKeys(
 						Code: http.StatusBadRequest,
 						JSON: spec.InvalidParam("conflicting historical query flags"),
 					}
+				}
+				if includesHistorical(rawCriteria) {
+					includeHistorical = true
 				}
 			}
 		}
@@ -292,8 +309,9 @@ func NotaryKeys(
 		} else {
 			var resp federationAPI.QueryServerKeysResponse
 			err := fsAPI.QueryServerKeys(httpReq.Context(), &federationAPI.QueryServerKeysRequest{
-				ServerName:      serverName,
-				KeyIDToCriteria: kidToCriteria,
+				ServerName:        serverName,
+				KeyIDToCriteria:   kidToCriteria,
+				IncludeHistorical: includeHistorical,
 			}, &resp)
 			if err != nil {
 				return util.ErrorResponse(err)
