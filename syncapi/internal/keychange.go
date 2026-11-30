@@ -77,6 +77,8 @@ func DeviceListCatchup(
 			"newly_joined_count":  len(newlyJoinedRooms),
 			"newly_left_count":    len(newlyLeftRooms),
 			"tracked_users_count": len(changed),
+			"changed_users":       changed,
+			"left_users":          left,
 		}).Debug("Device lists changed by newly joined or left rooms")
 	}
 
@@ -167,6 +169,8 @@ func DeviceListCatchup(
 		"response_offset": queryRes.Offset,
 		"changed_count":   len(res.DeviceLists.Changed),
 		"left_count":      len(res.DeviceLists.Left),
+		"changed_users":   res.DeviceLists.Changed,
+		"left_users":      res.DeviceLists.Left,
 	}).Trace("QueryKeyChanges request result")
 
 	return types.StreamPosition(queryRes.Offset), hasNew, nil

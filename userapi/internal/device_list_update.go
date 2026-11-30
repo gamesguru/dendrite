@@ -314,18 +314,29 @@ func (u *DeviceListUpdater) Update(ctx context.Context, event gomatrixserverlib.
 	}
 	if isDeviceListStale {
 		// poke workers to handle stale device lists
+		notifyStart := time.Now()
 		u.notifyWorkers(event.UserID)
+		util.GetLogger(ctx).WithFields(logrus.Fields{
+			"user_id":   event.UserID,
+			"device_id": event.DeviceID,
+			"notify_ms": time.Since(notifyStart).Milliseconds(),
+		}).Trace("DeviceListUpdater notified workers")
 	}
 	return nil
 }
 
 func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.DeviceListUpdateEvent) (bool, error) {
+	receivedAt := time.Now()
+	mutexLookupStart := time.Now()
 	mu := u.mutex(event.UserID)
+	mutexLookedUpAt := time.Now()
 	mu.Lock()
+	lockedAt := time.Now()
 	defer mu.Unlock()
 	u.bumpUpdateGenerationLocked(event.UserID)
 	// check if we have the prev IDs
 	exists, err := u.db.PrevIDsExists(ctx, event.UserID, event.PrevID)
+	checkedAt := time.Now()
 	if err != nil {
 		return false, fmt.Errorf("failed to check prev IDs exist for %s (%s): %w", event.UserID, event.DeviceID, err)
 	}
@@ -333,7 +344,7 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 	if len(event.PrevID) == 0 {
 		exists = false
 	}
-	util.GetLogger(ctx).WithFields(logrus.Fields{
+	logger := util.GetLogger(ctx).WithFields(logrus.Fields{
 		"prev_ids_exist": exists,
 		"user_id":        event.UserID,
 		"device_id":      event.DeviceID,
@@ -341,12 +352,24 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 		"prev_ids":       event.PrevID,
 		"display_name":   event.DeviceDisplayName,
 		"deleted":        event.Deleted,
-	}).Trace("DeviceListUpdater.Update")
+		// Timings tell apart an update held up in Dendrite from one whose change
+		// notification reached /sync before the update itself was applied.
+		"mutex_lookup_ms": mutexLookedUpAt.Sub(mutexLookupStart).Milliseconds(),
+		"lock_wait_ms":    lockedAt.Sub(mutexLookedUpAt).Milliseconds(),
+		"prev_ids_ms":     checkedAt.Sub(lockedAt).Milliseconds(),
+	})
+	logger.Trace("DeviceListUpdater.Update")
 
 	// While a room has partial state we cannot tell who shares a room with the
 	// user, so do not ask their server for the device list: hold the update until
 	// the resync finishes, as Synapse does.
-	if !exists && !event.Deleted && u.deferWhilePartialState(ctx, event.UserID) {
+	partialStateStart := time.Now()
+	deferred := !exists && !event.Deleted && u.deferWhilePartialState(ctx, event.UserID)
+	if deferred {
+		logger.WithFields(logrus.Fields{
+			"partial_state_ms": time.Since(partialStateStart).Milliseconds(),
+			"total_ms":         time.Since(receivedAt).Milliseconds(),
+		}).Trace("DeviceListUpdater held update while a room has partial state")
 		return false, nil
 	}
 
@@ -394,16 +417,26 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 			return false, fmt.Errorf("failed to store remote device keys for %s (%s): %w", event.UserID, event.DeviceID, err)
 		}
 
+		emitStart := time.Now()
 		if err = emitDeviceKeyChanges(u.producer, existingKeys, keys, false); err != nil {
 			return false, fmt.Errorf("failed to produce device key changes for %s (%s): %w", event.UserID, event.DeviceID, err)
 		}
+		logger.WithFields(logrus.Fields{
+			"emit_ms":  time.Since(emitStart).Milliseconds(),
+			"total_ms": time.Since(receivedAt).Milliseconds(),
+		}).Trace("DeviceListUpdater applied update and announced key change")
 		return false, nil
 	}
 
+	markStaleStart := time.Now()
 	err = u.db.MarkDeviceListStale(ctx, event.UserID, true)
 	if err != nil {
 		return false, fmt.Errorf("failed to mark device list for %s as stale: %w", event.UserID, err)
 	}
+	logger.WithFields(logrus.Fields{
+		"mark_stale_ms": time.Since(markStaleStart).Milliseconds(),
+		"total_ms":      time.Since(receivedAt).Milliseconds(),
+	}).Trace("DeviceListUpdater marked device list stale")
 
 	return true, nil
 }
@@ -678,22 +711,31 @@ func (u *DeviceListUpdater) notifyWorkers(userID string) {
 	index := int(int64(hash.Sum32()) % int64(len(u.workerChans)))
 
 	ch := u.assignChannel(userID)
+	logger := logrus.WithFields(logrus.Fields{
+		"user_id": userID,
+		"worker":  index,
+	})
 	// Since workerChans are buffered, we only increment here and let the worker
 	// decrement it once it is done processing.
 	deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)}).Inc()
+	enqueuedAt := time.Now()
 	select {
 	case u.workerChans[index] <- remoteServer:
 	case <-u.process.Context().Done():
 		u.clearChannel(userID)
 		return
 	}
+	logger.WithField("enqueue_ms", time.Since(enqueuedAt).Milliseconds()).Trace("Queued device list worker")
+	waitStart := time.Now()
 	select {
 	case <-ch:
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Trace("Device list worker finished")
 	case <-u.process.Context().Done():
 		return
 	case <-time.After(10 * time.Second):
 		// we don't return an error in this case as it's not a failure condition.
 		// we mainly block for the benefit of sytest anyway
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Debug("Timed out waiting for device list worker")
 	}
 }
 
@@ -872,6 +914,7 @@ func (u *DeviceListUpdater) processServerUser(ctx context.Context, serverName sp
 		"server_name": serverName,
 		"user_id":     userID,
 	})
+	fetchStart := time.Now()
 	res, err := u.fedClient.GetUserDevices(ctx, u.thisServer, serverName, userID)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -916,6 +959,7 @@ func (u *DeviceListUpdater) processServerUser(ctx context.Context, serverName sp
 		logger.WithError(err).Debugf("User ID %q in device list update response doesn't match expected %q", res.UserID, userID)
 		return defaultWaitTime, nil
 	}
+	logger.WithField("fetch_ms", time.Since(fetchStart).Milliseconds()).Trace("Fetched remote device list")
 	userMu := u.mutex(userID)
 	userMu.Lock()
 	defer userMu.Unlock()
@@ -1024,6 +1068,10 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
 	}
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"user_id":      res.UserID,
+		"device_count": len(keys),
+	}).Trace("DeviceListUpdater announced fresh device list")
 	return nil
 }
 
