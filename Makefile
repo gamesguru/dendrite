@@ -140,7 +140,7 @@ sytest: ## Run Sytest via the repo helper script
 
 .PHONY: complement-build
 complement-build: ## Build the Complement Dendrite image
-	$(DOCKER) build --build-arg=CGO=$(COMPLEMENT_CGO) -t $(COMPLEMENT_BASE_IMAGE) -f build/scripts/Complement$(COMPLEMENT_POSTGRES).Dockerfile .
+	$(DOCKER) build --build-context rezzy=./rezzy --build-arg=CGO=$(COMPLEMENT_CGO) -t $(COMPLEMENT_BASE_IMAGE) -f build/scripts/Complement$(COMPLEMENT_POSTGRES).Dockerfile .
 
 .PHONY: complement-run
 complement-run: ## Run Complement, building the image first
