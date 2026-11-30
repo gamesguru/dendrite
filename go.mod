@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.0
 	github.com/blevesearch/bleve/v2 v2.6.1
 	github.com/dgraph-io/ristretto/v2 v2.4.2
-	github.com/gamesguru/gomatrixserverlib v0.0.0-20261117030336-0fb5ab84b4bc
+	github.com/gamesguru/gomatrixserverlib v0.0.0-20261130164124-2e8ec49a417f
 	github.com/gamesguru/rezzy/rezzy-ffi v0.0.0
 	github.com/gen2brain/webp v0.6.4
 	github.com/getsentry/sentry-go v0.49.0
@@ -183,5 +183,3 @@ require (
 go 1.27.0
 
 replace github.com/gamesguru/rezzy/rezzy-ffi => ./rezzy/rezzy-ffi
-
-replace github.com/gamesguru/gomatrixserverlib => ../gmsl
