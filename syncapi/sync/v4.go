@@ -1343,45 +1343,40 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				// Preserve subscription handling for rooms whose previous config
 				// was not loaded into the connection snapshot.
 				if len(v4Req.RoomSubscriptions) > 0 {
-					// Compare with what the client has acknowledged. A newer
-					// position may belong to a response it never received.
-					prevConfigs, configErr := rp.db.GetRoomConfigsByPosition(ctx, since.ConnectionPosition)
-					if configErr != nil {
-						logrus.WithError(configErr).Debug("[V4_SYNC] Failed to get previous room configs")
-					} else {
-						for roomID, subConfig := range v4Req.RoomSubscriptions {
-							prevConfig := prevConfigs[roomID]
-							if prevConfig != nil {
-								// Room was sent before - check if timeline_limit expanded
-								if subConfig.TimelineLimit > prevConfig.TimelineLimit || rp.requiredStateChanged(ctx, subConfig.RequiredState, prevConfig.RequiredStateID) {
-									roomsToKeep[roomID] = true
-									reason := fmt.Sprintf("timeline_expanded:%d->%d", prevConfig.TimelineLimit, subConfig.TimelineLimit)
-									if roomKeepReasons[roomID] != "" {
-										roomKeepReasons[roomID] += "," + reason
-									} else {
-										roomKeepReasons[roomID] = reason
-									}
-									logrus.WithFields(logrus.Fields{
-										"room_id":    roomID,
-										"prev_limit": prevConfig.TimelineLimit,
-										"new_limit":  subConfig.TimelineLimit,
-									}).Info("[V4_SYNC] Timeline limit expanded - resending room data")
+					// PreviousRoomConfigs was loaded from since.ConnectionPosition;
+					// do not consult a newer saved response when resolving a fallback.
+					for roomID, subConfig := range v4Req.RoomSubscriptions {
+						prevConfig := connState.PreviousRoomConfigs[roomID]
+						if prevConfig != nil {
+							// Room was sent before - check if timeline_limit expanded
+							if subConfig.TimelineLimit > prevConfig.TimelineLimit || rp.requiredStateChanged(ctx, subConfig.RequiredState, prevConfig.RequiredStateID) {
+								roomsToKeep[roomID] = true
+								reason := fmt.Sprintf("timeline_expanded:%d->%d", prevConfig.TimelineLimit, subConfig.TimelineLimit)
+								if roomKeepReasons[roomID] != "" {
+									roomKeepReasons[roomID] += "," + reason
+								} else {
+									roomKeepReasons[roomID] = reason
 								}
-							} else {
-								// Room was never sent before via subscription - include it
-								// (This handles new room subscriptions)
-								if !roomsToKeep[roomID] {
-									roomsToKeep[roomID] = true
-									if roomKeepReasons[roomID] != "" {
-										roomKeepReasons[roomID] += ",new_subscription"
-									} else {
-										roomKeepReasons[roomID] = "new_subscription"
-									}
-									logrus.WithFields(logrus.Fields{
-										"room_id":        roomID,
-										"timeline_limit": subConfig.TimelineLimit,
-									}).Info("[V4_SYNC] New room subscription - including room data")
+								logrus.WithFields(logrus.Fields{
+									"room_id":    roomID,
+									"prev_limit": prevConfig.TimelineLimit,
+									"new_limit":  subConfig.TimelineLimit,
+								}).Info("[V4_SYNC] Timeline limit expanded - resending room data")
+							}
+						} else {
+							// Room was never sent before via subscription - include it
+							// (This handles new room subscriptions)
+							if !roomsToKeep[roomID] {
+								roomsToKeep[roomID] = true
+								if roomKeepReasons[roomID] != "" {
+									roomKeepReasons[roomID] += ",new_subscription"
+								} else {
+									roomKeepReasons[roomID] = "new_subscription"
 								}
+								logrus.WithFields(logrus.Fields{
+									"room_id":        roomID,
+									"timeline_limit": subConfig.TimelineLimit,
+								}).Info("[V4_SYNC] New room subscription - including room data")
 							}
 						}
 					}

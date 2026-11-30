@@ -53,13 +53,6 @@ CREATE TABLE IF NOT EXISTS keydb_server_key_bodies (
 	PRIMARY KEY (server_name, server_key_id, server_key)
 );
 CREATE INDEX IF NOT EXISTS keydb_server_key_bodies_name_and_key_id ON keydb_server_key_bodies (server_name_and_key_id);
-
--- Retain current keys stored before bodies were kept separately, before a
--- replacement can overwrite them. Rows already retained are left unchanged.
-INSERT OR IGNORE INTO keydb_server_key_bodies
-	(server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key)
-	SELECT server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key
-	FROM keydb_server_keys;
 `
 
 const bulkSelectServerSigningKeysSQL = "" +
