@@ -189,6 +189,17 @@ func (t *missingStateReq) processEventWithMissingState(
 		"txn_prev_events": e.PrevEventIDs(),
 	})
 
+	// A live event can name both an event we already have and one we do not.
+	// The missing branch is a gap to backfill, not a reason to hold the event
+	// back: when another prev event has a state snapshot, accept it against
+	// that state and leave the gap open. Trying federation for every such
+	// branch turns a long chain of gaps into one state lookup per event and
+	// rejects the lot when one parent cannot be served.
+	if t.anyPrevStateKnown(ctx, e) {
+		t.log.Debug("Missing prev event has a known sibling; keeping the gap open and resolving state from the known branch")
+		return t.stateBeforeNewEvent(ctx, e, roomVersion, t.copyHadEvents())
+	}
+
 	// Attempt to fill in the gap using /get_missing_events. This will either:
 	//   - fill the gap: inject the events and process e normally;
 	//   - return none of e's prev_events: leave the gap and resolve the state
@@ -197,6 +208,12 @@ func (t *missingStateReq) processEventWithMissingState(
 	//     roll it forward, then process e;
 	//   - fail outright (e.g. no server answers): reject the event.
 	newEvents, isGapFilled, prevStatesKnown, err := t.getMissingEvents(ctx, e, roomVersion)
+	if err == nil && !isGapFilled && len(newEvents) >= maxMissingEventsPerRequest {
+		// A capped /get_missing_events answer may stop before reaching history
+		// we know. Asking again from its oldest event continues the walk; a
+		// single truncated answer must not be treated as having closed the gap.
+		newEvents, isGapFilled = t.extendMissingEvents(ctx, e, roomVersion, newEvents)
+	}
 	if errors.Is(err, errNoPrevEventsReturned) {
 		// The server answered but gave us nothing to close the gap with, as
 		// Synapse may for history it only serves via /backfill. Leave the gap
@@ -404,6 +421,7 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 	// the state AFTER all the prev_events for this event, then apply state resolution to that to get the state before the event.
 	var states []*respState
 	var validationError error
+	var unavailableErr error
 	for _, prevEventID := range e.PrevEventIDs() {
 		// Skip prev_events that are already rejected in the DB. There is no
 		// point asking federation for state after a rejected event — the
@@ -427,11 +445,20 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 			}
 			validationError = err2
 		default:
-			return nil, fmt.Errorf("t.lookupStateAfterEvent: %w: %w", errStateUnavailable, err)
+			// One branch of the DAG may be an open gap whose state cannot be
+			// fetched. If another prev event gives us state, that branch can
+			// still authorize the event; remember the failure and carry on.
+			unavailableErr = err
+			t.log.WithError(err).WithField("prev_event", prevEventID).Warn("State for a prev event is unavailable; using the remaining branches")
+			continue
 		}
 		// Append the state onto the collected state. We'll run this through the
 		// state resolution next.
 		states = append(states, &respState{trustworthy, prevState})
+	}
+
+	if len(states) == 0 && unavailableErr != nil {
+		return nil, fmt.Errorf("t.lookupStateAfterEvent: %w: %w", errStateUnavailable, unavailableErr)
 	}
 
 	// If all prev_events were rejected, we have no state to work with.
@@ -686,8 +713,20 @@ func (t *missingStateReq) lookupStateBeforeEvent(ctx context.Context, roomVersio
 	trace, ctx := internal.StartRegion(ctx, "lookupStateBeforeEvent")
 	defer trace.EndRegion()
 
+	// A state lookup that could not complete for a given event will not start
+	// working just because another event shares the same missing parent. The
+	// failure is remembered briefly so a batch does not repeat /state_ids and
+	// the same event fetches for every event.
+	if t.inputer.recentlyFailedState(roomID, eventID) {
+		return nil, fmt.Errorf("state before %s recently could not be resolved", eventID)
+	}
+
 	// Attempt to fetch the missing state using /state_ids and /events
-	return t.lookupMissingStateViaStateIDs(ctx, roomID, eventID, roomVersion)
+	resp, err := t.lookupMissingStateViaStateIDs(ctx, roomID, eventID, roomVersion)
+	if err != nil {
+		t.inputer.recordFailedState(roomID, eventID)
+	}
+	return resp, err
 }
 
 func (t *missingStateReq) resolveStatesAndCheck(ctx context.Context, roomVersion gomatrixserverlib.RoomVersion, states []*parsedRespState, backwardsExtremity gomatrixserverlib.PDU) (*parsedRespState, error) {
@@ -760,6 +799,73 @@ retryAllowedState:
 		AuthEvents:  authEventList,
 		StateEvents: resolvedStateEvents,
 	}, validationError
+}
+
+// anyPrevStateKnown reports whether at least one of e's prev events already has
+// a state snapshot. When it does, that branch can authorize e even though
+// another branch remains an open gap.
+func (t *missingStateReq) anyPrevStateKnown(ctx context.Context, e gomatrixserverlib.PDU) bool {
+	// Ask for each prev event separately: StateAtEventIDs fails the whole
+	// lookup when any one of them is unknown, which is exactly the case here.
+	for _, prevEventID := range e.PrevEventIDs() {
+		state, err := t.db.StateAtEventIDs(ctx, []string{prevEventID})
+		if err != nil || len(state) == 0 {
+			continue
+		}
+		if state[0].BeforeStateSnapshotNID != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// maxMissingEventsPerRequest is the limit the roomserver asks the remote for.
+// An answer shorter than this reached the end of the remote's history.
+const maxMissingEventsPerRequest = 20
+
+// maxMissingEventExtensions bounds how many further /get_missing_events
+// requests one event may make to walk past a capped answer.
+const maxMissingEventExtensions = 10
+
+// extendMissingEvents keeps asking /get_missing_events from the oldest event in
+// the previous answer until it reaches history whose state we know. A server
+// caps its answer, so a gap longer than the cap needs more than one request.
+func (t *missingStateReq) extendMissingEvents(
+	ctx context.Context, _ gomatrixserverlib.PDU, roomVersion gomatrixserverlib.RoomVersion,
+	newEvents []gomatrixserverlib.PDU,
+) ([]gomatrixserverlib.PDU, bool) {
+	for round := 0; round < maxMissingEventExtensions; round++ {
+		if len(newEvents) == 0 {
+			return newEvents, false
+		}
+		earliest := newEvents[0]
+		more, filled, prevStatesKnown, err := t.getMissingEvents(ctx, earliest, roomVersion)
+		if err != nil || len(more) == 0 {
+			return newEvents, false
+		}
+		newEvents = mergeMissingEvents(more, newEvents)
+		if filled || prevStatesKnown {
+			return newEvents, true
+		}
+	}
+	return newEvents, false
+}
+
+// mergeMissingEvents prepends older events to newer ones, dropping duplicates.
+func mergeMissingEvents(older, newer []gomatrixserverlib.PDU) []gomatrixserverlib.PDU {
+	seen := make(map[string]struct{}, len(older)+len(newer))
+	merged := make([]gomatrixserverlib.PDU, 0, len(older)+len(newer))
+	for _, list := range [][]gomatrixserverlib.PDU{older, newer} {
+		for _, ev := range list {
+			id := ev.EventID()
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			merged = append(merged, ev)
+		}
+	}
+	return merged
 }
 
 // get missing events for `e`. If `isGapFilled`=true then `newEvents` contains all the events to inject,
@@ -1209,6 +1315,7 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		// synchronous function anyway.
 		var haveEventsMutex sync.Mutex
 		var fetchErr error
+		var unverifiableState bool
 
 		// Define what we'll do in order to fetch the missing event ID.
 		fetch := func(missingEventID string) {
@@ -1222,6 +1329,9 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 						return
 					}
 				case errors.As(herr, &e1):
+					haveEventsMutex.Lock()
+					unverifiableState = true
+					haveEventsMutex.Unlock()
 					return
 				case herr == nil:
 					break
@@ -1259,7 +1369,14 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		// Wait for the workers to finish.
 		fetchgroup.Wait()
 		if fetchErr != nil {
+			t.inputer.recordFailedState(roomID, eventID)
 			return nil, fetchErr
+		}
+		if unverifiableState {
+			// The state response named an event whose copy cannot be verified.
+			// No later gap sharing this parent can complete it either until new
+			// key evidence arrives, so remember the failure.
+			t.inputer.recordFailedState(roomID, eventID)
 		}
 	}
 
@@ -1331,6 +1448,9 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 				return events[0].PDU, nil
 			}
 		}
+	}
+	if t.inputer.recentlyFailedEvent(missingEventID) {
+		return nil, fmt.Errorf("event %s was recently fetched but could not be verified", missingEventID)
 	}
 	var event gomatrixserverlib.PDU
 	found := false
@@ -1420,6 +1540,7 @@ serverLoop:
 			return t.cacheAndReturn(storedPrunedFallback), nil
 		}
 		t.log.WithError(err).Warnf("Couldn't validate signature of event %q from /event", missingEventID)
+		t.inputer.recordFailedEvent(missingEventID)
 		return nil, err
 	}
 	return t.cacheAndReturn(event), validationError

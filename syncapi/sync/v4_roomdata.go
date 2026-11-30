@@ -251,7 +251,18 @@ func (rp *RequestPool) BuildRoomData(
 			"timeline_events": len(roomData.Timeline),
 		}).Debug("[REQUIRED_STATE] Getting required state")
 
+		requiredStateStarted := time.Now()
 		requiredState, stateErr := rp.getRequiredState(ctx, snapshot, roomID, userID, requiredStateConfig, roomData.Timeline, isInitialForRoom || forceRequiredState, roomState, currentPos)
+		stateTiming := logrus.WithFields(logrus.Fields{
+			"request_id": v4RequestID(ctx), "room_id": roomID,
+			"elapsed_ms":  time.Since(requiredStateStarted).Milliseconds(),
+			"state_count": len(requiredState), "failed": stateErr != nil,
+		})
+		if time.Since(requiredStateStarted) > 100*time.Millisecond {
+			stateTiming.Warn("[REQUIRED_STATE] Room state lookup completed")
+		} else {
+			stateTiming.Debug("[REQUIRED_STATE] Room state lookup completed")
+		}
 		if stateErr != nil {
 			// Fatal for this room rather than logged and dropped. On an
 			// incremental sync the state is a one-shot delta, so emitting the
@@ -1060,20 +1071,30 @@ func (rp *RequestPool) fetchTargetedState(
 	}
 
 	if len(stateTuples) > 0 {
+		// The sync consumer can lag the roomserver, so only ask the roomserver
+		// for tuples absent from this snapshot. QueryCurrentState is materially
+		// more expensive for HAMT-backed rooms than the indexed sync DB lookup.
+		existing := make(map[string]bool, len(result))
+		for _, event := range result {
+			existing[stateEventKey(event)] = true
+		}
+		missingTuples := make([]gomatrixserverlib.StateKeyTuple, 0, len(stateTuples))
+		for _, tuple := range stateTuples {
+			if !existing[tuple.EventType+"|"+tuple.StateKey] {
+				missingTuples = append(missingTuples, tuple)
+			}
+		}
 		currentStateQuerier, ok := rp.rsAPI.(interface {
 			QueryCurrentState(context.Context, *roomserverAPI.QueryCurrentStateRequest, *roomserverAPI.QueryCurrentStateResponse) error
 		})
-		if ok {
+		if ok && len(missingTuples) > 0 {
+			fallbackStarted := time.Now()
 			var response roomserverAPI.QueryCurrentStateResponse
 			if err := currentStateQuerier.QueryCurrentState(ctx, &roomserverAPI.QueryCurrentStateRequest{
 				RoomID:         roomID,
 				AllowWildcards: true,
-				StateTuples:    stateTuples,
+				StateTuples:    missingTuples,
 			}, &response); err == nil {
-				existing := make(map[string]bool, len(result))
-				for _, event := range result {
-					existing[stateEventKey(event)] = true
-				}
 				for _, event := range response.StateEvents {
 					if event == nil || event.StateKey() == nil || existing[stateEventKey(event)] {
 						continue
@@ -1083,6 +1104,12 @@ func (rp *RequestPool) fetchTargetedState(
 						existing[stateEventKey(event)] = true
 					}
 				}
+			}
+			if elapsed := time.Since(fallbackStarted); elapsed > 100*time.Millisecond {
+				logrus.WithFields(logrus.Fields{
+					"request_id": v4RequestID(ctx), "room_id": roomID,
+					"requested": len(missingTuples), "elapsed_ms": elapsed.Milliseconds(),
+				}).Warn("[REQUIRED_STATE] Slow roomserver fallback")
 			}
 		}
 	}

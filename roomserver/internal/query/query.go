@@ -1069,6 +1069,7 @@ func (r *Queryer) QueryPublishedRooms(
 
 func (r *Queryer) QueryCurrentState(ctx context.Context, req *api.QueryCurrentStateRequest, res *api.QueryCurrentStateResponse) error {
 	res.StateEvents = make(map[gomatrixserverlib.StateKeyTuple]*types.HeaderedEvent)
+	var exact []gomatrixserverlib.StateKeyTuple
 	for _, tuple := range req.StateTuples {
 		if tuple.StateKey == "*" && req.AllowWildcards {
 			events, err := r.DB.GetStateEventsWithEventType(ctx, req.RoomID, tuple.EventType)
@@ -1082,12 +1083,110 @@ func (r *Queryer) QueryCurrentState(ctx context.Context, req *api.QueryCurrentSt
 				}] = e
 			}
 		} else {
-			ev, err := r.DB.GetStateEvent(ctx, req.RoomID, tuple.EventType, tuple.StateKey)
-			if err != nil {
-				return err
+			exact = append(exact, tuple)
+		}
+	}
+	if len(exact) == 0 {
+		return nil
+	}
+	roomInfo, err := r.DB.RoomInfo(ctx, req.RoomID)
+	if err != nil {
+		return err
+	}
+	if roomInfo == nil {
+		return fmt.Errorf("room %s doesn't exist", req.RoomID)
+	}
+	if roomInfo.IsStub() {
+		return nil
+	}
+	typeNames := make([]string, 0, len(exact))
+	stateKeys := make([]string, 0, len(exact))
+	for _, tuple := range exact {
+		typeNames = append(typeNames, tuple.EventType)
+		stateKeys = append(stateKeys, tuple.StateKey)
+	}
+	typeNIDs, err := r.DB.EventTypeNIDs(ctx, typeNames)
+	if err != nil {
+		return err
+	}
+	stateKeyNIDs, err := r.DB.EventStateKeyNIDs(ctx, stateKeys)
+	if err != nil {
+		return err
+	}
+	numeric := make([]types.StateKeyTuple, 0, len(exact))
+	tupleByNID := make(map[types.StateKeyTuple]gomatrixserverlib.StateKeyTuple, len(exact))
+	for _, tuple := range exact {
+		typeNID, hasType := typeNIDs[tuple.EventType]
+		stateKeyNID, hasKey := stateKeyNIDs[tuple.StateKey]
+		if !hasType || !hasKey {
+			continue
+		}
+		key := types.StateKeyTuple{EventTypeNID: typeNID, EventStateKeyNID: stateKeyNID}
+		numeric = append(numeric, key)
+		tupleByNID[key] = tuple
+	}
+	if len(numeric) == 0 {
+		return nil
+	}
+	entries, supported, err := r.DB.StateHAMTEntriesForTuples(ctx, roomInfo.StateSnapshotNID(), numeric)
+	if err != nil {
+		return err
+	}
+	if !supported {
+		// Older snapshots have no persisted HAMT. Fetch only matching entries
+		// from their legacy state blocks, preserving the block precedence used
+		// by a full state load.
+		blockLists, blockErr := r.DB.StateBlockNIDs(ctx, []types.StateSnapshotNID{roomInfo.StateSnapshotNID()})
+		if blockErr != nil {
+			return blockErr
+		}
+		if len(blockLists) == 0 {
+			return nil
+		}
+		blockIDs := blockLists[0].StateBlockNIDs
+		selected, selectErr := r.DB.StateEntriesForTuples(ctx, blockIDs, numeric)
+		if selectErr != nil {
+			return selectErr
+		}
+		byBlock := make(map[types.StateBlockNID][]types.StateEntry, len(selected))
+		for _, block := range selected {
+			byBlock[block.StateBlockNID] = block.StateEntries
+		}
+		for _, blockID := range blockIDs {
+			entries = append(entries, byBlock[blockID]...)
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].StateKeyTuple.LessThan(entries[j].StateKeyTuple)
+		})
+		if len(entries) > 1 {
+			unique := entries[:0]
+			for i := 0; i < len(entries); {
+				j := i + 1
+				for j < len(entries) && entries[i].StateKeyTuple == entries[j].StateKeyTuple {
+					j++
+				}
+				unique = append(unique, entries[j-1])
+				i = j
 			}
-			if ev != nil {
-				res.StateEvents[tuple] = ev
+			entries = unique
+		}
+	}
+	eventNIDs := make([]types.EventNID, 0, len(entries))
+	for _, entry := range entries {
+		eventNIDs = append(eventNIDs, entry.EventNID)
+	}
+	events, err := r.DB.Events(ctx, roomInfo.RoomVersion, eventNIDs)
+	if err != nil {
+		return err
+	}
+	byNID := make(map[types.EventNID]*types.HeaderedEvent, len(events))
+	for _, event := range events {
+		byNID[event.EventNID] = &types.HeaderedEvent{PDU: event.PDU}
+	}
+	for _, entry := range entries {
+		if tuple, ok := tupleByNID[entry.StateKeyTuple]; ok {
+			if event := byNID[entry.EventNID]; event != nil {
+				res.StateEvents[tuple] = event
 			}
 		}
 	}

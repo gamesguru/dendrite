@@ -98,6 +98,60 @@ type Inputer struct {
 	// accepted or rejected then changed their membership.
 	resyncInterrupted   map[string]map[string]struct{}
 	resyncInterruptedMu sync.Mutex
+
+	// failedEventLookups remembers missing events whose fetched copy could not
+	// be verified. They cannot become usable until new key evidence arrives, so
+	// repeating the fetch for every gap only multiplies the same failure.
+	failedEventLookups sync.Map // event ID -> time.Time
+	// failedStateLookups remembers state-before-event lookups that could not be
+	// completed. A batch of events sharing one unfetchable parent must not pay
+	// for the same /state_ids response once per event.
+	failedStateLookups sync.Map // room ID + event ID -> time.Time
+}
+
+// missingStateFailureTTL bounds how long a failed event/state fetch is
+// remembered. It is long enough to cover a client paginating over the same
+// gaps and short enough that new key evidence is retried promptly.
+const missingStateFailureTTL = 5 * time.Minute
+
+func failureCacheKey(roomID, eventID string) string {
+	return roomID + "\x00" + eventID
+}
+
+func recentlyFailed(cache *sync.Map, key string) bool {
+	value, ok := cache.Load(key)
+	if !ok {
+		return false
+	}
+	if time.Since(value.(time.Time)) >= missingStateFailureTTL {
+		cache.Delete(key)
+		return false
+	}
+	return true
+}
+
+func recordFailure(cache *sync.Map, key string) {
+	cache.Store(key, time.Now())
+}
+
+func (r *Inputer) recentlyFailedEvent(eventID string) bool {
+	return r != nil && recentlyFailed(&r.failedEventLookups, eventID)
+}
+
+func (r *Inputer) recordFailedEvent(eventID string) {
+	if r != nil {
+		recordFailure(&r.failedEventLookups, eventID)
+	}
+}
+
+func (r *Inputer) recentlyFailedState(roomID, eventID string) bool {
+	return r != nil && recentlyFailed(&r.failedStateLookups, failureCacheKey(roomID, eventID))
+}
+
+func (r *Inputer) recordFailedState(roomID, eventID string) {
+	if r != nil {
+		recordFailure(&r.failedStateLookups, failureCacheKey(roomID, eventID))
+	}
 }
 
 // noteResyncInterrupted records that the membership of the user was interrupted.

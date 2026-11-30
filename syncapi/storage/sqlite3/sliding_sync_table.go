@@ -155,11 +155,11 @@ const selectConnectionStreamsByPositionSQL = `
 	WHERE connection_position = $1
 `
 
-// deleteOtherConnectionPositionsSQL removes all positions except the specified one
-// This is called when a client uses a position, to clean up old state (like Synapse).
+// deleteOtherConnectionPositionsSQL removes acknowledged older positions while
+// preserving newer positions which may belong to concurrent in-flight responses.
 const deleteOtherConnectionPositionsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_positions
-	WHERE connection_key = $1 AND connection_position != $2
+	WHERE connection_key = $1 AND connection_position < $2
 `
 
 // SQL statements for list management.
@@ -191,7 +191,7 @@ const selectConnectionListWindowSQL = `
 
 const deleteOtherConnectionListWindowsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_list_windows
-	WHERE connection_key = $1 AND connection_position != $2
+	WHERE connection_key = $1 AND connection_position < $2
 `
 
 type slidingSyncStatements struct {

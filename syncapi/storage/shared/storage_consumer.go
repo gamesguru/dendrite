@@ -270,6 +270,7 @@ func (d *Database) handleBackwardExtremities(ctx context.Context, txn *sql.Tx, e
 
 		// If the event is missing, consider it a backward extremity.
 		if !found {
+			logrus.WithFields(logrus.Fields{"room_id": ev.RoomID().String(), "event_id": ev.EventID(), "prev_event_id": eID}).Debug("Recording backward extremity")
 			if err = d.BackwardExtremities.InsertsBackwardExtremity(ctx, txn, ev.RoomID().String(), ev.EventID(), eID); err != nil {
 				return err
 			}
@@ -1359,9 +1360,9 @@ func (d *Database) GetConnectionStreamsByPosition(ctx context.Context, connectio
 	return streams, err
 }
 
-// DeleteOtherConnectionPositions removes all positions and list windows for a
-// connection except those at keepPosition. The cleanup runs in one transaction;
-// database and transaction errors propagate.
+// DeleteOtherConnectionPositions removes older positions and list windows for a
+// connection, preserving the acknowledged position and newer in-flight responses.
+// The cleanup runs in one transaction, and database errors propagate.
 func (d *Database) DeleteOtherConnectionPositions(ctx context.Context, connectionKey int64, keepPosition int64) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if err := d.SlidingSync.DeleteOtherConnectionPositions(ctx, txn, connectionKey, keepPosition); err != nil {

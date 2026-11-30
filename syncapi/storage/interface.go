@@ -349,7 +349,7 @@ type SlidingSync interface {
 	GetConnectionStreamsByPosition(ctx context.Context, connectionPosition int64) (map[string]map[string]*types.SlidingSyncStreamState, error)
 	// UpdateConnectionStream stores stream state for a room at a position
 	UpdateConnectionStream(ctx context.Context, connectionPosition int64, roomID, stream, roomStatus, lastToken string) error
-	// DeleteOtherConnectionPositions removes all positions except the specified one (cleanup like Synapse)
+	// DeleteOtherConnectionPositions removes positions older than the acknowledged one.
 	DeleteOtherConnectionPositions(ctx context.Context, connectionKey int64, keepPosition int64) error
 	// DeleteConnectionReceipts removes all delivered receipt state for a connection
 	// This should be called on fresh sync (no pos token) to ensure receipts are re-delivered

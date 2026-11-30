@@ -635,6 +635,11 @@ func (r *messagesReq) openBackwardExtremities(
 			have[ev.EventID()] = struct{}{}
 		}
 	}
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"room_id": r.roomID,
+		"markers": backwardExtremities,
+		"stored":  have,
+	}).Debug("openBackwardExtremities")
 	open := make(map[string]struct{}, len(backwardExtremities))
 	for extremityID, prevIDs := range backwardExtremities {
 		if len(prevIDs) == 0 {
@@ -718,22 +723,15 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 	// is read again to include the new events. Backfill is skipped when the
 	// client supplied a `to` bound, and for stream tokens, whose position is in
 	// stream order rather than topology order.
-	if !r.backwardOrdering && r.fromStream == nil && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
+	if !r.backwardOrdering && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
 		// A sender/type filter can remove every stored event of a non-empty
 		// range, including the event that marks a gap. The raw range end then
 		// bounds the fill, so the cursor cannot move past the marker.
+		// The raw range end covers every event this page could contain,
+		// including a gap inside the page. Filling those before serving keeps
+		// the page from stepping over a hole that the next cursor would not
+		// come back to.
 		firstPos := end
-		var fErr error
-		if len(streamEvents) > 0 {
-			firstPos, fErr = r.snapshot.EventPositionInTopology(ctx, streamEvents[0].EventID())
-			if errors.Is(fErr, sql.ErrNoRows) {
-				// No stored position: the wire depth is the best there is.
-				firstPos, fErr = types.TopologyToken{Depth: types.StreamPosition(streamEvents[0].Depth())}, nil
-			}
-		}
-		if fErr != nil {
-			return []synctypes.ClientEvent{}, *r.from, emptyToken, fErr
-		}
 		filled, fErr := r.fillForwardGap(ctx, firstPos)
 		if fErr != nil {
 			return []synctypes.ClientEvent{}, *r.from, emptyToken, fErr
@@ -1203,10 +1201,16 @@ func (r *messagesReq) reachableBackwardExtremities(
 // extremity is then at the cursor's depth with a later stream position, so the
 // same depth rule applies to any cursor that came from a stream token.
 func (r *messagesReq) extremityBeforeCursor(pos types.TopologyToken) bool {
+	if r.from == nil {
+		return true
+	}
 	if r.from.PDUPosition == 0 || r.fromStream != nil {
 		return pos.Depth <= r.from.Depth
 	}
-	return topologyTokenLess(pos, *r.from)
+	// A backward token excludes the event it points at, so an extremity at the
+	// cursor still has its missing parents on the next page. Treating it as
+	// passed leaves the gap unfilled and ends pagination over a hole.
+	return !topologyTokenLess(*r.from, pos)
 }
 
 // deepestExtremities keeps only the extremities at the greatest known depth.
@@ -1270,6 +1274,10 @@ func (r *messagesReq) forwardGapCandidates(ctx context.Context) (*forwardGapScan
 		return r.forwardGapScan, nil
 	}
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(ctx, r.roomID)
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"room_id": r.roomID,
+		"count":   len(backwardExtremities),
+	}).Debug("forwardGapCandidates: markers")
 	if err != nil || len(backwardExtremities) == 0 {
 		return nil, err
 	}
@@ -1563,6 +1571,43 @@ func (r *messagesReq) forwardGapAdvanced(
 	return extremitiesKey(map[string][]string{extremityID: prevs}) != extremitiesKey(map[string][]string{extremityID: nextPrevs})
 }
 
+// extremityAtCursor returns a synthetic backward extremity for the newest
+// stored event at or below the backward cursor, when that event names a parent
+// the sync timeline does not have. It lets pagination fill a gap whose marker
+// is missing instead of treating it as the beginning of the room.
+func (r *messagesReq) extremityAtCursor() map[string][]string {
+	if r.from == nil {
+		return nil
+	}
+	filter := &synctypes.RoomEventFilter{Limit: 1}
+	start := *r.from
+	events, _, _, err := r.snapshot.GetEventsInTopologicalRange(
+		r.ctx, &start, &types.TopologyToken{}, r.roomID, filter, true,
+	)
+	if err != nil || len(events) == 0 {
+		return nil
+	}
+	ev := events[0]
+	prevs := ev.PrevEventIDs()
+	if len(prevs) == 0 {
+		return nil
+	}
+	stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(prevs))
+	if err != nil {
+		return nil
+	}
+	have := make(map[string]struct{}, len(stored))
+	for _, storedEvent := range stored {
+		have[storedEvent.EventID()] = struct{}{}
+	}
+	for _, prevID := range prevs {
+		if _, ok := have[prevID]; !ok {
+			return map[string][]string{ev.EventID(): prevs}
+		}
+	}
+	return nil
+}
+
 // handleEmptyEventsSlice handles the case where the initial request to the
 // database returned an empty slice of events. It does so by checking whether
 // the set is empty because we've reached a backward extremity, and if that is
@@ -1576,10 +1621,23 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	events []*rstypes.HeaderedEvent, err error,
 ) {
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
+	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil && r.from.Depth != 0 {
+		// The cursor may sit exactly on an event whose parent was never stored
+		// even though its backward-extremity row is absent (for example after a
+		// cleanup raced the write). Look at the event at the cursor and keep the
+		// gap open rather than reporting the start of the room over it.
+		backwardExtremities = r.extremityAtCursor()
+	}
 	if err == nil {
 		backwardExtremities = r.reachableBackwardExtremities(backwardExtremities)
 	}
 
+	util.GetLogger(r.ctx).WithFields(logrus.Fields{
+		"room_id":     r.roomID,
+		"extremities": backwardExtremities,
+		"from":        r.from,
+		"backwards":   r.backwardOrdering,
+	}).Debug("handleEmptyEventsSlice: backward extremities")
 	// Check if we have backward extremities for this room.
 	if len(backwardExtremities) > 0 {
 		// If so, retrieve as much events as needed through backfilling.
@@ -2319,6 +2377,11 @@ func retryBackwardExtremityCleanup(ctx context.Context, db storage.Database, roo
 	for _, ev := range stored {
 		storedIDs = append(storedIDs, ev.EventID())
 	}
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"room_id":    roomID,
+		"candidates": candidateIDs,
+		"stored":     storedIDs,
+	}).Debug("retryBackwardExtremityCleanup")
 	if len(storedIDs) == 0 {
 		return
 	}

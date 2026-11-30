@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -54,8 +55,10 @@ type RequestPool struct {
 	toDeviceBarrier func()
 
 	// v4 sliding sync per-connection state tracking
-	// Key: "{user_id}|{device_id}|{conn_id}" -> *V4ConnectionState
+	// Key: "{user_id}|{device_id}|{conn_id}" -> *v4ConnectionGate
 	v4Connections *sync.Map
+	v4RequestSeq  atomic.Uint64
+	v4GateInit    sync.Once
 }
 
 // SetSendToDeviceBarrier sets a function that waits for send-to-device messages

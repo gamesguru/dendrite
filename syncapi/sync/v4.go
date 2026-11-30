@@ -522,6 +522,7 @@ func (rp *RequestPool) recordDeliveredReceipts(ctx context.Context, connectionKe
 //
 //nolint:gocyclo
 func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userapi.Device) util.JSONResponse {
+	requestStarted := time.Now()
 	// Create a root span for tracing the entire sync request
 	trace, ctx := internal.StartTask(req.Context(), "SlidingSync.V4")
 	defer trace.EndTask()
@@ -566,10 +567,36 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 	trace.SetTag("conn_id", connID)
 	trace.SetTag("is_initial", v4Req.Pos == "")
 	trace.SetTag("num_lists", len(v4Req.Lists))
+	requestID := fmt.Sprintf("v4-%d", rp.v4RequestSeq.Add(1))
+	connectionCtx, releaseConnection, waitDuration, gateErr := rp.acquireV4Connection(
+		ctx, device.UserID+"|"+device.ID+"|"+connID,
+	)
+	if gateErr != nil {
+		return util.JSONResponse{Code: http.StatusOK, JSON: types.SlidingSyncResponse{
+			Pos: v4Req.Pos, Lists: map[string]types.SlidingList{},
+			Rooms: map[string]types.SlidingRoomData{}, Extensions: &types.ExtensionResponse{},
+		}}
+	}
+	ctx = context.WithValue(connectionCtx, v4RequestIDContextKey{}, requestID)
+	req = req.WithContext(ctx)
+	defer func() {
+		endReason := "completed"
+		if ctx.Err() != nil {
+			endReason = "canceled"
+		}
+		logrus.WithFields(logrus.Fields{
+			"request_id": requestID, "user_id": device.UserID, "device_id": device.ID,
+			"conn_id": connID, "incoming_pos": v4Req.Pos,
+			"wait_ms": waitDuration.Milliseconds(), "elapsed_ms": time.Since(requestStarted).Milliseconds(),
+			"canceled": ctx.Err() != nil, "end_reason": endReason,
+		}).Info("[V4_SYNC] Request finished")
+		releaseConnection()
+	}()
 
 	// DEBUG: Log incoming request details
 	logrus.WithFields(logrus.Fields{
 		"user_id":        device.UserID,
+		"request_id":     requestID,
 		"device_id":      device.ID,
 		"conn_id":        connID,
 		"pos":            v4Req.Pos,
@@ -641,9 +668,9 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			}
 		}
 
-		// Clean up old positions (like Synapse does)
-		// Now that the client has used this position, we can delete all other positions
-		// This prevents old state from accumulating and bleeding into new sessions
+		// Retire acknowledged positions older than this token. Newer positions
+		// may belong to overlapping responses and must remain valid until the
+		// client advances past them.
 		if cleanupErr := rp.db.DeleteOtherConnectionPositions(ctx, connectionKey, since.ConnectionPosition); cleanupErr != nil {
 			logrus.WithError(cleanupErr).WithFields(logrus.Fields{
 				"connection_key": connectionKey,
@@ -651,6 +678,10 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			}).Warn("Failed to clean up old connection positions")
 			// Non-fatal - continue with the sync
 		}
+		logrus.WithFields(logrus.Fields{
+			"request_id": requestID, "conn_id": connID,
+			"incoming_position": since.ConnectionPosition,
+		}).Debug("[V4_SYNC] Cleaned old connection positions")
 	}
 
 	// Phase 10: Load previous stream states and room configs for delta computation
@@ -1721,10 +1752,14 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 
 		// DEBUG: Log final response summary
 		logrus.WithFields(logrus.Fields{
-			"new_pos":   response.Pos,
-			"num_lists": len(response.Lists),
-			"num_rooms": len(response.Rooms),
-			"has_ext":   response.Extensions != nil,
+			"request_id":         requestID,
+			"new_pos":            response.Pos,
+			"incoming_pos":       v4Req.Pos,
+			"connection_wait_ms": waitDuration.Milliseconds(),
+			"elapsed_ms":         time.Since(requestStarted).Milliseconds(),
+			"num_lists":          len(response.Lists),
+			"num_rooms":          len(response.Rooms),
+			"has_ext":            response.Extensions != nil,
 		}).Info("[V4_SYNC] Returning response")
 
 		// Log room IDs in response
