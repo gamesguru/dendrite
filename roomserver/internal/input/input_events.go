@@ -1044,15 +1044,13 @@ func (r *Inputer) processStateBefore(
 		if authEventIDs := event.AuthEventIDs(); len(authEventIDs) > 0 {
 			authStateEvents, authErr := r.DB.EventsFromIDs(ctx, roomInfo, authEventIDs)
 			if authErr != nil {
-				// Without the auth events, use the local state only.
-				logrus.WithError(authErr).WithField("event_id", event.EventID()).Debug("Could not load the auth events of an event whose prior state may be incomplete")
-			} else {
-				authEventPDUs = make([]gomatrixserverlib.PDU, 0, len(authStateEvents))
-				for _, authEvent := range authStateEvents {
-					authEventPDUs = append(authEventPDUs, authEvent.PDU)
-				}
-				stateForAuth = mergePartialStateAuth(stateBeforeEvent, authEventPDUs)
+				return "", nil, fmt.Errorf("r.DB.EventsFromIDs auth events: %w", authErr)
 			}
+			authEventPDUs = make([]gomatrixserverlib.PDU, 0, len(authStateEvents))
+			for _, authEvent := range authStateEvents {
+				authEventPDUs = append(authEventPDUs, authEvent.PDU)
+			}
+			stateForAuth = mergePartialStateAuth(stateBeforeEvent, authEventPDUs)
 		}
 	}
 

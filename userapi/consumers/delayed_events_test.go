@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/fclient"
+	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -55,18 +57,30 @@ func TestCancelDelayedStateEvents(t *testing.T) {
 		schedule("bob-own", "bob", "_@bob:localhost_DEVICE")
 
 		// State that does not become current cancels nothing.
-		consumer.cancelDelayedStateEvents(ctx, stateEvent("$stale", "@alice:localhost", "_@alice:localhost_DEVICE", false))
+		consumer.cancelDelayedStateEvents(ctx, stateEvent("$stale", "@alice:localhost", "_@alice:localhost_DEVICE", false), time.Now())
 		assert.Equal(t, api.DelayedEventScheduled, status("bob-on-alice"))
 
 		// alice's change cancels bob's delayed event for that state, not hers.
-		consumer.cancelDelayedStateEvents(ctx, stateEvent("$alice", "@alice:localhost", "_@alice:localhost_DEVICE", true))
+		consumer.cancelDelayedStateEvents(ctx, stateEvent("$alice", "@alice:localhost", "_@alice:localhost_DEVICE", true), time.Now())
 		assert.Equal(t, api.DelayedEventScheduled, status("alice-own"))
 		assert.Equal(t, api.DelayedEventFinalized, status("bob-on-alice"))
 		assert.Equal(t, api.DelayedEventScheduled, status("bob-own"))
 
 		// A remote user's change cancels every local user's.
-		consumer.cancelDelayedStateEvents(ctx, stateEvent("$remote", "@mallory:remote", "_@bob:localhost_DEVICE", true))
+		consumer.cancelDelayedStateEvents(ctx, stateEvent("$remote", "@mallory:remote", "_@bob:localhost_DEVICE", true), time.Now())
 		assert.Equal(t, api.DelayedEventFinalized, status("bob-own"))
 		assert.Equal(t, api.DelayedEventScheduled, status("alice-own"))
+
+		// A redelivery leaves alone what was scheduled after the change.
+		published := time.Now()
+		stateKey := "_@alice:localhost_DEVICE"
+		later := spec.AsTimestamp(published) + 1
+		require.NoError(t, db.AddDelayedEvent(ctx, &api.DelayedEvent{
+			DelayID: "bob-later", Localpart: "bob", ServerName: "localhost",
+			RoomID: roomID, Type: callMember, StateKey: &stateKey, Content: json.RawMessage(`{}`),
+			DelayMS: 1000, DelayedSince: later, SendTS: later + 1000,
+		}, 10))
+		consumer.cancelDelayedStateEvents(ctx, stateEvent("$again", "@mallory:remote", stateKey, true), published)
+		assert.Equal(t, api.DelayedEventScheduled, status("bob-later"))
 	})
 }

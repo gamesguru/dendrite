@@ -18,6 +18,7 @@ type notificationDepthWalkDB struct {
 	storage.UserDatabase
 	depths   map[string]int64
 	progress map[string][]byte
+	batches  []int
 }
 
 func newNotificationDepthWalkDB() *notificationDepthWalkDB {
@@ -38,6 +39,7 @@ func (d *notificationDepthWalkDB) NotificationEventDepths(_ context.Context, _ s
 }
 
 func (d *notificationDepthWalkDB) StoreNotificationDepthCheckpoints(_ context.Context, _ string, depths map[string]int64) error {
+	d.batches = append(d.batches, len(depths))
 	for eventID, eventDepth := range depths {
 		d.depths[eventID] = eventDepth
 	}
@@ -111,7 +113,7 @@ func TestNotificationRoomDepthResumesLongHistory(t *testing.T) {
 	var got int64
 	var err error
 	attempts := 0
-	for ; attempts < 4; attempts++ {
+	for ; attempts < 8; attempts++ {
 		got, err = consumer.notificationRoomDepth(t.Context(), target)
 		if err == nil {
 			break
@@ -122,6 +124,89 @@ func TestNotificationRoomDepthResumesLongHistory(t *testing.T) {
 	require.GreaterOrEqual(t, attempts, 2, "the long ancestry should require several resumed attempts")
 	require.Equal(t, rootDepth+chainLength+1, got)
 	require.Empty(t, db.progress, "completed walks should remove their continuation")
+	require.Greater(t, len(db.batches), 1, "checkpoints should be flushed in bounded batches")
+	for _, batchSize := range db.batches {
+		require.LessOrEqual(t, batchSize, maxNotificationDepthCheckpointBatch)
+	}
+}
+
+func TestNotificationRoomDepthRechecksMissingBranchOnRetry(t *testing.T) {
+	user := test.NewUser(t)
+	room := test.NewRoom(t, user)
+	root := room.Events()[len(room.Events())-1]
+	const rootDepth = int64(20)
+	db := newNotificationDepthWalkDB()
+	db.depths[root.EventID()] = rootDepth
+
+	chain, tip := makeNotificationDepthChain(t, 4, room, user, root.EventID())
+	roomserver := &notificationDepthWalkRoomserver{events: make(map[string]*types.HeaderedEvent, len(chain)+2)}
+	for _, event := range chain {
+		roomserver.events[event.EventID()] = event
+	}
+	latePredecessor := room.CreateEvent(t, user, "m.room.message", map[string]any{"body": "late predecessor"},
+		test.WithDepth(rootDepth+int64(len(chain))+10), test.WithPrevEvents(root.EventID()))
+	missingEventID := latePredecessor.EventID()
+	merge := room.CreateEvent(t, user, "m.room.message", map[string]any{"body": "merge"},
+		test.WithDepth(1), test.WithPrevEvents(missingEventID, tip.EventID()))
+	roomserver.events[merge.EventID()] = merge
+	target := room.CreateEvent(t, user, "m.room.message", map[string]any{"body": "target"},
+		test.WithDepth(1), test.WithPrevEvents(merge.EventID()))
+	consumer := OutputRoomEventConsumer{db: db, rsAPI: roomserver}
+
+	_, err := consumer.notificationRoomDepth(t.Context(), target)
+	require.ErrorContains(t, err, "saved progress for retry")
+
+	roomserver.events[missingEventID] = latePredecessor
+	got, err := consumer.notificationRoomDepth(t.Context(), target)
+	require.NoError(t, err)
+	require.Equal(t, rootDepth+int64(len(chain))+12, got,
+		"a predecessor found on retry must contribute its depth before the merge is finalized")
+}
+
+// A predecessor of the event itself which turns up on recheck can have a long
+// history. Walking it must keep its progress across further retries.
+func TestNotificationRoomDepthKeepsProgressAfterRecoveringDirectPredecessor(t *testing.T) {
+	user := test.NewUser(t)
+	room := test.NewRoom(t, user)
+	root := room.Events()[len(room.Events())-1]
+	const rootDepth = int64(20)
+	db := newNotificationDepthWalkDB()
+	db.depths[root.EventID()] = rootDepth
+
+	const chainLength = maxNotificationDepthWork + 8
+	chain, late := makeNotificationDepthChain(t, chainLength, room, user, root.EventID())
+	roomserver := &notificationDepthWalkRoomserver{
+		events:  make(map[string]*types.HeaderedEvent, len(chain)),
+		queries: make(map[string]int),
+	}
+	for _, event := range chain[:len(chain)-1] {
+		roomserver.events[event.EventID()] = event
+	}
+	target := room.CreateEvent(t, user, "m.room.message", map[string]any{"body": "target"},
+		test.WithDepth(1), test.WithPrevEvents(late.EventID(), root.EventID()))
+	consumer := OutputRoomEventConsumer{db: db, rsAPI: roomserver}
+
+	_, err := consumer.notificationRoomDepth(t.Context(), target)
+	require.ErrorContains(t, err, "saved progress for retry")
+	roomserver.events[late.EventID()] = late
+
+	var got int64
+	for attempt := 0; attempt < 8; attempt++ {
+		got, err = consumer.notificationRoomDepth(t.Context(), target)
+		if err == nil {
+			break
+		}
+		require.ErrorContains(t, err, "saved progress for retry")
+	}
+	require.NoError(t, err)
+	require.Equal(t, rootDepth+chainLength+1, got)
+	for eventID, count := range roomserver.queries {
+		want := 1
+		if eventID == late.EventID() {
+			want = 3 // the first miss, the recheck, then the walk into it
+		}
+		require.Equal(t, want, count, "progress was lost: event %s was walked again", eventID)
+	}
 }
 
 func TestNotificationRoomDepthKeepsMissingBranchAcrossRetry(t *testing.T) {
@@ -212,7 +297,11 @@ func TestNotificationRoomDepthReusesSharedIncompleteHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2*chainLength+1), got)
 	for eventID, count := range roomserver.queries {
-		require.Equal(t, 1, count, "event %s was walked again", eventID)
+		want := 1
+		if eventID == "$missing-predecessor" {
+			want = 2 // initial miss and the required retry recheck
+		}
+		require.Equal(t, want, count, "unexpected repeated walk for event %s", eventID)
 	}
 	require.Empty(t, db.depths, "incomplete depths must not be checkpointed")
 	require.Empty(t, db.progress, "completed walks should remove their continuation")

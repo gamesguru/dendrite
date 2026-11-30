@@ -96,10 +96,10 @@ func (d *Database) FinalizeDelayedEvent(ctx context.Context, delayID, eventID st
 // every user's.
 func (d *Database) CancelDelayedStateEvents(
 	ctx context.Context, roomID, eventType, stateKey, exceptLocalpart string,
-	exceptServerName spec.ServerName, now spec.Timestamp,
+	exceptServerName spec.ServerName, scheduledBy, now spec.Timestamp,
 ) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
-		return d.DelayedEvents.CancelDelayedStateEvents(ctx, txn, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, now)
+		return d.DelayedEvents.CancelDelayedStateEvents(ctx, txn, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, scheduledBy, now)
 	})
 }
 

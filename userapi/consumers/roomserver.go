@@ -125,6 +125,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	// Only handle events we care about
 
 	var event *rstypes.HeaderedEvent
+	var newRoomEvent *rsapi.OutputNewRoomEvent
 	var isNewRoomEvent bool
 	switch rsapi.OutputType(msg.Header.Get(jetstream.RoomEventType)) {
 	case rsapi.OutputTypeNewRoomEvent:
@@ -139,9 +140,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		}
 		if isNewRoomEvent {
 			event = output.NewRoomEvent.Event
-			if event != nil {
-				s.cancelDelayedStateEvents(ctx, output.NewRoomEvent)
-			}
+			newRoomEvent = output.NewRoomEvent
 		} else {
 			event = output.NewInviteEvent.Event
 		}
@@ -177,6 +176,29 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	metadata, err := msg.Metadata()
 	if err != nil {
 		return true
+	}
+	if metadata.NumDelivered > 1 && newRoomEvent != nil {
+		var response rsapi.QueryEventsByIDResponse
+		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{
+			RoomID: event.RoomID().String(), EventIDs: []string{event.EventID()}, ExcludeRejected: true,
+		}, &response); err != nil {
+			log.WithError(err).WithField("event_id", event.EventID()).Error("userapi consumer: failed to check event rejection before retry")
+			return false
+		}
+		present := false
+		for _, candidate := range response.Events {
+			if candidate.EventID() == event.EventID() {
+				present = true
+				break
+			}
+		}
+		if !present {
+			log.WithField("event_id", event.EventID()).Debug("userapi consumer: skipping rejected or unavailable event retry")
+			return true
+		}
+	}
+	if newRoomEvent != nil {
+		s.cancelDelayedStateEvents(ctx, newRoomEvent, metadata.Timestamp)
 	}
 
 	var topologyDepth int64
@@ -233,7 +255,11 @@ func (s *OutputRoomEventConsumer) onRejectedEvents(ctx context.Context, msg rsap
 // event must not overwrite state that someone else set in the meantime. A
 // user's own delayed events survive their own changes, so that clients may
 // update the state they will reset later.
-func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, output *rsapi.OutputNewRoomEvent) {
+//
+// Only events scheduled by publishedAt, when the change's message was published,
+// are canceled. Every delivery can then run this: one scheduled between
+// redeliveries survives, and an interrupted delivery is made up for.
+func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, output *rsapi.OutputNewRoomEvent, publishedAt time.Time) {
 	event := output.Event
 	if event.StateKey() == nil || !slices.Contains(output.AddsStateEventIDs, event.EventID()) {
 		return
@@ -251,7 +277,7 @@ func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, 
 	}
 	if err = s.db.CancelDelayedStateEvents(
 		ctx, event.RoomID().String(), event.Type(), *event.StateKey(),
-		exceptLocalpart, exceptServerName, spec.AsTimestamp(time.Now()),
+		exceptLocalpart, exceptServerName, spec.AsTimestamp(publishedAt), spec.AsTimestamp(time.Now()),
 	); err != nil {
 		log.WithError(err).WithField("event_id", event.EventID()).Error("userapi consumer: failed to cancel delayed state events")
 	}
@@ -445,21 +471,34 @@ func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, 
 	directChats := gjson.ParseBytes(directChatsRaw)
 	newDirectChats := make(map[string][]string)
 	// iterate over all userID -> roomIDs
-	var found bool
+	var foundOld, changed bool
 	directChats.ForEach(func(userID, roomIDs gjson.Result) bool {
-		for _, roomID := range roomIDs.Array() {
+		userRoomIDs := roomIDs.Array()
+		alreadyHasReplacement := false
+		for _, roomID := range userRoomIDs {
+			if roomID.Str == newRoomID {
+				alreadyHasReplacement = true
+				break
+			}
+		}
+		addedReplacement := false
+		for _, roomID := range userRoomIDs {
 			newDirectChats[userID.Str] = append(newDirectChats[userID.Str], roomID.Str)
 			// add the new roomID to m.direct
 			if roomID.Str == oldRoomID {
-				found = true
-				newDirectChats[userID.Str] = append(newDirectChats[userID.Str], newRoomID)
+				foundOld = true
+				if !alreadyHasReplacement && !addedReplacement {
+					newDirectChats[userID.Str] = append(newDirectChats[userID.Str], newRoomID)
+					addedReplacement = true
+					changed = true
+				}
 			}
 		}
 		return true
 	})
 
 	// Only hit the database if we found the old room as a DM for this user
-	if found {
+	if foundOld && changed {
 		var data []byte
 		data, err = json.Marshal(newDirectChats)
 		if err != nil {
@@ -733,7 +772,7 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 	if len(progress) > 0 {
 		validProgress := json.Unmarshal(progress, &state) == nil && len(state.Stack) > 0 && state.Stack[0].EventID == event.EventID()
 		if validProgress {
-			validProgress = state.Stack[0].EventDepth == event.Depth() && slices.Equal(state.Stack[0].PrevIDs, prevIDs)
+			validProgress = state.Stack[0].EventDepth == event.Depth() && state.Stack[0].matchesPrevEvents(prevIDs)
 			seen := make(map[string]struct{}, len(state.Stack))
 			for _, frame := range state.Stack {
 				if frame.EventID == "" || frame.Next < 0 || frame.Next > len(frame.PrevIDs) || frame.MaxPrev < -1 {
@@ -750,6 +789,18 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 				if eventID == "" || partialDepth < 0 {
 					validProgress = false
 					break
+				}
+			}
+			for _, frame := range state.Stack {
+				if frame.RecheckNext < 0 || frame.RecheckNext > len(frame.MissingPrevIDs) {
+					validProgress = false
+					break
+				}
+				for _, missingID := range frame.MissingPrevIDs {
+					if missingID == "" {
+						validProgress = false
+						break
+					}
 				}
 			}
 		}
@@ -769,6 +820,15 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 	}
 	checkpoints := make(map[string]int64)
 	work := 0
+	active := make(map[string]struct{}, len(state.Stack))
+	for _, frame := range state.Stack {
+		active[frame.EventID] = struct{}{}
+	}
+	popFrame := func() {
+		last := len(state.Stack) - 1
+		delete(active, state.Stack[last].EventID)
+		state.Stack = state.Stack[:last]
+	}
 	storeCheckpoints := func() error {
 		if len(checkpoints) == 0 {
 			return nil
@@ -797,7 +857,14 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 		frame := &state.Stack[len(state.Stack)-1]
 		if frame.EventID != event.EventID() {
 			if _, ok := resolved[frame.EventID]; ok {
-				state.Stack = state.Stack[:len(state.Stack)-1]
+				if work >= maxNotificationDepthWork {
+					if err := persistProgress(); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+				}
+				work++
+				popFrame()
 				continue
 			}
 			cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{frame.EventID})
@@ -806,12 +873,64 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 			}
 			if d, ok := cachedDepths[frame.EventID]; ok {
 				resolved[frame.EventID] = notificationDepthResult{Depth: d}
-				state.Stack = state.Stack[:len(state.Stack)-1]
+				if work >= maxNotificationDepthWork {
+					if err := persistProgress(); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+				}
+				work++
+				popFrame()
 				continue
 			}
 		}
 
 		if frame.Next >= len(frame.PrevIDs) {
+			if frame.NeedsMissingRetry {
+				frame.NeedsMissingRetry = false
+				if err := persistProgress(); err != nil {
+					return 0, err
+				}
+				return 0, fmt.Errorf("notification predecessor lookup found missing ancestry; saved progress for retry")
+			}
+			if frame.RecheckNext < len(frame.MissingPrevIDs) {
+				if work >= maxNotificationDepthWork {
+					if err := persistProgress(); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+				}
+				prevID := frame.MissingPrevIDs[frame.RecheckNext]
+				cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{prevID})
+				if err != nil {
+					return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
+				}
+				work++
+				frame.RecheckNext++
+				if prevDepth, ok := cachedDepths[prevID]; ok {
+					if prevDepth > frame.MaxPrev {
+						frame.MaxPrev = prevDepth
+					}
+					continue
+				}
+				var response rsapi.QueryEventsByIDResponse
+				if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: roomID, EventIDs: []string{prevID}}, &response); err != nil {
+					return 0, fmt.Errorf("query notification event predecessor %s: %w", prevID, err)
+				}
+				if slices.ContainsFunc(response.Events, func(found *rstypes.HeaderedEvent) bool {
+					return found.EventID() == prevID
+				}) {
+					frame.PrevIDs = append(slices.Clone(frame.PrevIDs), prevID)
+				}
+				continue
+			}
+			if work >= maxNotificationDepthWork {
+				if err := persistProgress(); err != nil {
+					return 0, err
+				}
+				return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+			}
+			work++
 			effectiveDepth := depth.LiftAbovePrevEvents(frame.EventDepth, frame.MaxPrev)
 			result := notificationDepthResult{Depth: effectiveDepth, Incomplete: frame.Incomplete}
 			resolved[frame.EventID] = result
@@ -827,7 +946,12 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 					state.Partial[frame.EventID] = effectiveDepth
 				}
 			}
-			state.Stack = state.Stack[:len(state.Stack)-1]
+			if len(checkpoints) >= maxNotificationDepthCheckpointBatch {
+				if err := storeCheckpoints(); err != nil {
+					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+				}
+			}
+			popFrame()
 			if len(state.Stack) == 0 {
 				if err := storeCheckpoints(); err != nil {
 					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
@@ -869,16 +993,14 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 			continue
 		}
 
-		for _, pending := range state.Stack {
-			if pending.EventID == prevID {
-				if err := storeCheckpoints(); err != nil {
-					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
-				}
-				if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
-					return 0, fmt.Errorf("delete cyclic notification depth walk progress: %w", err)
-				}
-				return 0, fmt.Errorf("cycle in predecessor chain at %s", prevID)
+		if _, isActive := active[prevID]; isActive {
+			if err := storeCheckpoints(); err != nil {
+				return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
 			}
+			if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+				return 0, fmt.Errorf("delete cyclic notification depth walk progress: %w", err)
+			}
+			return 0, fmt.Errorf("cycle in predecessor chain at %s", prevID)
 		}
 		var response rsapi.QueryEventsByIDResponse
 		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: roomID, EventIDs: []string{prevID}}, &response); err != nil {
@@ -896,9 +1018,12 @@ func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, eve
 			// not hide a deeper, resolvable branch. Persist the incomplete bit
 			// with the frame so a retry cannot turn its fallback into a checkpoint.
 			frame.Incomplete = true
+			frame.NeedsMissingRetry = true
+			frame.MissingPrevIDs = append(frame.MissingPrevIDs, prevID)
 			frame.Next++
 			continue
 		}
+		active[predecessor.EventID()] = struct{}{}
 		state.Stack = append(state.Stack, notificationDepthFrame{
 			EventID: predecessor.EventID(), EventDepth: predecessor.Depth(), PrevIDs: predecessor.PrevEventIDs(), MaxPrev: -1,
 		})
@@ -913,12 +1038,29 @@ type notificationDepthWalk struct {
 }
 
 type notificationDepthFrame struct {
-	EventID    string   `json:"event_id"`
-	EventDepth int64    `json:"event_depth"`
-	PrevIDs    []string `json:"prev_ids"`
-	Next       int      `json:"next"`
-	MaxPrev    int64    `json:"max_prev"`
-	Incomplete bool     `json:"incomplete,omitempty"`
+	EventID           string   `json:"event_id"`
+	EventDepth        int64    `json:"event_depth"`
+	PrevIDs           []string `json:"prev_ids"`
+	Next              int      `json:"next"`
+	MaxPrev           int64    `json:"max_prev"`
+	Incomplete        bool     `json:"incomplete,omitempty"`
+	NeedsMissingRetry bool     `json:"needs_missing_retry,omitempty"`
+	MissingPrevIDs    []string `json:"missing_prev_ids,omitempty"`
+	RecheckNext       int      `json:"recheck_next,omitempty"`
+}
+
+// matchesPrevEvents reports whether a saved frame belongs to an event with these
+// prev events. Predecessors found when rechecked follow them in PrevIDs.
+func (f notificationDepthFrame) matchesPrevEvents(prevIDs []string) bool {
+	if len(f.PrevIDs) < len(prevIDs) || !slices.Equal(f.PrevIDs[:len(prevIDs)], prevIDs) {
+		return false
+	}
+	for _, recovered := range f.PrevIDs[len(prevIDs):] {
+		if !slices.Contains(f.MissingPrevIDs, recovered) {
+			return false
+		}
+	}
+	return true
 }
 
 type notificationDepthResult struct {
@@ -927,6 +1069,7 @@ type notificationDepthResult struct {
 }
 
 const maxNotificationDepthWork = 4096
+const maxNotificationDepthCheckpointBatch = 128
 
 // roomName returns the name in the event (if type==m.room.name), or
 // looks it up in roomserver. If there is no name,

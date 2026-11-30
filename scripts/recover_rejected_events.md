@@ -65,6 +65,25 @@ On any `STOP`, do not skip ahead. The script stops if:
 The script cannot undo an import or check what a client shows. Check the server
 log. Restoring the backup also loses anything written after it.
 
+`last` saves the expected latest-event frontier in `$WORKDIR/expected_latest`
+before importing 4866. `verify` checks both the saved state snapshot and that
+frontier, in addition to the per-event database flags. If `last` stops after the
+import because the room changed concurrently, inspect the actual room state and
+latest events before deciding whether recovery succeeded; do not edit or replace
+`expected_latest` just to make `verify` pass.
+
+`last` writes that file before it asks you to confirm. If you did not confirm,
+or the import did not happen, and the room then changed, `last` stops because the
+file is out of date. Review the change and check that 4866 is still not
+recovered. Only then move the file aside and rerun `last`:
+
+```bash
+mv "$WORKDIR/expected_latest" "$WORKDIR/expected_latest.old"
+```
+
+Run `verify` before you resume anything that sends to the room. New events move
+the latest events, so a later `verify` stops even after a good recovery.
+
 `baseline` never overwrites. Reset it only after you have found and reviewed the
 real change (such as a join or a new message) that moved current state or the
 latest events. Then keep the old files and record a new baseline:

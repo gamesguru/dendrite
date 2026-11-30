@@ -227,6 +227,13 @@ last)
 	check_state
 	check_latest
 	expected_latest=$(latest_events_after "$last")
+	[[ -n $expected_latest ]] || die "could not calculate the expected latest events"
+	if [[ -e $WORKDIR/expected_latest ]]; then
+		[[ $(<"$WORKDIR/expected_latest") == "$expected_latest" ]] ||
+			die "$WORKDIR/expected_latest differs from the current expected frontier; review before retrying"
+	else
+		printf '%s\n' "$expected_latest" >"$WORKDIR/expected_latest"
+	fi
 	echo "Before: state $(state_snapshot); latest:"
 	latest_events
 	echo "Expected latest afterwards:"
@@ -241,7 +248,11 @@ last)
 	;;
 verify)
 	[[ -s $WORKDIR/events.tsv ]] || die "run 'export' first"
+	[[ -s $WORKDIR/expected_latest ]] || die "run 'last' first to save the expected latest events"
 	check_export
+	check_state
+	[[ $(latest_events) == "$(<"$WORKDIR/expected_latest")" ]] ||
+		die "latest events differ from the saved expected frontier"
 	bad=0
 	while IFS=$'\t' read -r id _; do
 		status=$(event_status "$id" </dev/null)

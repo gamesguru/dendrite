@@ -154,8 +154,9 @@ type DelayedEventsTable interface {
 	// given outcome, and reports whether it was in that status.
 	FinalizeDelayedEvent(ctx context.Context, txn *sql.Tx, delayID string, from api.DelayedEventStatus, eventID string, sendErr json.RawMessage, now spec.Timestamp) (bool, error)
 	// CancelDelayedStateEvents finalizes the scheduled events for one piece
-	// of state, except those of the given user.
-	CancelDelayedStateEvents(ctx context.Context, txn *sql.Tx, roomID, eventType, stateKey, exceptLocalpart string, exceptServerName spec.ServerName, now spec.Timestamp) error
+	// of state which were scheduled or last restarted by scheduledBy, except
+	// those of the given user.
+	CancelDelayedStateEvents(ctx context.Context, txn *sql.Tx, roomID, eventType, stateKey, exceptLocalpart string, exceptServerName spec.ServerName, scheduledBy, now spec.Timestamp) error
 	SelectNextSendTS(ctx context.Context, txn *sql.Tx) (spec.Timestamp, bool, error)
 	DeleteDelayedEventsForUser(ctx context.Context, txn *sql.Tx, localpart string, serverName spec.ServerName) error
 	// DeleteFinalizedDelayedEvents forgets events finalized before the given time.
