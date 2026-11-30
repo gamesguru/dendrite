@@ -60,6 +60,7 @@ type OutputRoomEventConsumer struct {
 var (
 	errRetryPushRuleCopy      = errors.New("retry room event after push rule copy failure")
 	errRetryNotificationDepth = errors.New("retry room event after notification depth lookup failure")
+	errRetryUpgradePublish    = errors.New("retry room event after room upgrade account data publication failure")
 )
 
 func NewOutputRoomEventConsumer(
@@ -212,7 +213,8 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		log.WithFields(log.Fields{
 			"event_id": event.EventID(),
 		}).WithError(err).Errorf("userapi consumer: process room event failure")
-		if errors.Is(err, errRetryPushRuleCopy) || errors.Is(err, errRetryNotificationDepth) {
+		if errors.Is(err, errRetryPushRuleCopy) || errors.Is(err, errRetryNotificationDepth) ||
+			errors.Is(err, errRetryUpgradePublish) {
 			return false
 		}
 	}
@@ -357,7 +359,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 			if err = s.syncProducer.SendAccountData(membership.UserID, eventutil.AccountData{
 				Type: "m.push_rules",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 
@@ -371,7 +373,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 			if err = s.syncProducer.SendAccountData(membership.UserID, eventutil.AccountData{
 				Type: "m.direct",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 
@@ -386,7 +388,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 				RoomID: newRoomID,
 				Type:   "m.tag",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 	}
@@ -412,14 +414,16 @@ func (s *OutputRoomEventConsumer) copyPushrulesFromPredecessor(ctx context.Conte
 	if oldRoomID == "" {
 		return nil
 	}
-	changed, err := s.copyPushrules(ctx, oldRoomID, roomID, member.UserID, member.Localpart, member.Domain)
-	if err != nil || !changed {
+	needsPublish, err := s.copyPushrules(ctx, oldRoomID, roomID, member.UserID, member.Localpart, member.Domain)
+	if err != nil || !needsPublish {
 		return err
 	}
 	return s.syncProducer.SendAccountData(member.UserID, eventutil.AccountData{Type: "m.push_rules"})
 }
 
-func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, newRoomID, userID, localpart string, serverName spec.ServerName) (hasChanges bool, err error) {
+// copyPushrules copies the push rule for oldRoomID to newRoomID. needsPublish
+// is also true when the copy already exists, as publishing it may have failed.
+func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, newRoomID, userID, localpart string, serverName spec.ServerName) (needsPublish bool, err error) {
 	defer pushrules.LockForUser(userID)()
 
 	pushRules, err := s.db.QueryPushRules(ctx, localpart, serverName)
@@ -431,17 +435,21 @@ func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, 
 	}
 
 	var oldRule *pushrules.Rule
+	var copied bool
 	for _, roomRule := range pushRules.Global.Room {
 		switch roomRule.RuleID {
 		case newRoomID:
-			// Already copied, e.g. on the upgrade and again when the user joined.
-			return false, nil
+			copied = true
 		case oldRoomID:
 			oldRule = roomRule
 		}
 	}
 	if oldRule == nil {
 		return false, nil
+	}
+	if copied {
+		// E.g. copied on the upgrade and seen again when the user joined.
+		return true, nil
 	}
 
 	cpRule := *oldRule
@@ -457,8 +465,10 @@ func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, 
 	return true, nil
 }
 
-// updateMDirect copies the "is_direct" flag from oldRoomID to newROomID.
-func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, newRoomID, localpart string, serverName spec.ServerName, roomSize int) (hasChanges bool, err error) {
+// updateMDirect copies the "is_direct" flag from oldRoomID to newRoomID.
+// needsPublish is also true when newRoomID is already present, as publishing it
+// may have failed.
+func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, newRoomID, localpart string, serverName spec.ServerName, roomSize int) (needsPublish bool, err error) {
 	// this is most likely not a DM, so skip updating m.direct state
 	if roomSize > 2 { //nolint:mnd
 		return false, nil
@@ -507,6 +517,10 @@ func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, 
 		if err = s.db.SaveAccountData(ctx, localpart, serverName, "", "m.direct", data); err != nil {
 			return false, fmt.Errorf("failed to update m.direct state: %w", err)
 		}
+	}
+	// Publish even when the replacement already exists. A previous delivery
+	// may have saved it successfully but failed before publishing the update.
+	if foundOld {
 		return true, nil
 	}
 
@@ -587,7 +601,12 @@ func (s *OutputRoomEventConsumer) processMessageWithTopologyDepth(
 		oldRoomID := event.RoomID().String()
 		newRoomID := gjson.GetBytes(event.Content(), "replacement_room").Str
 		if err = s.handleRoomUpgrade(ctx, oldRoomID, newRoomID, members, roomSize); err != nil {
-			// while inconvenient, this shouldn't stop us from sending push notifications
+			// Retry a failed publication before storing any notifications, which
+			// redelivery would otherwise duplicate.
+			if errors.Is(err, errRetryUpgradePublish) {
+				return err
+			}
+			// Other failures shouldn't stop us from sending push notifications.
 			log.WithError(err).Errorf("UserAPI: failed to handle room upgrade for users")
 		}
 	}
@@ -1005,8 +1024,10 @@ type notificationDepthResult struct {
 	Incomplete bool
 }
 
-const maxNotificationDepthWork = 4096
-const maxNotificationDepthCheckpointBatch = 128
+const (
+	maxNotificationDepthWork            = 4096
+	maxNotificationDepthCheckpointBatch = 128
+)
 
 // roomName returns the name in the event (if type==m.room.name), or
 // looks it up in roomserver. If there is no name,

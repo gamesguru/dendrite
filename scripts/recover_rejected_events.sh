@@ -101,7 +101,9 @@ check_state() {
 }
 
 check_latest() {
-	[[ $(latest_events) == "$(<"$WORKDIR/baseline_latest")" ]] ||
+	local now
+	now=$(latest_events) || die "could not read the latest events"
+	[[ $now == "$(<"$WORKDIR/baseline_latest")" ]] ||
 		die "latest events differ from the baseline. If a reviewed new event explains it, see 'Stop conditions' in the runbook."
 }
 
@@ -243,7 +245,10 @@ last)
 	import_one "$last"
 	echo "After: state $(state_snapshot); latest:"
 	latest_events
-	[[ $(latest_events) == "$expected_latest" ]] ||
+	if ! latest=$(latest_events); then
+		die "could not query latest events after importing $last"
+	fi
+	[[ $latest == "$expected_latest" ]] ||
 		die "$last was imported, but the latest events are not as expected. Inspect the room before resuming anything."
 	;;
 verify)
@@ -251,7 +256,10 @@ verify)
 	[[ -s $WORKDIR/expected_latest ]] || die "run 'last' first to save the expected latest events"
 	check_export
 	check_state
-	[[ $(latest_events) == "$(<"$WORKDIR/expected_latest")" ]] ||
+	if ! latest=$(latest_events); then
+		die "could not query latest events during verification"
+	fi
+	[[ $latest == "$(<"$WORKDIR/expected_latest")" ]] ||
 		die "latest events differ from the saved expected frontier"
 	bad=0
 	while IFS=$'\t' read -r id _; do

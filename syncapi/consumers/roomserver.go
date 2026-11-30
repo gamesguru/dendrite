@@ -171,10 +171,10 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			// to userapi so notification ordering doesn't have to reconstruct
 			// the position by walking the event's entire ancestry. Do this after
 			// publishing to appservices, which should receive the original event.
-			position, positionErr := s.db.NewDatabaseSnapshot(s.ctx)
+			position, positionErr := s.db.NewDatabaseSnapshot(ctx)
 			if positionErr == nil {
 				defer position.Rollback() //nolint:errcheck
-				topology, topologyErr := position.EventPositionInTopology(s.ctx, output.NewRoomEvent.Event.EventID())
+				topology, topologyErr := position.EventPositionInTopology(ctx, output.NewRoomEvent.Event.EventID())
 				if topologyErr == nil {
 					if msg.Header == nil {
 						msg.Header = nats.Header{}
