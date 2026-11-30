@@ -41,9 +41,9 @@ func TestAcquireV4ConnectionCancelsAndWaitsForPreviousRequest(t *testing.T) {
 	releaseSecond()
 }
 
-func TestAcquireV4ConnectionWaitHonorsCallerCancellation(t *testing.T) {
+func TestAcquireV4ConnectionCanceledCallerLeavesHolderRunning(t *testing.T) {
 	rp := &RequestPool{v4Connections: &sync.Map{}}
-	_, release, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn")
+	holderCtx, release, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +51,9 @@ func TestAcquireV4ConnectionWaitHonorsCallerCancellation(t *testing.T) {
 	cancel()
 	if _, _, _, err = rp.acquireV4Connection(ctx, "user|device|conn"); err == nil {
 		t.Fatal("expected canceled waiter to return")
+	}
+	if holderCtx.Err() != nil {
+		t.Fatal("canceled request canceled the running request")
 	}
 	release()
 }

@@ -37,6 +37,12 @@ func (rp *RequestPool) acquireV4Connection(ctx context.Context, key string) (con
 	gate := value.(*v4ConnectionGate)
 	for {
 		gate.mu.Lock()
+		// A request that is already canceled must neither take the gate nor
+		// cancel the request which holds it.
+		if err := ctx.Err(); err != nil {
+			gate.mu.Unlock()
+			return nil, nil, time.Since(started), err
+		}
 		if gate.active == nil {
 			runCtx, cancel := context.WithCancel(ctx)
 			run := &v4ConnectionRun{cancel: cancel, done: make(chan struct{})}
