@@ -200,10 +200,12 @@ jobs:
           EOF
           
           chmod +x /tmp/posttest.sh
-      # Run Complement
+      # Run Complement. Disable errexit inside the subshell: every command must
+      # run so a failure in one suite does not hide the results of the others.
       - run: |
           set -o pipefail &&
-          (go test -v -json -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)msc(3389|4429|4500)$'); test_status=$?; \
+          (set +e; \
+           go test -v -json -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)msc(3389|4429|4500)$'); test_status=$?; \
            go test -v -json -tags zendrite_blacklist -run '^TestMSC3389RedactionStripsRelationInOlderVersions$' ./tests/msc3389; target_status=$?; \
            if [ $test_status -ne 0 ]; then exit $test_status; fi; exit $target_status) 2>&1 | gotestfmt -hide all
         shell: bash

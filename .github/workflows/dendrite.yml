@@ -379,12 +379,12 @@ jobs:
             -f build/scripts/Complement${{ matrix.postgres }}.Dockerfile \
             -t complement-dendrite:${{ matrix.image }} .
 
-      # Run Complement. Only the MSC4521 cases that test this server's inbound
-      # endpoints run; the rest expect the homeserver to initiate reconciliation
-      # itself, which is not implemented yet, and tests/linkproxy checks that too.
+      # Run Complement. tests/msc4521 has its own commands below so each group
+      # is reported and timed separately; tests/linkproxy is not run here.
       - run: |
           set -o pipefail &&
-          (go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
+          (set +e; \
+           go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
            go test -v -json -timeout 1h -tags zendrite_blacklist -run '^TestMSC3389RedactionStripsRelationInOlderVersions$' ./tests/msc3389; target_status=$?; \
            go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Primitives|Compatibility)' ./tests/msc4521/...; msc_status=$?; \
            go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Convergence|Adversarial)' ./tests/msc4521/...; msc_status2=$?; \
