@@ -387,7 +387,7 @@ jobs:
           (go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
            go test -v -json -timeout 1h -tags zendrite_blacklist -run '^TestMSC3389RedactionStripsRelationInOlderVersions$' ./tests/msc3389; target_status=$?; \
            go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Primitives|Compatibility)' ./tests/msc4521/...; msc_status=$?; \
-           go test -v -json -timeout 15m -tags zendrite_blacklist -run 'TestMSC4521/(Convergence|Adversarial)/(ActiveRoom|NonMembersAndACLBlocked)' ./tests/msc4521/...; msc_status2=$?; \
+           go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Convergence|Adversarial)' ./tests/msc4521/...; msc_status2=$?; \
            if [ $test_status -ne 0 ]; then exit $test_status; fi; \
            if [ $target_status -ne 0 ]; then exit $target_status; fi; \
            if [ $msc_status -ne 0 ]; then exit $msc_status; fi; exit $msc_status2) 2>&1 | gotestfmt -hide all

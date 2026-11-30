@@ -55,6 +55,9 @@ const selectJoinedHostsSQL = "" +
 const selectAllJoinedHostsSQL = "" +
 	"SELECT DISTINCT server_name FROM federationsender_joined_hosts"
 
+const selectRoomsWithJoinedHostsSQL = "" +
+	"SELECT DISTINCT room_id FROM federationsender_joined_hosts"
+
 const selectJoinedHostsForRoomsSQL = "" +
 	"SELECT DISTINCT server_name FROM federationsender_joined_hosts WHERE room_id = ANY($1)"
 
@@ -70,6 +73,7 @@ type joinedHostsStatements struct {
 	deleteJoinedHostsForRoomStmt                      *sql.Stmt
 	selectJoinedHostsStmt                             *sql.Stmt
 	selectAllJoinedHostsStmt                          *sql.Stmt
+	selectRoomsWithJoinedHostsStmt                    *sql.Stmt
 	selectJoinedHostsForRoomsStmt                     *sql.Stmt
 	selectJoinedHostsForRoomsExcludingBlacklistedStmt *sql.Stmt
 }
@@ -88,9 +92,27 @@ func NewPostgresJoinedHostsTable(db *sql.DB) (s *joinedHostsStatements, err erro
 		{&s.deleteJoinedHostsForRoomStmt, deleteJoinedHostsForRoomSQL},
 		{&s.selectJoinedHostsStmt, selectJoinedHostsSQL},
 		{&s.selectAllJoinedHostsStmt, selectAllJoinedHostsSQL},
+		{&s.selectRoomsWithJoinedHostsStmt, selectRoomsWithJoinedHostsSQL},
 		{&s.selectJoinedHostsForRoomsStmt, selectJoinedHostsForRoomsSQL},
 		{&s.selectJoinedHostsForRoomsExcludingBlacklistedStmt, selectJoinedHostsForRoomsExcludingBlacklistedSQL},
 	}.Prepare(db)
+}
+
+func (s *joinedHostsStatements) SelectRoomsWithJoinedHosts(ctx context.Context) ([]string, error) {
+	rows, err := s.selectRoomsWithJoinedHostsStmt.QueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithJoinedHosts: rows.close() failed")
+	var rooms []string
+	for rows.Next() {
+		var roomID string
+		if err = rows.Scan(&roomID); err != nil {
+			return nil, err
+		}
+		rooms = append(rooms, roomID)
+	}
+	return rooms, rows.Err()
 }
 
 func (s *joinedHostsStatements) InsertJoinedHosts(

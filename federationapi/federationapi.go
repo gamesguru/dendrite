@@ -23,6 +23,7 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/storage"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
+	"codefloe.com/pat-s/zendrite/internal/reconciliation"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	roomserverAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -201,6 +202,13 @@ func NewUnstartedInternalAPI(
 
 		if err := partialStateWorker.Start(); err != nil {
 			logrus.WithError(err).Warn("failed to start partial state worker")
+		}
+
+		if cfg.MSC4521Enabled && reconciliation.Enabled {
+			reconciler := internal.NewMSC4521Reconciler(processContext, zendriteCfg, federationDB, rsAPI, federation)
+			fedAPI.SetMSC4521Reconciler(reconciler)
+			reconciler.Start()
+			rsConsumer.SetRoomObserver(fedAPI.ObserveRoom)
 		}
 	}
 	return fedAPI, start

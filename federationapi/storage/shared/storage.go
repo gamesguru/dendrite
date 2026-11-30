@@ -106,6 +106,13 @@ func (d *Database) GetAllJoinedHosts(
 	return d.FederationJoinedHosts.SelectAllJoinedHosts(ctx)
 }
 
+// GetRoomsWithJoinedHosts returns rooms which currently have at least one
+// joined host. It is used by the MSC4521 catch-up worker to revisit rooms after
+// missed events or a process pause.
+func (d *Database) GetRoomsWithJoinedHosts(ctx context.Context) ([]string, error) {
+	return d.FederationJoinedHosts.SelectRoomsWithJoinedHosts(ctx)
+}
+
 func (d *Database) GetJoinedHostsForRooms(
 	ctx context.Context,
 	roomIDs []string,

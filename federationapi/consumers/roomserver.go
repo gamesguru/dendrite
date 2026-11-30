@@ -76,6 +76,7 @@ type OutputRoomEventConsumer struct {
 	topicPresence string
 	sticky        *stickyTracker
 	devices       *DeviceListerHolder
+	observeRoom   func(string)
 }
 
 var errRetryRoomEvent = errors.New("retry room event after federation delivery failure")
@@ -105,6 +106,12 @@ func NewOutputRoomEventConsumer(
 		sticky:        newStickyTracker(),
 		devices:       devices,
 	}
+}
+
+// SetRoomObserver registers a callback invoked for every room event stored by
+// the consumer. It is used to wake outbound MSC4521 reconciliation.
+func (s *OutputRoomEventConsumer) SetRoomObserver(observer func(string)) {
+	s.observeRoom = observer
 }
 
 // Start consuming from room servers.
@@ -187,6 +194,10 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 				"del":        output.NewRoomEvent.RemovesStateEventIDs,
 				log.ErrorKey: err,
 			}).Panicf("roomserver output log: write room event failure")
+		}
+
+		if s.observeRoom != nil {
+			s.observeRoom(ev.RoomID().String())
 		}
 
 	case api.OutputTypeNewInboundPeek:
