@@ -163,14 +163,9 @@ func validateServerKeyJSON(raw json.RawMessage, now time.Time) (gomatrixserverli
 		}
 	}
 
-	// A retired key cannot expire in the future. Drop only that entry; the rest
-	// of the response remains usable.
-	for keyID, oldKey := range keys.OldVerifyKeys {
-		if oldKey.ExpiredTS != gomatrixserverlib.PublicKeyNotExpired &&
-			oldKey.ExpiredTS.Time().After(now.Add(maxExpiredTSSkew)) {
-			delete(keys.OldVerifyKeys, keyID)
-		}
-	}
+	// A future expired_ts is unusual but still origin-signed. MSC4499 says to
+	// keep it: the retirement bound applies to the event timestamp, so a key
+	// retired in the future can still verify events signed before then.
 	return keys, nil
 }
 

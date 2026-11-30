@@ -727,11 +727,13 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 		// A sender/type filter can remove every stored event of a non-empty
 		// range, including the event that marks a gap. The raw range end then
 		// bounds the fill, so the cursor cannot move past the marker.
-		// The raw range end covers every event this page could contain,
-		// including a gap inside the page. Filling those before serving keeps
-		// the page from stepping over a hole that the next cursor would not
-		// come back to.
-		firstPos := end
+		// Fill every open gap ahead of the cursor, including one inside the
+		// page. A forward cursor never comes back to a hole it steps over, so
+		// it is not enough to consider only the gap before the first event.
+		firstPos := types.TopologyToken{
+			Depth:       types.StreamPosition(math.MaxInt64),
+			PDUPosition: types.StreamPosition(math.MaxInt64),
+		}
 		filled, fErr := r.fillForwardGap(ctx, firstPos)
 		if fErr != nil {
 			return []synctypes.ClientEvent{}, *r.from, emptyToken, fErr
@@ -1490,6 +1492,13 @@ func (r *messagesReq) fillForwardGap(ctx context.Context, firstEventPosition typ
 			return filled, bfErr
 		}
 		if len(pdus) == 0 {
+			// Every server answered with no events for this gap. Remember the
+			// answer so later requests move on to the next gap instead of asking
+			// about the same unfillable one forever.
+			defaultTerminalBackfillCache.recordFailure(terminalBackfillKey(
+				r.cfg.Matrix.ServerName, r.device.UserDomain(), r.roomID,
+				map[string][]string{extremityID: prevs},
+			))
 			continue
 		}
 		// Storing events moves or closes extremities, so the cached scan is
@@ -1579,30 +1588,36 @@ func (r *messagesReq) extremityAtCursor() map[string][]string {
 	if r.from == nil {
 		return nil
 	}
-	filter := &synctypes.RoomEventFilter{Limit: 1}
-	start := *r.from
+	// The backward end token is decremented to sit before the last event on the
+	// previous page, and a late parent can lift that event above the token's
+	// depth. Scan a small window past the token for the newest event whose
+	// parents are incomplete.
+	const cursorWindow = 10
+	filter := &synctypes.RoomEventFilter{Limit: cursorWindow}
+	start := types.TopologyToken{Depth: r.from.Depth + cursorWindow, PDUPosition: types.StreamPosition(math.MaxInt64)}
 	events, _, _, err := r.snapshot.GetEventsInTopologicalRange(
 		r.ctx, &start, &types.TopologyToken{}, r.roomID, filter, true,
 	)
 	if err != nil || len(events) == 0 {
 		return nil
 	}
-	ev := events[0]
-	prevs := ev.PrevEventIDs()
-	if len(prevs) == 0 {
-		return nil
-	}
-	stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(prevs))
-	if err != nil {
-		return nil
-	}
-	have := make(map[string]struct{}, len(stored))
-	for _, storedEvent := range stored {
-		have[storedEvent.EventID()] = struct{}{}
-	}
-	for _, prevID := range prevs {
-		if _, ok := have[prevID]; !ok {
-			return map[string][]string{ev.EventID(): prevs}
+	for _, ev := range events {
+		prevs := ev.PrevEventIDs()
+		if len(prevs) == 0 {
+			continue
+		}
+		stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(prevs))
+		if err != nil {
+			return nil
+		}
+		have := make(map[string]struct{}, len(stored))
+		for _, storedEvent := range stored {
+			have[storedEvent.EventID()] = struct{}{}
+		}
+		for _, prevID := range prevs {
+			if _, ok := have[prevID]; !ok {
+				return map[string][]string{ev.EventID(): prevs}
+			}
 		}
 	}
 	return nil
@@ -1621,7 +1636,7 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	events []*rstypes.HeaderedEvent, err error,
 ) {
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
-	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil && r.from.Depth != 0 {
+	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil {
 		// The cursor may sit exactly on an event whose parent was never stored
 		// even though its backward-extremity row is absent (for example after a
 		// cleanup raced the write). Look at the event at the cursor and keep the
@@ -1674,6 +1689,12 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
+	} else if r.backwardOrdering && r.from != nil && r.from.Depth != 0 && !r.hasRestrictiveFilter() {
+		// No marker explains the empty page, but the cursor is not at the start
+		// of the room either. Reporting the start of history here would tell the
+		// client to render over a hole, so keep the cursor in place and let it
+		// retry rather than ending pagination.
+		return nil, errBackwardBackfillIncomplete
 	} else {
 		// If not, it means the slice was empty because we reached the room's
 		// creation, so return an empty slice.
@@ -1681,6 +1702,14 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	}
 
 	return
+}
+
+func (r *messagesReq) hasRestrictiveFilter() bool {
+	if r.filter == nil {
+		return false
+	}
+	return r.filter.Senders != nil || r.filter.NotSenders != nil || r.filter.Types != nil || r.filter.NotTypes != nil ||
+		len(r.filter.RelationTypes) > 0 || len(r.filter.NotRelationTypes) > 0
 }
 
 // isTerminalBackfillFailure reports whether attempted backfill servers

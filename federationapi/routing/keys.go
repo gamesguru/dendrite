@@ -201,6 +201,21 @@ type NotaryKeysResponse struct {
 	ServerKeys []json.RawMessage `json:"server_keys"`
 }
 
+// conflictingHistoricalFlags reports whether a criteria object sets both the
+// stable and unstable include_historical names to different booleans.
+func conflictingHistoricalFlags(criteria map[string]json.RawMessage) bool {
+	stable, stableOK := criteria["include_historical"]
+	unstable, unstableOK := criteria["tk.nutra.msc4499.include_historical"]
+	if !stableOK || !unstableOK {
+		return false
+	}
+	var stableValue, unstableValue bool
+	if json.Unmarshal(stable, &stableValue) != nil || json.Unmarshal(unstable, &unstableValue) != nil {
+		return false
+	}
+	return stableValue != unstableValue
+}
+
 func NotaryKeys(
 	httpReq *http.Request, cfg *config.FederationAPI,
 	fsAPI federationAPI.FederationInternalAPI,
@@ -234,6 +249,16 @@ func NotaryKeys(
 		// The body decoded above, so a failure here only means a criteria
 		// value that is not an object; treat its minimum as omitted.
 		_ = json.Unmarshal(body, &sent)
+		for _, criteria := range sent.ServerKeys {
+			for _, rawCriteria := range criteria {
+				if conflictingHistoricalFlags(rawCriteria) {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam("conflicting historical query flags"),
+					}
+				}
+			}
+		}
 		for serverName, criteria := range req.ServerKeys {
 			for keyID, criterion := range criteria {
 				if raw, ok := sent.ServerKeys[serverName][keyID]["minimum_valid_until_ts"]; !ok || string(raw) == "null" {

@@ -53,7 +53,7 @@ const upsertServerSigningKeysSQL = "" +
 	" VALUES ($1, $2, $3, $4, $5, $6)" +
 	" ON CONFLICT ON CONSTRAINT keydb_server_keys_unique" +
 	" DO UPDATE SET valid_until_ts = $4, expired_ts = $5" +
-	" WHERE keydb_server_keys.server_key = EXCLUDED.server_key"
+	" WHERE keydb_server_keys.server_key = EXCLUDED.server_key OR keydb_server_keys.valid_until_ts <= $4"
 
 type serverSigningKeyStatements struct {
 	bulkSelectServerKeysStmt *sql.Stmt

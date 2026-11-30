@@ -424,13 +424,16 @@ func TestNotaryKeysRefreshSameMaterialAndHideExpiredResponses(t *testing.T) {
 			assert.Equal(t, spec.AsTimestamp(refreshedExpiry), keys[0].ValidUntilTS)
 		}
 
-		// A key ID cannot be rebound to different material, even by a newer response.
-		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(serverName, time.Now().Add(3*time.Hour), spec.Base64Bytes("different-key"))))
+		// A newer payload for the same key ID becomes the ordinary selection,
+		// while the earlier body remains authenticated evidence on its own.
+		newerExpiry := time.Now().Add(3 * time.Hour)
+		newMaterial := spec.Base64Bytes("different-key")
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(serverName, newerExpiry, newMaterial)))
 		keys, err = db.GetNotaryKeys(ctx, serverName, []gomatrixserverlib.KeyID{keyID})
 		assert.NoError(t, err)
 		if assert.Len(t, keys, 1) {
-			assert.Equal(t, spec.AsTimestamp(refreshedExpiry), keys[0].ValidUntilTS)
-			assert.Equal(t, keyMaterial, keys[0].VerifyKeys[keyID].Key)
+			assert.Equal(t, spec.AsTimestamp(newerExpiry), keys[0].ValidUntilTS)
+			assert.Equal(t, newMaterial, keys[0].VerifyKeys[keyID].Key)
 		}
 
 		expiredServer := spec.ServerName("expired.example")
