@@ -352,15 +352,15 @@ jobs:
       - name: Checkout Rezzy submodule
         run: git -C dendrite submodule update --init --depth 1 rezzy
 
-      # Run the Complement suite from the fork's dev branch at a pinned commit.
+      # Run the Complement suite from the fork at a pinned commit.
       - name: Checkout complement
         shell: bash
         run: |
           set -euo pipefail
           git init complement
           git -C complement remote add origin https://gitlab.com/gamesguru/complement.git
-          git -C complement fetch --depth=1 origin dev
-          git -C complement checkout --detach FETCH_HEAD
+          git -C complement fetch origin
+          git -C complement checkout --detach origin/guru/feat/msc4521-libminisketch-set-recon
           test -f complement/go.mod
       # Build initial Dendrite image
       - name: Set up Docker Buildx
