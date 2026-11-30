@@ -34,33 +34,36 @@ const (
 	msc4521Prefix  = "/_matrix/federation/unstable/tk.nutra.msc0501/"
 	msc4521Feature = "tk.nutra.msc4521.digest." + reconciliation.DigestType
 
-	// reconcileWorkers bounds how many rooms are reconciled at once, and
-	// reconcileQueueSize how many may wait. A room which does not fit is picked
-	// up by a later catch-up sweep.
+	// The reconcileWorkers constant bounds how many rooms are reconciled at
+	// once, and reconcileQueueSize how many may wait. A room which does not fit
+	// is picked up by a later catch-up sweep.
 	reconcileWorkers   = 4
 	reconcileQueueSize = 1024
-	// reconcilePeersPerPass bounds the servers asked about one room in one pass.
+	// The reconcilePeersPerPass constant bounds the servers asked about one
+	// room in one pass.
 	reconcilePeersPerPass = 3
-	// reconcileDebounce lets a burst of room events settle into one pass.
+	// The reconcileDebounce constant lets a burst of room events settle into
+	// one pass.
 	reconcileDebounce = 500 * time.Millisecond
-	// reconcileMinInterval separates exchanges with one server about one room,
-	// so storing the events of one exchange cannot start the next at once.
+	// The reconcileMinInterval constant separates exchanges with one server
+	// about one room, so storing the events of one exchange cannot start the
+	// next at once.
 	reconcileMinInterval    = time.Second
 	reconcileRequestTimeout = 5 * time.Second
 	reconcileTimeout        = 30 * time.Second
-	// reconcileMaxRetryDelay caps the wait after a failed exchange.
+	// The reconcileMaxRetryDelay constant caps the wait after a failed exchange.
 	reconcileMaxRetryDelay = time.Minute
 
-	// maxReconcileFetches bounds the events fetched in one exchange, and
-	// maxReconcileFetchFailures the failures after which the peer's claim is
-	// distrusted and the next exchange is delayed.
+	// The maxReconcileFetches constant bounds the events fetched in one
+	// exchange, and maxReconcileFetchFailures the failures after which the
+	// peer's claim is distrusted and the next exchange is delayed.
 	maxReconcileFetches       = 32
 	maxReconcileFetchFailures = 3
-	// reconcileDistrust is how long a server which made an unreliable claim
-	// about a room is left alone.
+	// The reconcileDistrust constant is how long a server which made an
+	// unreliable claim about a room is left alone.
 	reconcileDistrust = 30 * time.Second
-	// reconcileEventMemory is how long an event a server offered, but which
-	// could not be used, is not asked of it again.
+	// The reconcileEventMemory constant is how long an event a server offered,
+	// but which could not be used, is not asked of it again.
 	reconcileEventMemory   = time.Hour
 	reconcileSupportMemory = time.Hour
 
@@ -468,11 +471,12 @@ func (r *MSC4521Reconciler) exchange(
 		}
 		pdus := dependencyClosedBatch(fetched, full.EventIDs)
 		if len(pdus) == 0 {
-			if truncated && failures > 0 {
+			switch {
+			case truncated && failures > 0:
 				r.delay(key, reconcileDistrust)
-			} else if truncated {
+			case truncated:
 				r.delay(key, reconcileMinInterval)
-			} else {
+			default:
 				r.delay(key, r.catchUpInterval)
 			}
 			return nil
