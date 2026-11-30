@@ -366,15 +366,21 @@ func SendJoin(
 	// The roomserver has accepted the join before this response is sent, but
 	// the sync API projects roomserver output asynchronously. Wait for that
 	// projection so a client that observes the join immediately can read it
-	// through /messages. Waiting outside the AlreadyJoined branch also covers a
-	// repeated send_join for an event that is accepted but still in flight.
-	// This is best-effort: the join is already committed, so a sync API timeout
-	// must not turn a successful join into an error.
+	// through /messages. AlreadyJoined only means the user is currently in the
+	// room, so only wait for a repeated event when the roomserver already has
+	// that exact event and has not rejected it. This is best-effort: the join is
+	// already committed, so a sync API timeout must not fail the request.
 	if producer != nil {
-		if err := producer.WaitForEventVisibility(httpReq.Context(), eventID); err != nil {
-			util.GetLogger(httpReq.Context()).WithError(err).
-				WithField("event_id", eventID).
-				Warn("send_join: join accepted but not yet visible to the sync API")
+		waitForVisibility := !response.AlreadyJoined
+		if !waitForVisibility && joinEventAccepted(httpReq.Context(), rsAPI, roomID, eventID) {
+			waitForVisibility = true
+		}
+		if waitForVisibility {
+			if err := producer.WaitForEventVisibility(httpReq.Context(), eventID); err != nil {
+				util.GetLogger(httpReq.Context()).WithError(err).
+					WithField("event_id", eventID).
+					Warn("send_join: join accepted but not yet visible to the sync API")
+			}
 		}
 	}
 
@@ -416,6 +422,23 @@ func SendJoin(
 			ServersInRoom:  serversInRoom,
 		},
 	}
+}
+
+// joinEventAccepted reports whether the roomserver has stored the exact join
+// event and has not rejected it. An AlreadyJoined response alone only says the
+// user is in the room; it may refer to a different, earlier membership event.
+func joinEventAccepted(ctx context.Context, rsAPI api.FederationRoomserverAPI, roomID spec.RoomID, eventID string) bool {
+	var res api.QueryEventsByIDResponse
+	if err := rsAPI.QueryEventsByID(ctx, &api.QueryEventsByIDRequest{
+		RoomID:          roomID.String(),
+		EventIDs:        []string{eventID},
+		ExcludeRejected: true,
+	}, &res); err != nil {
+		util.GetLogger(ctx).WithError(err).WithField("event_id", eventID).
+			Debug("send_join: failed to check whether the repeated join event was accepted")
+		return false
+	}
+	return len(res.Events) > 0
 }
 
 // partialSendJoinState keeps non-membership state and, for unnamed rooms, up to
