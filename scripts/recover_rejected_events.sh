@@ -20,8 +20,8 @@ set -euo pipefail
 ROOM='!m82A7i5caVq0WrL0mc:nutra.tk'
 SENDER='@bot:nutra.tk'
 MIN_DEPTH=4846
-MAX_DEPTH=4866
-# Current state when reviewed on 2026-11-29.
+MAX_DEPTH=4886
+# Current state when reviewed on 2026-11-30.
 REVIEWED_STATE=17714
 # The reviewed events in import order. The last one is imported on its own.
 # shellcheck disable=SC2016 # Event IDs start with a literal $.
@@ -46,6 +46,26 @@ EXPECTED_IDS=(
 	'$lIbScu-2JKYQB5xxCb-R_DcksdTX00zUch1u1kdXZyg' # 4864
 	'$j7Sy1CTgsjiL4VO88k5IkKtz3Bl68fRyI00MKLzDKBg' # 4865
 	'$oAJ2wx_R3eNVg6nrhSdQfmVHs4SDdiEq4mUtPp9qNSU' # 4866
+	'$a1FZpNpOKCuz9MbpiX9ML6yrGkBk6slfL78xW_38Bn0' # 4867
+	'$3SYw2Iv7I0xRfi5dCfpiPxySbKDLti1h0XHoyPrCl8c' # 4868
+	'$Py_RHMVlcoQXXvyWLULQe6wbR_lKzuElYCPhVAx011E' # 4869
+	'$OmMUbGd5yd0Q9MGNKC3dOnMTb_M2pjifBxvGzPkIrcQ' # 4870
+	'$9_m3N0RhBC5gE-xPIonlmnum1Mqw_R0I8rCkhCBaP_c' # 4871
+	'$qOvyrCUQ9c9dHvtdFBBJmCu_WiZE7ztZYnUHW_4kERQ' # 4872
+	'$xB9-XMYDkmnHVaAnTN-kYO04IEqvcGguRVst0S7r9ms' # 4873
+	'$7WWtVcgRi16O75pv5VTIlayCOYFztVU5ANg4R5oeqi8' # 4874
+	'$XYHSCMxOWdyhAEGFCyt-h6EcrCTpeZBbHa4aqiihInQ' # 4875
+	'$k9M1mJ1hd6-K1Z9vtldAPvIzVafLXJaZxyiTNKnZ-qQ' # 4876
+	'$F2lSX0whi7_g3o_JK39BBHsZqQWN6ebGo-T-9qON40I' # 4877
+	'$qPhQ1yPy_K33quzqzagJlCn0nDzplb-VmSYFWhjgSDU' # 4878
+	'$4znTDYJ8HyLB-meCnpt_t5Tb4rFX6Khcc4p65jk6H-g' # 4879
+	'$2dn02O6ehbr7QQdE2Mm71hngG3VXOVXapBtHy-Mnhhc' # 4880
+	'$lZHYpnF27dXc0-GwauZPQyWYXtWkBBD9XcISIs6Pi_k' # 4881
+	'$MDytwn2ZXWgUcyCVHCenjUp0uKng8K-cVeFJeG1NehY' # 4882
+	'$YDAQ1XiddEyitDwgRgV-M1rS17bZ66_M7A8fo1XpGpY' # 4883
+	'$bPPYwdPurU43UGt_qFm2ROP13d1yeVrvZI2VMFNe0FA' # 4884
+	'$66Av1Jp_Rz_ISO0cZfpGAT0vueQUgLqiwdmN98VtlI8' # 4885
+	'$vqMTPH1HZ1nF1_hlDX0sdBzx4eoH2epxNfQhbAxH7DM' # 4886
 )
 PSQL=${PSQL:-psql -X -d dendrite}
 WORKDIR=${WORKDIR:-./recovery}
