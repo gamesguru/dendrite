@@ -372,7 +372,9 @@ func SendJoin(
 	// already committed, so a sync API timeout must not fail the request.
 	if producer != nil {
 		waitForVisibility := !response.AlreadyJoined
-		if !waitForVisibility && joinEventAccepted(httpReq.Context(), rsAPI, roomID, eventID) {
+		if !waitForVisibility && joinEventIsCurrentMembership(
+			httpReq.Context(), rsAPI, roomID, response.JoinEvent.SenderID(), eventID,
+		) {
 			waitForVisibility = true
 		}
 		if waitForVisibility {
@@ -424,21 +426,20 @@ func SendJoin(
 	}
 }
 
-// joinEventAccepted reports whether the roomserver has stored the exact join
-// event and has not rejected it. An AlreadyJoined response alone only says the
-// user is in the room; it may refer to a different, earlier membership event.
-func joinEventAccepted(ctx context.Context, rsAPI api.FederationRoomserverAPI, roomID spec.RoomID, eventID string) bool {
-	var res api.QueryEventsByIDResponse
-	if err := rsAPI.QueryEventsByID(ctx, &api.QueryEventsByIDRequest{
-		RoomID:          roomID.String(),
-		EventIDs:        []string{eventID},
-		ExcludeRejected: true,
-	}, &res); err != nil {
+// joinEventIsCurrentMembership reports whether the repeated event is the
+// sender's current join event. AlreadyJoined alone only says that the sender
+// has a current join; a stored outlier or a different new join is insufficient.
+func joinEventIsCurrentMembership(
+	ctx context.Context, rsAPI api.FederationRoomserverAPI, roomID spec.RoomID,
+	senderID spec.SenderID, eventID string,
+) bool {
+	var membership api.QueryMembershipForUserResponse
+	if err := rsAPI.QueryMembershipForSenderID(ctx, roomID, senderID, &membership); err != nil {
 		util.GetLogger(ctx).WithError(err).WithField("event_id", eventID).
-			Debug("send_join: failed to check whether the repeated join event was accepted")
+			Debug("send_join: failed to check whether the repeated join is current membership")
 		return false
 	}
-	return len(res.Events) > 0
+	return membership.IsInRoom && membership.Membership == spec.Join && membership.EventID == eventID
 }
 
 // partialSendJoinState keeps non-membership state and, for unnamed rooms, up to
