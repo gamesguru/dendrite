@@ -34,6 +34,18 @@ func (failingNotificationStore) StoreNotificationDepthCheckpoints(context.Contex
 	return nil
 }
 
+func (failingNotificationStore) NotificationDepthWalkProgress(context.Context, string, string) ([]byte, error) {
+	return nil, nil
+}
+
+func (failingNotificationStore) StoreNotificationDepthWalkProgress(context.Context, string, string, []byte) error {
+	return nil
+}
+
+func (failingNotificationStore) DeleteNotificationDepthWalkProgress(context.Context, string, string) error {
+	return nil
+}
+
 type retryCopyRoomserver struct {
 	rsapi.UserRoomserverAPI
 	currentStateCalls int

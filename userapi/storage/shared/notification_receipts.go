@@ -95,6 +95,36 @@ func (d *Database) StoreNotificationDepthCheckpoints(ctx context.Context, roomID
 	})
 }
 
+// NotificationDepthWalkProgress returns a saved continuation for a bounded
+// notification ancestry walk, if one exists.
+func (d *Database) NotificationDepthWalkProgress(ctx context.Context, roomID, eventID string) ([]byte, error) {
+	var progress []byte
+	err := d.DB.QueryRowContext(ctx, `SELECT progress_json FROM userapi_notification_depth_walks WHERE room_id = $1 AND event_id = $2`, roomID, eventID).Scan(&progress)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return progress, err
+}
+
+// StoreNotificationDepthWalkProgress saves a bounded ancestry-walk
+// continuation. The caller writes completed depth checkpoints first, so a
+// crash between writes can only cause repeated work, not incorrect depths.
+func (d *Database) StoreNotificationDepthWalkProgress(ctx context.Context, roomID, eventID string, progress []byte) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		_, err := txn.ExecContext(ctx, `INSERT INTO userapi_notification_depth_walks (room_id, event_id, progress_json, updated_ts)
+		VALUES ($1, $2, $3, $4) ON CONFLICT (room_id, event_id) DO UPDATE SET progress_json = excluded.progress_json, updated_ts = excluded.updated_ts`, roomID, eventID, string(progress), time.Now().UnixMilli())
+		return err
+	})
+}
+
+// DeleteNotificationDepthWalkProgress removes a completed or abandoned walk.
+func (d *Database) DeleteNotificationDepthWalkProgress(ctx context.Context, roomID, eventID string) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		_, err := txn.ExecContext(ctx, `DELETE FROM userapi_notification_depth_walks WHERE room_id = $1 AND event_id = $2`, roomID, eventID)
+		return err
+	})
+}
+
 // StoreNotificationEvent records ordering and thread identity after notification processing.
 // Events without notifications are included so receipts on one's own events work too.
 // It applies receipts which arrived first and returns users whose counts changed.

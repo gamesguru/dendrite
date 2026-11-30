@@ -206,6 +206,9 @@ type Notification interface {
 	StoreNotificationEvent(ctx context.Context, roomID, eventID, threadID string, pos uint64, roomDepth, originTS int64) (users []string, err error)
 	NotificationEventDepths(ctx context.Context, roomID string, eventIDs []string) (map[string]int64, error)
 	StoreNotificationDepthCheckpoints(ctx context.Context, roomID string, depths map[string]int64) error
+	NotificationDepthWalkProgress(ctx context.Context, roomID, eventID string) ([]byte, error)
+	StoreNotificationDepthWalkProgress(ctx context.Context, roomID, eventID string, progress []byte) error
+	DeleteNotificationDepthWalkProgress(ctx context.Context, roomID, eventID string) error
 	SetNotificationsReadForReceipt(ctx context.Context, localpart string, serverName spec.ServerName, roomID, eventID, threadID string) (affected bool, err error)
 	SetNotificationsRead(ctx context.Context, localpart string, serverName spec.ServerName, roomID string, pos uint64, read bool) (affected bool, err error)
 	GetNotifications(ctx context.Context, localpart string, serverName spec.ServerName, fromID int64, limit int, filter tables.NotificationFilter) ([]*api.Notification, int64, error)

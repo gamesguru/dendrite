@@ -91,6 +91,15 @@ func CreateNotificationDepthCheckpoints(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+// CreateNotificationDepthWalks stores bounded ancestry-walk continuations so
+// retries can resume long walks instead of starting over at the event tip.
+func CreateNotificationDepthWalks(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `CREATE TABLE userapi_notification_depth_walks (
+		room_id TEXT NOT NULL, event_id TEXT NOT NULL, progress_json TEXT NOT NULL, updated_ts BIGINT NOT NULL,
+		PRIMARY KEY (room_id, event_id));`)
+	return err
+}
+
 // CreatePendingNotificationRefreshes creates an outbox for notification count
 // updates which must be published after notification rows have been deleted.
 func CreatePendingNotificationRefreshes(ctx context.Context, tx *sql.Tx) error {

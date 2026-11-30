@@ -56,9 +56,8 @@ type OutputRoomEventConsumer struct {
 }
 
 var (
-	errRetryPushRuleCopy                 = errors.New("retry room event after push rule copy failure")
-	errRetryNotificationDepth            = errors.New("retry room event after notification depth lookup failure")
-	errNotificationPredecessorUnresolved = errors.New("notification predecessor is unresolved")
+	errRetryPushRuleCopy      = errors.New("retry room event after push rule copy failure")
+	errRetryNotificationDepth = errors.New("retry room event after notification depth lookup failure")
 )
 
 func NewOutputRoomEventConsumer(
@@ -125,13 +124,11 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 
 	var event *rstypes.HeaderedEvent
 	var isNewRoomEvent bool
-	var isNewInviteEvent bool
 	switch rsapi.OutputType(msg.Header.Get(jetstream.RoomEventType)) {
 	case rsapi.OutputTypeNewRoomEvent:
 		isNewRoomEvent = true
 		fallthrough
 	case rsapi.OutputTypeNewInviteEvent:
-		isNewInviteEvent = isNewInviteEvent || !isNewRoomEvent
 		var output rsapi.OutputEvent
 		if err := json.Unmarshal(msg.Data, &output); err != nil {
 			// If the message was invalid, log it and move on to the next message in the stream
@@ -180,7 +177,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
-	if err := s.processMessageWithInvite(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp)), isNewInviteEvent); err != nil {
+	if err := s.processMessageWithInvite(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp))); err != nil {
 		log.WithFields(log.Fields{
 			"event_id": event.EventID(),
 		}).WithError(err).Errorf("userapi consumer: process room event failure")
@@ -202,6 +199,9 @@ func (s *OutputRoomEventConsumer) onRejectedEvents(ctx context.Context, msg rsap
 	for _, eventID := range msg.EventIDs {
 		if _, err := s.db.DeleteNotificationsForEvent(ctx, msg.RoomID, eventID); err != nil {
 			return fmt.Errorf("s.db.DeleteNotificationsForEvent: %w", err)
+		}
+		if err := s.db.DeleteNotificationDepthWalkProgress(ctx, msg.RoomID, eventID); err != nil {
+			return fmt.Errorf("s.db.DeleteNotificationDepthWalkProgress: %w", err)
 		}
 	}
 	users, err := s.db.PendingNotificationRefreshes(ctx, msg.RoomID)
@@ -480,10 +480,10 @@ func (s *OutputRoomEventConsumer) copyTags(ctx context.Context, oldRoomID, newRo
 }
 
 func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64) (retErr error) {
-	return s.processMessageWithInvite(ctx, event, streamPos, false)
+	return s.processMessageWithInvite(ctx, event, streamPos)
 }
 
-func (s *OutputRoomEventConsumer) processMessageWithInvite(ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64, isInvite bool) (retErr error) {
+func (s *OutputRoomEventConsumer) processMessageWithInvite(ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64) (retErr error) {
 	members, roomSize, err := s.localRoomMembers(ctx, event.RoomID().String())
 	if err != nil {
 		return fmt.Errorf("s.localRoomMembers: %w", err)
@@ -552,14 +552,7 @@ func (s *OutputRoomEventConsumer) processMessageWithInvite(ctx context.Context, 
 	if threadErr == nil {
 		roomDepth, err = s.notificationRoomDepth(ctx, event)
 		if err != nil {
-			if isInvite && errors.Is(err, errNotificationPredecessorUnresolved) {
-				// Invites must reach the local target even when a predecessor is
-				// not stored locally. Their declared depth is the ordering floor
-				// until predecessor data becomes available.
-				roomDepth = depth.LiftAbovePrevEvents(event.Depth(), -1)
-			} else {
-				return fmt.Errorf("%w: %w", errRetryNotificationDepth, err)
-			}
+			return fmt.Errorf("%w: %w", errRetryNotificationDepth, err)
 		}
 	}
 
@@ -699,156 +692,223 @@ func (s *OutputRoomEventConsumer) localRoomMembers(ctx context.Context, roomID s
 }
 
 func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, event *rstypes.HeaderedEvent) (int64, error) {
+	roomID := event.RoomID().String()
 	prevIDs := event.PrevEventIDs()
-	maxPrev := int64(-1)
-	if len(prevIDs) > 0 {
-		work := 0
-		if len(prevIDs) > maxNotificationDepthWork {
-			return 0, fmt.Errorf("notification predecessor lookup exceeded %d events", maxNotificationDepthWork)
+
+	// A previously completed attempt is authoritative and avoids re-walking
+	// this event's ancestry when JetStream redelivers the room event.
+	known, err := s.db.NotificationEventDepths(ctx, roomID, []string{event.EventID()})
+	if err != nil {
+		return 0, fmt.Errorf("query effective notification event depth: %w", err)
+	}
+	if eventDepth, ok := known[event.EventID()]; ok {
+		if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+			return 0, fmt.Errorf("delete completed notification depth walk progress: %w", err)
 		}
-		work += len(prevIDs)
-		effectiveDepths, err := s.db.NotificationEventDepths(ctx, event.RoomID().String(), prevIDs)
-		if err != nil {
-			return 0, fmt.Errorf("query effective notification predecessor depths: %w", err)
-		}
-		if effectiveDepths == nil {
-			effectiveDepths = make(map[string]int64)
-		}
-		knownDepths := make(map[string]struct{}, len(effectiveDepths))
-		for eventID := range effectiveDepths {
-			knownDepths[eventID] = struct{}{}
-		}
-		storeNewCheckpoints := func() error {
-			checkpoints := make(map[string]int64)
-			for eventID, eventDepth := range effectiveDepths {
-				if _, known := knownDepths[eventID]; !known && eventDepth > 0 {
-					checkpoints[eventID] = eventDepth
+		return eventDepth, nil
+	}
+
+	state := notificationDepthWalk{Stack: []notificationDepthFrame{{
+		EventID: event.EventID(), EventDepth: event.Depth(), PrevIDs: prevIDs, MaxPrev: -1,
+	}}}
+	progress, err := s.db.NotificationDepthWalkProgress(ctx, roomID, event.EventID())
+	if err != nil {
+		return 0, fmt.Errorf("load notification depth walk progress: %w", err)
+	}
+	if len(progress) > 0 {
+		validProgress := json.Unmarshal(progress, &state) == nil && len(state.Stack) > 0 && state.Stack[0].EventID == event.EventID()
+		if validProgress {
+			validProgress = state.Stack[0].EventDepth == event.Depth() && slices.Equal(state.Stack[0].PrevIDs, prevIDs)
+			seen := make(map[string]struct{}, len(state.Stack))
+			for _, frame := range state.Stack {
+				if frame.EventID == "" || frame.Next < 0 || frame.Next > len(frame.PrevIDs) || frame.MaxPrev < -1 {
+					validProgress = false
+					break
+				}
+				if _, duplicate := seen[frame.EventID]; duplicate {
+					validProgress = false
+					break
+				}
+				seen[frame.EventID] = struct{}{}
+			}
+			for eventID, partialDepth := range state.Partial {
+				if eventID == "" || partialDepth < 0 {
+					validProgress = false
+					break
 				}
 			}
-			if len(checkpoints) == 0 {
-				return nil
+		}
+		if !validProgress {
+			if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+				return 0, fmt.Errorf("discard invalid notification depth walk progress: %w", err)
 			}
-			if err := s.db.StoreNotificationDepthCheckpoints(ctx, event.RoomID().String(), checkpoints); err != nil {
-				return err
-			}
-			for eventID := range checkpoints {
-				knownDepths[eventID] = struct{}{}
-			}
+			state = notificationDepthWalk{Stack: []notificationDepthFrame{{
+				EventID: event.EventID(), EventDepth: event.Depth(), PrevIDs: prevIDs, MaxPrev: -1,
+			}}}
+		}
+	}
+
+	resolved := make(map[string]notificationDepthResult, len(state.Partial))
+	for eventID, partialDepth := range state.Partial {
+		resolved[eventID] = notificationDepthResult{Depth: partialDepth, Incomplete: true}
+	}
+	checkpoints := make(map[string]int64)
+	work := 0
+	storeCheckpoints := func() error {
+		if len(checkpoints) == 0 {
 			return nil
 		}
-		var response rsapi.QueryEventsByIDResponse
-		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{
-			RoomID: event.RoomID().String(), EventIDs: prevIDs,
-		}, &response); err != nil {
-			return 0, fmt.Errorf("query notification event predecessors: %w", err)
+		if err := s.db.StoreNotificationDepthCheckpoints(ctx, roomID, checkpoints); err != nil {
+			return err
 		}
-		predecessors := make(map[string]*rstypes.HeaderedEvent, len(response.Events))
-		for _, prev := range response.Events {
-			predecessors[prev.EventID()] = prev
-		}
-		unresolvedAncestry := false
-		for _, prevID := range prevIDs {
-			prevDepth, ok := effectiveDepths[prevID]
-			if !ok {
-				prev, found := predecessors[prevID]
-				if !found {
-					unresolvedAncestry = true
-					continue
-				}
-				prevDepth, err = s.effectiveNotificationDepth(ctx, prev, effectiveDepths, make(map[string]bool), &work)
-				if err != nil {
-					if errors.Is(err, errNotificationPredecessorUnresolved) {
-						unresolvedAncestry = true
-						continue
-					}
-					if checkpointErr := storeNewCheckpoints(); checkpointErr != nil {
-						return 0, fmt.Errorf("store notification depth checkpoints: %w", checkpointErr)
-					}
-					return 0, fmt.Errorf("resolve effective notification depth for predecessor %s: %w", prevID, err)
-				}
-			}
-			if prevDepth > maxPrev {
-				maxPrev = prevDepth
-			}
-		}
-		if unresolvedAncestry {
-			// A missing event in an older part of the DAG cannot be recovered
-			// by retrying this consumer forever. Use the event's declared depth
-			// as a floor above every direct predecessor depth that was resolved,
-			// without persisting partially recovered ancestor checkpoints.
-			return depth.LiftAbovePrevEvents(event.Depth(), maxPrev), nil
-		}
-		if checkpointErr := storeNewCheckpoints(); checkpointErr != nil {
-			return 0, fmt.Errorf("store notification depth checkpoints: %w", checkpointErr)
-		}
+		clear(checkpoints)
+		return nil
 	}
-	return depth.LiftAbovePrevEvents(event.Depth(), maxPrev), nil
+	persistProgress := func() error {
+		if err := storeCheckpoints(); err != nil {
+			return fmt.Errorf("store notification depth checkpoints: %w", err)
+		}
+		encoded, err := json.Marshal(state)
+		if err != nil {
+			return fmt.Errorf("encode notification depth walk progress: %w", err)
+		}
+		if err := s.db.StoreNotificationDepthWalkProgress(ctx, roomID, event.EventID(), encoded); err != nil {
+			return fmt.Errorf("store notification depth walk progress: %w", err)
+		}
+		return nil
+	}
+
+	for len(state.Stack) > 0 {
+		frame := &state.Stack[len(state.Stack)-1]
+		if frame.EventID != event.EventID() {
+			if _, ok := resolved[frame.EventID]; ok {
+				state.Stack = state.Stack[:len(state.Stack)-1]
+				continue
+			}
+			cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{frame.EventID})
+			if err != nil {
+				return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
+			}
+			if d, ok := cachedDepths[frame.EventID]; ok {
+				resolved[frame.EventID] = notificationDepthResult{Depth: d}
+				state.Stack = state.Stack[:len(state.Stack)-1]
+				continue
+			}
+		}
+
+		if frame.Next >= len(frame.PrevIDs) {
+			effectiveDepth := depth.LiftAbovePrevEvents(frame.EventDepth, frame.MaxPrev)
+			result := notificationDepthResult{Depth: effectiveDepth, Incomplete: frame.Incomplete}
+			resolved[frame.EventID] = result
+			if frame.EventID != event.EventID() {
+				if !frame.Incomplete {
+					checkpoints[frame.EventID] = effectiveDepth
+				} else {
+					// Saved with the walk, not as a checkpoint, so that a retry
+					// does not walk shared incomplete history again.
+					if state.Partial == nil {
+						state.Partial = make(map[string]int64)
+					}
+					state.Partial[frame.EventID] = effectiveDepth
+				}
+			}
+			state.Stack = state.Stack[:len(state.Stack)-1]
+			if len(state.Stack) == 0 {
+				if err := storeCheckpoints(); err != nil {
+					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+				}
+				if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+					return 0, fmt.Errorf("delete completed notification depth walk progress: %w", err)
+				}
+				return result.Depth, nil
+			}
+			continue
+		}
+
+		prevID := frame.PrevIDs[frame.Next]
+		if prevResult, ok := resolved[prevID]; ok {
+			if prevResult.Depth > frame.MaxPrev {
+				frame.MaxPrev = prevResult.Depth
+			}
+			frame.Incomplete = frame.Incomplete || prevResult.Incomplete
+			frame.Next++
+			continue
+		}
+		if work >= maxNotificationDepthWork {
+			if err := persistProgress(); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+		}
+		work++
+		cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{prevID})
+		if err != nil {
+			return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
+		}
+		if prevDepth, ok := cachedDepths[prevID]; ok {
+			resolved[prevID] = notificationDepthResult{Depth: prevDepth}
+			if prevDepth > frame.MaxPrev {
+				frame.MaxPrev = prevDepth
+			}
+			frame.Next++
+			continue
+		}
+
+		for _, pending := range state.Stack {
+			if pending.EventID == prevID {
+				if err := storeCheckpoints(); err != nil {
+					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+				}
+				if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+					return 0, fmt.Errorf("delete cyclic notification depth walk progress: %w", err)
+				}
+				return 0, fmt.Errorf("cycle in predecessor chain at %s", prevID)
+			}
+		}
+		var response rsapi.QueryEventsByIDResponse
+		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: roomID, EventIDs: []string{prevID}}, &response); err != nil {
+			return 0, fmt.Errorf("query notification event predecessor %s: %w", prevID, err)
+		}
+		var predecessor *rstypes.HeaderedEvent
+		for _, candidate := range response.Events {
+			if candidate.EventID() == prevID {
+				predecessor = candidate
+				break
+			}
+		}
+		if predecessor == nil {
+			// Keep walking the other branches: one unavailable predecessor must
+			// not hide a deeper, resolvable branch. Persist the incomplete bit
+			// with the frame so a retry cannot turn its fallback into a checkpoint.
+			frame.Incomplete = true
+			frame.Next++
+			continue
+		}
+		state.Stack = append(state.Stack, notificationDepthFrame{
+			EventID: predecessor.EventID(), EventDepth: predecessor.Depth(), PrevIDs: predecessor.PrevEventIDs(), MaxPrev: -1,
+		})
+	}
+	return 0, fmt.Errorf("notification depth walk ended without a result")
 }
 
-func (s *OutputRoomEventConsumer) effectiveNotificationDepth(ctx context.Context, event *rstypes.HeaderedEvent, cached map[string]int64, visiting map[string]bool, work *int) (int64, error) {
-	if cached == nil {
-		cached = make(map[string]int64)
-	}
-	if d, ok := cached[event.EventID()]; ok {
-		return d, nil
-	}
-	if visiting[event.EventID()] {
-		return 0, fmt.Errorf("cycle in predecessor chain at %s", event.EventID())
-	}
-	// Bound the total graph walk across all branches. Falling back to the
-	// declared depth here could put this event below an unresolved predecessor,
-	// so return an error and let the consumer retry instead of storing a
-	// misleading ordering depth.
-	if *work >= maxNotificationDepthWork {
-		return 0, fmt.Errorf("notification predecessor lookup exceeded %d events", maxNotificationDepthWork)
-	}
-	*work += 1
-	visiting[event.EventID()] = true
-	defer delete(visiting, event.EventID())
+type notificationDepthWalk struct {
+	Stack []notificationDepthFrame `json:"stack"`
+	// Partial holds finished depths which were affected by missing ancestry.
+	Partial map[string]int64 `json:"partial,omitempty"`
+}
 
-	maxPrev := int64(-1)
-	prevIDs := event.PrevEventIDs()
-	if len(prevIDs) > 0 {
-		if len(prevIDs) > maxNotificationDepthWork-*work {
-			return 0, fmt.Errorf("notification predecessor lookup exceeded %d events", maxNotificationDepthWork)
-		}
-		*work += len(prevIDs)
-		depths, err := s.db.NotificationEventDepths(ctx, event.RoomID().String(), prevIDs)
-		if err != nil {
-			return 0, fmt.Errorf("query effective notification predecessor depths: %w", err)
-		}
-		var response rsapi.QueryEventsByIDResponse
-		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: event.RoomID().String(), EventIDs: prevIDs}, &response); err != nil {
-			return 0, fmt.Errorf("query notification event predecessors: %w", err)
-		}
-		predecessors := make(map[string]*rstypes.HeaderedEvent, len(response.Events))
-		for _, prev := range response.Events {
-			predecessors[prev.EventID()] = prev
-		}
-		for _, prevID := range prevIDs {
-			prevDepth, ok := cached[prevID]
-			if !ok {
-				prevDepth, ok = depths[prevID]
-			}
-			if !ok {
-				prev, found := predecessors[prevID]
-				if !found {
-					return 0, fmt.Errorf("%w: %s", errNotificationPredecessorUnresolved, prevID)
-				}
-				prevDepth, err = s.effectiveNotificationDepth(ctx, prev, cached, visiting, work)
-				if err != nil {
-					return 0, err
-				}
-			}
-			cached[prevID] = prevDepth
-			if prevDepth > maxPrev {
-				maxPrev = prevDepth
-			}
-		}
-	}
-	effectiveDepth := depth.LiftAbovePrevEvents(event.Depth(), maxPrev)
-	cached[event.EventID()] = effectiveDepth
-	return effectiveDepth, nil
+type notificationDepthFrame struct {
+	EventID    string   `json:"event_id"`
+	EventDepth int64    `json:"event_depth"`
+	PrevIDs    []string `json:"prev_ids"`
+	Next       int      `json:"next"`
+	MaxPrev    int64    `json:"max_prev"`
+	Incomplete bool     `json:"incomplete,omitempty"`
+}
+
+type notificationDepthResult struct {
+	Depth      int64
+	Incomplete bool
 }
 
 const maxNotificationDepthWork = 4096
