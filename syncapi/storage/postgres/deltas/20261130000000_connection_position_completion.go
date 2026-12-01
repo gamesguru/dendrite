@@ -11,9 +11,10 @@ import (
 	"fmt"
 )
 
-// UpAddConnectionPositionCompletion marks positions that were only partly
-// written. Cleanup can remove those without touching newer positions that were
-// completed by an overlapping response.
+// UpAddConnectionPositionCompletion adds a flag for positions that are still
+// being written, so cleanup can remove unfinished ones without touching newer
+// positions completed by an overlapping response. Existing rows default to
+// complete.
 func UpAddConnectionPositionCompletion(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `
 		ALTER TABLE syncapi_sliding_sync_connection_positions

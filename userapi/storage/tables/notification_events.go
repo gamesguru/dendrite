@@ -122,11 +122,8 @@ func AddNotificationEventOriginTimestamp(ctx context.Context, tx *sql.Tx) error 
 	if err != nil {
 		return err
 	}
-	type notificationEvent struct {
-		roomID, eventID string
-		originTS        int64
-	}
-	var events []notificationEvent
+	// There is a notification row per notified user, so keep one per event.
+	originTimestamps := make(map[[2]string]int64)
 	for rows.Next() {
 		var roomID, eventID string
 		var raw []byte
@@ -137,7 +134,7 @@ func AddNotificationEventOriginTimestamp(ctx context.Context, tx *sql.Tx) error 
 		if err = json.Unmarshal(raw, &notification); err != nil {
 			break
 		}
-		events = append(events, notificationEvent{roomID: roomID, eventID: eventID, originTS: int64(notification.Event.OriginServerTS)})
+		originTimestamps[[2]string{roomID, eventID}] = int64(notification.Event.OriginServerTS)
 	}
 	if err == nil {
 		err = rows.Err()
@@ -148,8 +145,8 @@ func AddNotificationEventOriginTimestamp(ctx context.Context, tx *sql.Tx) error 
 	if err != nil {
 		return err
 	}
-	for _, event := range events {
-		if _, err = tx.ExecContext(ctx, `UPDATE userapi_notification_events SET origin_ts = $1 WHERE room_id = $2 AND event_id = $3 AND origin_ts = 0`, event.originTS, event.roomID, event.eventID); err != nil {
+	for key, originTS := range originTimestamps {
+		if _, err = tx.ExecContext(ctx, `UPDATE userapi_notification_events SET origin_ts = $1 WHERE room_id = $2 AND event_id = $3 AND origin_ts = 0`, originTS, key[0], key[1]); err != nil {
 			return err
 		}
 	}
@@ -185,6 +182,8 @@ func AddNotificationRoomOrder(ctx context.Context, tx *sql.Tx) error {
 // unknown until their event is reprocessed. Timestamps cannot reconstruct
 // room order because they can tie or regress.
 func AddNotificationRoomOrderRecovery(ctx context.Context, tx *sql.Tx) error {
+	// The room_depth updates only matter for databases migrated by an earlier
+	// build, whose room order migration defaulted to 0 rather than -1.
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE userapi_notification_receipt_positions ADD COLUMN receipt_event_id TEXT NOT NULL DEFAULT '';
 	UPDATE userapi_notification_events SET room_depth = -1 WHERE room_depth = 0;
 	UPDATE userapi_notification_receipt_positions SET room_depth = -1 WHERE room_depth = 0;`); err != nil {

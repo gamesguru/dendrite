@@ -11,6 +11,7 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	natsjs "github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -290,12 +291,9 @@ func TestHAAllowsRoomWakeupConsumer(t *testing.T) {
 			require.NoError(t, createErr)
 			// A clustered create is acknowledged before every server's consumer
 			// listing reflects it, so poll rather than reading once.
-			var validationErr error
-			require.Eventually(t, func() bool {
-				validationErr = validateConsumers(t.Context(), consumerJS, stream, cfg)
-				return validationErr != nil
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.ErrorContains(c, validateConsumers(t.Context(), consumerJS, stream, cfg), "offline")
 			}, 5*time.Second, 10*time.Millisecond)
-			require.ErrorContains(t, validationErr, "offline")
 			require.NoError(t, js.DeleteConsumer(stream, invalid.Name))
 		})
 	}

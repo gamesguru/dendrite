@@ -482,9 +482,10 @@ func crossSigningEntries(res *api.QueryKeysResponse) map[string]map[fclient.Cros
 // filled from the database. A later pass (after federation) passes replace and
 // clearMissing to reload an authoritative database generation: replace swaps
 // an existing purpose for the current database key, while clearMissing drops a
-// purpose the database no longer has. All changes for one user are staged so a
-// failed signature read cannot pair a refreshed master key with a stale
-// self-signing key.
+// purpose the database no longer has. All changes for one user are staged so
+// that on a later pass a failed signature read cannot pair a refreshed master
+// key with a stale self-signing key. On the first pass only the key whose
+// signatures could not be read is skipped.
 func (a *UserInternalAPI) crossSigningKeysFromDatabase(
 	ctx context.Context, req *api.QueryKeysRequest, res *api.QueryKeysResponse,
 	replace func(targetUserID string, keyType fclient.CrossSigningKeyPurpose) bool,
@@ -546,6 +547,11 @@ func (a *UserInternalAPI) crossSigningKeysFromDatabase(
 					return
 				}
 				logrus.WithError(err).Errorf("Failed to get cross-signing signatures for user %q key %q", targetUserID, keyID)
+				// The first pass only fills gaps, so there is no earlier
+				// generation to protect: skip just this key.
+				if replace == nil {
+					continue
+				}
 				failed = true
 				break
 			}

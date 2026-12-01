@@ -953,7 +953,8 @@ const maxAdminImportEvents = 5000
 // for its room version and carry valid signatures; events are submitted as new
 // events in ascending depth order so their prev_events arrive first. The origin
 // is the server asked for any prev or auth events the batch does not contain.
-// One failing event does not stop the rest.
+// One failing event does not stop the rest, but an event whose prev or auth
+// event is in the batch and could not be stored is not submitted.
 func (r *Admin) PerformAdminImportEvents(
 	ctx context.Context, roomID string, pdus []json.RawMessage, origin spec.ServerName,
 ) ([]api.AdminImportResult, error) {
@@ -980,6 +981,8 @@ func (r *Admin) PerformAdminImportEvents(
 	// IDs already ingested without error. A copy that failed (for example a
 	// bad signature) must not suppress a valid copy of the same event.
 	done := make(map[string]struct{}, len(pdus))
+	// IDs in the batch which could not be stored.
+	unstored := make(map[string]struct{})
 	for i, raw := range pdus {
 		line := i + 1
 		ev, parseErr := verImpl.NewEventFromUntrustedJSON(raw)
@@ -1003,16 +1006,56 @@ func (r *Admin) PerformAdminImportEvents(
 			results = append(results, api.AdminImportResult{Line: p.line, EventID: p.ev.EventID(), Outcome: outcome})
 			continue
 		}
-		outcome, ingestErr := r.ingestAdminEvent(ctx, p.ev, origin)
+		// Submitting an event whose dependency failed would make input fetch
+		// that dependency from the origin.
+		dependency, depErr := r.unstoredDependency(ctx, p.ev, unstored)
+		var outcome string
+		var ingestErr error
+		switch {
+		case depErr != nil:
+			ingestErr = depErr
+		case dependency != "":
+			ingestErr = fmt.Errorf("depends on event %s which could not be imported", dependency)
+		default:
+			outcome, ingestErr = r.ingestAdminEvent(ctx, p.ev, origin)
+		}
 		if ingestErr != nil {
 			outcome = "error: " + ingestErr.Error()
 		} else {
 			done[p.ev.EventID()] = struct{}{}
 		}
+		if ingestErr != nil || outcome == "not_stored" {
+			unstored[p.ev.EventID()] = struct{}{}
+		} else {
+			delete(unstored, p.ev.EventID())
+		}
 		results = append(results, api.AdminImportResult{Line: p.line, EventID: p.ev.EventID(), Outcome: outcome})
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Line < results[j].Line })
 	return results, nil
+}
+
+// unstoredDependency returns a prev or auth event of ev which is in unstored
+// and is not stored from before either, or "" if there is none.
+func (r *Admin) unstoredDependency(
+	ctx context.Context, ev gomatrixserverlib.PDU, unstored map[string]struct{},
+) (string, error) {
+	for _, eventIDs := range [][]string{ev.PrevEventIDs(), ev.AuthEventIDs()} {
+		for _, eventID := range eventIDs {
+			if _, ok := unstored[eventID]; !ok {
+				continue
+			}
+			// A bad copy of an event which is already stored blocks nothing.
+			stored, err := r.DB.EventNIDs(ctx, []string{eventID})
+			if err != nil {
+				return "", fmt.Errorf("looking up dependency %s: %w", eventID, err)
+			}
+			if _, ok := stored[eventID]; !ok {
+				return eventID, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // maxRefetchServers bounds how many servers are asked for one event.

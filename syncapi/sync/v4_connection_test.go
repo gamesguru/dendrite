@@ -2,13 +2,13 @@ package sync
 
 import (
 	"context"
-	"sync"
+	"errors"
 	"testing"
 	"time"
 )
 
 func TestAcquireV4ConnectionCancelsAndWaitsForPreviousRequest(t *testing.T) {
-	rp := &RequestPool{v4Connections: &sync.Map{}}
+	rp := &RequestPool{}
 	firstCtx, releaseFirst, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn", "req-1", "hash-1")
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestAcquireV4ConnectionCancelsAndWaitsForPreviousRequest(t *testing.T) {
 }
 
 func TestAcquireV4ConnectionCanceledCallerLeavesHolderRunning(t *testing.T) {
-	rp := &RequestPool{v4Connections: &sync.Map{}}
+	rp := &RequestPool{}
 	holderCtx, release, _, err := rp.acquireV4Connection(context.Background(), "user|device|conn", "req-1", "hash-1")
 	if err != nil {
 		t.Fatal(err)
@@ -56,4 +56,59 @@ func TestAcquireV4ConnectionCanceledCallerLeavesHolderRunning(t *testing.T) {
 		t.Fatal("canceled request canceled the running request")
 	}
 	release()
+}
+
+func TestAcquireV4ConnectionOlderWaiterYieldsAndGateIsEvicted(t *testing.T) {
+	const key = "user|device|conn"
+	rp := &RequestPool{}
+	_, releaseHolder, _, err := rp.acquireV4Connection(context.Background(), key, "req-1", "hash-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := rp.v4Connections[key]
+
+	type result struct {
+		release func()
+		err     error
+	}
+	// start queues a waiter and returns once it has taken its ticket.
+	start := func(ticket uint64) <-chan result {
+		done := make(chan result, 1)
+		go func() {
+			_, release, _, acquireErr := rp.acquireV4Connection(context.Background(), key, "req", "hash")
+			done <- result{release, acquireErr}
+		}()
+		deadline := time.Now().Add(time.Second)
+		for {
+			gate.mu.Lock()
+			latest := gate.latest
+			gate.mu.Unlock()
+			if latest == ticket {
+				return done
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("waiter %d did not arrive", ticket)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	older := start(2)
+	newer := start(3)
+	releaseHolder()
+
+	if got := <-older; !errors.Is(got.err, errV4Superseded) {
+		t.Fatalf("older waiter: got %v, want %v", got.err, errV4Superseded)
+	}
+	got := <-newer
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	got.release()
+	got.release() // releasing twice must not unbalance the reference count
+
+	rp.v4ConnectionsMu.Lock()
+	defer rp.v4ConnectionsMu.Unlock()
+	if len(rp.v4Connections) != 0 {
+		t.Fatalf("idle gates were not evicted: %d left", len(rp.v4Connections))
+	}
 }

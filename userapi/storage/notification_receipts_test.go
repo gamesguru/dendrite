@@ -3,6 +3,7 @@ package storage_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
@@ -209,18 +210,39 @@ func TestLateNotificationReceiptUsesRoomOrder(t *testing.T) {
 	}
 }
 
-func TestNotificationReceiptHistoricalRowsFollowOriginOrder(t *testing.T) {
+// openNotificationDB opens, and migrates, the database at conn.
+func openNotificationDB(t *testing.T, conn string) *shared.Database {
+	t.Helper()
+	cm := sqlutil.NewConnectionManager(nil, config.DatabaseOptions{})
+	store, err := storage.NewUserDatabase(t.Context(), cm, &config.DatabaseOptions{ConnectionString: config.DataSource(conn)}, "localhost", bcrypt.MinCost, openIDLifetimeMS, loginTokenLifetime, "_server")
+	require.NoError(t, err)
+	db, ok := store.(*shared.Database)
+	require.True(t, ok)
+	return db
+}
+
+// removeNotificationReceiptMigrations recreates the state of a database from
+// before the receipt migrations, retaining its notifications.
+func removeNotificationReceiptMigrations(t *testing.T, db *shared.Database) {
+	t.Helper()
+	_, err := db.DB.ExecContext(t.Context(), `DROP TABLE userapi_notification_events;
+		DROP TABLE userapi_pending_notification_receipts;
+		DROP TABLE userapi_notification_receipt_locks;
+		DROP TABLE userapi_notification_receipt_positions;
+		DELETE FROM db_migrations WHERE version IN (
+			'userapi: notification event threads',
+			'userapi: notification event origin timestamp',
+			'userapi: notification receipt positions',
+			'userapi: notification room order',
+			'userapi: notification room order recovery');`)
+	require.NoError(t, err)
+}
+
+func TestNotificationReceiptHistoricalRowsAreCoveredByStreamPosition(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
 		conn, cleanup := test.PrepareDBConnectionString(t, backend)
 		defer cleanup()
-		open := func() *shared.Database {
-			cm := sqlutil.NewConnectionManager(nil, config.DatabaseOptions{})
-			store, err := storage.NewUserDatabase(t.Context(), cm, &config.DatabaseOptions{ConnectionString: config.DataSource(conn)}, "localhost", bcrypt.MinCost, openIDLifetimeMS, loginTokenLifetime, "_server")
-			require.NoError(t, err)
-			db, ok := store.(*shared.Database)
-			require.True(t, ok)
-			return db
-		}
+		open := func() *shared.Database { return openNotificationDB(t, conn) }
 		insert := func(db *shared.Database, eventID string, pos int, ts spec.Timestamp) {
 			t.Helper()
 			require.NoError(t, db.InsertNotification(t.Context(), "alice", "localhost", eventID, uint64(pos), nil,
@@ -233,17 +255,7 @@ func TestNotificationReceiptHistoricalRowsFollowOriginOrder(t *testing.T) {
 		// Recreate the state of a database from before the room-order
 		// migration, so the notification events are rebuilt from the
 		// notifications and their depths are marked unknown.
-		_, err := db.DB.ExecContext(t.Context(), `DROP TABLE userapi_notification_events;
-   DROP TABLE userapi_pending_notification_receipts;
-   DROP TABLE userapi_notification_receipt_locks;
-   DROP TABLE userapi_notification_receipt_positions;
-   DELETE FROM db_migrations WHERE version IN (
-     'userapi: notification event threads',
-     'userapi: notification event origin timestamp',
-     'userapi: notification receipt positions',
-			 'userapi: notification room order',
-     'userapi: notification room order recovery');`)
-		require.NoError(t, err)
+		removeNotificationReceiptMigrations(t, db)
 		require.NoError(t, db.DB.Close())
 		db = open()
 		defer func() { require.NoError(t, db.DB.Close()) }()
@@ -256,7 +268,7 @@ func TestNotificationReceiptHistoricalRowsFollowOriginOrder(t *testing.T) {
 		// A later event carries a real room depth. Historical timestamps cannot
 		// determine which side of this receipt those events occupy.
 		insert(db, "$receipt", 3, 300)
-		_, err = db.StoreNotificationEvent(t.Context(), "!room:test", "$receipt", "main", 3, 10, 300)
+		_, err := db.StoreNotificationEvent(t.Context(), "!room:test", "$receipt", "main", 3, 10, 300)
 		require.NoError(t, err)
 		_, err = db.SetNotificationsReadForReceipt(t.Context(), "alice", "localhost", "!room:test", "$receipt", "")
 		require.NoError(t, err)
@@ -285,14 +297,7 @@ func TestNotificationReceiptClearsLegacyEventsAfterUpgrade(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
 		conn, cleanup := test.PrepareDBConnectionString(t, backend)
 		defer cleanup()
-		open := func() *shared.Database {
-			cm := sqlutil.NewConnectionManager(nil, config.DatabaseOptions{})
-			store, err := storage.NewUserDatabase(t.Context(), cm, &config.DatabaseOptions{ConnectionString: config.DataSource(conn)}, "localhost", bcrypt.MinCost, openIDLifetimeMS, loginTokenLifetime, "_server")
-			require.NoError(t, err)
-			db, ok := store.(*shared.Database)
-			require.True(t, ok)
-			return db
-		}
+		open := func() *shared.Database { return openNotificationDB(t, conn) }
 		insert := func(db *shared.Database, eventID string, pos int) {
 			t.Helper()
 			require.NoError(t, db.InsertNotification(t.Context(), "alice", "localhost", eventID, uint64(pos), nil,
@@ -304,23 +309,13 @@ func TestNotificationReceiptClearsLegacyEventsAfterUpgrade(t *testing.T) {
 		insert(db, "$older", 2)
 		// Recreate a pre-upgrade database, so the retained events have an
 		// unknown room depth and their order cannot be reconstructed.
-		_, err := db.DB.ExecContext(t.Context(), `DROP TABLE userapi_notification_events;
-   DROP TABLE userapi_pending_notification_receipts;
-   DROP TABLE userapi_notification_receipt_locks;
-   DROP TABLE userapi_notification_receipt_positions;
-   DELETE FROM db_migrations WHERE version IN (
-     'userapi: notification event threads',
-     'userapi: notification event origin timestamp',
-     'userapi: notification receipt positions',
-     'userapi: notification room order',
-     'userapi: notification room order recovery');`)
-		require.NoError(t, err)
+		removeNotificationReceiptMigrations(t, db)
 		require.NoError(t, db.DB.Close())
 		db = open()
 		defer func() { require.NoError(t, db.DB.Close()) }()
 
 		insert(db, "$new", 3)
-		_, err = db.StoreNotificationEvent(t.Context(), "!room:test", "$new", "main", 3, 10, 300)
+		_, err := db.StoreNotificationEvent(t.Context(), "!room:test", "$new", "main", 3, 10, 300)
 		require.NoError(t, err)
 		_, err = db.SetNotificationsReadForReceipt(t.Context(), "alice", "localhost", "!room:test", "$new", "")
 		require.NoError(t, err)
@@ -335,14 +330,7 @@ func TestNotificationReceiptUpgradeAndRestart(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
 		conn, cleanup := test.PrepareDBConnectionString(t, backend)
 		defer cleanup()
-		open := func() *shared.Database {
-			cm := sqlutil.NewConnectionManager(nil, config.DatabaseOptions{})
-			store, err := storage.NewUserDatabase(t.Context(), cm, &config.DatabaseOptions{ConnectionString: config.DataSource(conn)}, "localhost", bcrypt.MinCost, openIDLifetimeMS, loginTokenLifetime, "_server")
-			require.NoError(t, err)
-			db, ok := store.(*shared.Database)
-			require.True(t, ok)
-			return db
-		}
+		open := func() *shared.Database { return openNotificationDB(t, conn) }
 		db := open()
 		for i, content := range []string{
 			`{}`, `{ "m.relates_to": {"rel_type":"m.thread", "event_id":"$root"} }`,
@@ -352,17 +340,7 @@ func TestNotificationReceiptUpgradeAndRestart(t *testing.T) {
 				&api.Notification{RoomID: "!room:test", Event: synctypes.ClientEvent{Content: []byte(content), OriginServerTS: spec.Timestamp(100 + i)}}))
 		}
 		// Recreate a database from before the new migrations, retaining old notifications.
-		_, err := db.DB.ExecContext(t.Context(), `DROP TABLE userapi_notification_events;
-   DROP TABLE userapi_pending_notification_receipts;
-   DROP TABLE userapi_notification_receipt_locks;
-   DROP TABLE userapi_notification_receipt_positions;
-   DELETE FROM db_migrations WHERE version IN (
-     'userapi: notification event threads',
-     'userapi: notification event origin timestamp',
-     'userapi: notification receipt positions',
-	     'userapi: notification room order',
-     'userapi: notification room order recovery');`)
-		require.NoError(t, err)
+		removeNotificationReceiptMigrations(t, db)
 		require.NoError(t, db.DB.Close())
 		db = open()
 		var originTS int64
@@ -370,7 +348,7 @@ func TestNotificationReceiptUpgradeAndRestart(t *testing.T) {
 		require.EqualValues(t, 102, originTS)
 		// The receipt's event has no room depth yet, so it can only clear
 		// itself. The older events stay unread until their depths recover.
-		_, err = db.SetNotificationsReadForReceipt(t.Context(), "alice", "localhost", "!room:test", "$event2", "$root")
+		_, err := db.SetNotificationsReadForReceipt(t.Context(), "alice", "localhost", "!room:test", "$event2", "$root")
 		require.NoError(t, err)
 		total, _, err := db.GetRoomNotificationCounts(t.Context(), "alice", "localhost", "!room:test")
 		require.NoError(t, err)
@@ -533,5 +511,34 @@ func TestNotificationEventKeepsFirstKnownPosition(t *testing.T) {
 		require.NoError(t, sharedDB.DB.QueryRowContext(t.Context(), `SELECT room_depth, stream_pos FROM userapi_notification_events WHERE room_id = '!room:test' AND event_id = '$e'`).Scan(&depth, &pos))
 		require.EqualValues(t, 50, depth)
 		require.EqualValues(t, 5, pos)
+	})
+}
+
+// Rows kept from before origin_ts was recorded must still expire when they
+// carry neither a notification nor a room depth.
+func TestDeleteOldNotificationsPrunesLegacyNotificationEvents(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, backend test.DBType) {
+		db, cleanup := mustCreateUserDatabase(t, backend)
+		defer cleanup()
+		sharedDB, ok := db.(*shared.Database)
+		require.True(t, ok)
+		now := uint64(time.Now().UnixMilli())
+		for eventID, pos := range map[string]uint64{"$legacy-old": 1, "$legacy-recent": now, "$legacy-pending": 1} {
+			_, err := db.StoreNotificationEvent(t.Context(), "!room:test", eventID, "main", pos, -1, 0)
+			require.NoError(t, err)
+		}
+		_, err := sharedDB.DB.ExecContext(t.Context(), `INSERT INTO userapi_pending_notification_receipts
+			(room_id, event_id, localpart, server_name, thread_id, created_ts)
+			VALUES ('!room:test', '$legacy-pending', 'alice', 'localhost', '', $1)`, int64(now))
+		require.NoError(t, err)
+
+		require.NoError(t, db.DeleteOldNotifications(t.Context()))
+
+		for eventID, want := range map[string]int{"$legacy-old": 0, "$legacy-recent": 1, "$legacy-pending": 1} {
+			var count int
+			require.NoError(t, sharedDB.DB.QueryRowContext(t.Context(),
+				`SELECT COUNT(*) FROM userapi_notification_events WHERE event_id = $1`, eventID).Scan(&count))
+			require.Equal(t, want, count, eventID)
+		}
 	})
 }

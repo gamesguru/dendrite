@@ -26,7 +26,7 @@ type Database interface {
 
 	GetJoinedHosts(ctx context.Context, roomID string) ([]types.JoinedHost, error)
 	GetAllJoinedHosts(ctx context.Context) ([]spec.ServerName, error)
-	GetRoomsWithJoinedHosts(ctx context.Context) ([]string, error)
+	GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error)
 	// GetJoinedHostsForRooms returns the complete set of servers in the rooms given.
 	GetJoinedHostsForRooms(ctx context.Context, roomIDs []string, excludeSelf, excludeBlacklisted bool) ([]spec.ServerName, error)
 
@@ -91,8 +91,10 @@ type Database interface {
 	GetNotaryKeysIncludingExpired(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error)
 	// GetNotaryKeyHistory returns one page of retained responses for the server
 	// that contain one of optKeyIDs, including payloads superseded in metadata.
-	// from is the canonical payload digest after which to resume; the returned
-	// cursor is empty when no further payloads remain.
+	// An empty optKeyIDs matches every retained response, and limit <= 0 returns
+	// all remaining payloads. from is the canonical payload digest after which to
+	// resume; the returned cursor is empty when no further payloads remain.
+	// Returns api.ErrUnknownHistoricalCursor when from is not a retained payload.
 	GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string) ([]gomatrixserverlib.ServerKeys, string, error)
 	// DeleteExpiredEDUs cleans up expired EDUs
 	DeleteExpiredEDUs(ctx context.Context) error

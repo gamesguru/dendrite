@@ -63,7 +63,7 @@ type FederationJoinedHosts interface {
 	SelectJoinedHostsWithTx(ctx context.Context, txn *sql.Tx, roomID string) ([]types.JoinedHost, error)
 	SelectJoinedHosts(ctx context.Context, roomID string) ([]types.JoinedHost, error)
 	SelectAllJoinedHosts(ctx context.Context) ([]spec.ServerName, error)
-	SelectRoomsWithJoinedHosts(ctx context.Context) ([]string, error)
+	SelectRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error)
 	SelectJoinedHostsForRooms(ctx context.Context, roomIDs []string, excludingBlacklisted bool) ([]spec.ServerName, error)
 }
 
@@ -108,7 +108,8 @@ type FederationInboundPeeks interface {
 
 // FederationNotaryServerKeysJSON contains the byte-for-byte responses from servers which contain their keys and is signed by them.
 type FederationNotaryServerKeysJSON interface {
-	// InsertJSONResponse inserts a new response JSON. Useless on its own, needs querying via FederationNotaryServerKeysMetadata
+	// InsertJSONResponse inserts a new response JSON, or reuses the identical
+	// stored response, keeping the greater validUntil. Useless on its own, needs querying via FederationNotaryServerKeysMetadata
 	// `validUntil` should be the value of `valid_until_ts` with the 7-day check applied from:
 	//   "Servers MUST use the lesser of this field and 7 days into the future when determining if a key is valid.
 	//    This is to avoid a situation where an attacker publishes a key which is valid for a significant amount of time
@@ -133,8 +134,9 @@ type FederationNotaryServerKeysMetadata interface {
 	// caller filters by key ID; this is used for historical notary queries and
 	// trial verification across retained bodies.
 	SelectAllKeys(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) ([]gomatrixserverlib.ServerKeys, error)
-	// DeleteOldJSONResponses removes all responses which are not referenced in FederationNotaryServerKeysMetadata
-	DeleteOldJSONResponses(ctx context.Context, txn *sql.Tx) error
+	// DeleteUnreferencedJSONResponse removes the server's stored response with
+	// this JSON, unless FederationNotaryServerKeysMetadata still references it.
+	DeleteUnreferencedJSONResponse(ctx context.Context, txn *sql.Tx, serverName spec.ServerName, responseJSON []byte) error
 }
 
 type FederationServerSigningKeys interface {

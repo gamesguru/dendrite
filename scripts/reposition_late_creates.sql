@@ -12,7 +12,11 @@
 --   syncapi_output_room_events.id                       (PK, /sync order)
 --   syncapi_output_room_events_topology.stream_position (tiebreaker only)
 --   syncapi_current_room_state.added_at                 (initial-sync state order)
--- Nothing else changes: no JSON, no other row, no other room, no sequence.
+-- A moved create that was hidden from sync is also unhidden
+-- (syncapi_output_room_events.exclude_from_sync), because at its new position
+-- it is history again. Cached syncapi_sliding_sync_joined_rooms ordering values
+-- (event_stream_ordering, bump_stamp) that equal a moved create's old id are
+-- recomputed. Nothing else changes: no JSON, no other room, no sequence.
 -- /messages order is unaffected; it sorts by topological position.
 --
 -- Limits:
@@ -197,7 +201,10 @@ BEGIN
     END IF;
     -- Moving a carrier row can move unique state deltas out of the range
     -- visited by an incremental sync. Leave such a row in place (new_id NULL)
-    -- unless another row between its new and old IDs carries each delta.
+    -- unless a stationary row above its old ID also carries each delta: every
+    -- client that would have read the old row then still reads that one. A row
+    -- below the old ID is not enough, because a later row before the old ID
+    -- may have superseded it.
     UPDATE
         zz_plan p
     SET
@@ -222,18 +229,19 @@ BEGIN
                     FROM
                         syncapi_output_room_events other
                     WHERE
-                        other.id BETWEEN p.new_id AND p.old_id
-                        AND other.id <> p.old_id
+                        other.id > p.old_id
+                        AND other.room_id = p.room_id
                         AND NOT EXISTS (
                             SELECT 1
-                            FROM zz_plan moving
-                            WHERE moving.old_id = other.id
-                                AND moving.new_id IS NOT NULL)
+                            FROM zz_late_creates pending
+                            WHERE pending.old_id = other.id)
                         AND (delta.event_id = ANY (coalesce(other.add_state_ids, ARRAY[]::text[]))
                             OR delta.event_id = ANY (coalesce(other.remove_state_ids, ARRAY[]::text[])))));
     UPDATE zz_plan SET skip_reason = 'unique state delta carrier' WHERE new_id IS NULL AND skip_reason IS NULL;
-    -- IDs released by carrier rows can now serve other rooms. Try those
-    -- candidates again, counting only stationary rows as delta carriers.
+    -- IDs released by carrier rows can now serve other rooms. Try the rows
+    -- that found no free ID again. As above, no late create counts as a delta
+    -- carrier, even a skipped one, because this retry can still move it. A
+    -- carrier skip does not depend on the new ID, so it is not retried.
         SELECT coalesce(array_agg(new_id), ARRAY[]::bigint[]) INTO used
         FROM zz_plan WHERE new_id IS NOT NULL;
         FOR candidate IN
@@ -263,8 +271,8 @@ BEGIN
                         AND NOT EXISTS (
                             SELECT 1
                             FROM syncapi_output_room_events other
-                            WHERE other.id BETWEEN free_candidate.free_id AND candidate.old_id
-                                AND other.id <> candidate.old_id
+                            WHERE other.id > candidate.old_id
+                                AND other.room_id = moved.room_id
                                 AND NOT EXISTS (
                                     SELECT 1 FROM zz_late_creates pending
                                     WHERE pending.old_id = other.id)

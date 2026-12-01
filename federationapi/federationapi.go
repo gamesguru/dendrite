@@ -159,7 +159,7 @@ func NewUnstartedInternalAPI(
 			processContext, cfg, js, nats, queues,
 			federationDB, rsAPI, fedAPI.DeviceLister(),
 		)
-		if cfg.MSC4521Enabled && reconciliation.Enabled {
+		if cfg.MSC4521Enabled && reconciliation.Enabled && !cfg.Matrix.DisableFederation {
 			reconciler := internal.NewMSC4521Reconciler(processContext, zendriteCfg, federationDB, rsAPI, federation)
 			fedAPI.SetMSC4521Reconciler(reconciler)
 			reconciler.Start()

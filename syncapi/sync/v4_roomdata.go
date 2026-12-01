@@ -301,6 +301,35 @@ func (rp *RequestPool) BuildRoomData(
 	return roomData, nil
 }
 
+// resyncMemoSnapshot remembers which rooms finished a state resync in a range.
+// BuildRoomData asks once per room, and most rooms of a request share a range.
+// It is not safe for concurrent use.
+type resyncMemoSnapshot struct {
+	storage.DatabaseTransaction
+	resynced map[resyncMemoKey][]string
+}
+
+type resyncMemoKey struct {
+	userID string
+	r      types.Range
+}
+
+func newResyncMemoSnapshot(snapshot storage.DatabaseTransaction) *resyncMemoSnapshot {
+	return &resyncMemoSnapshot{DatabaseTransaction: snapshot, resynced: make(map[resyncMemoKey][]string)}
+}
+
+func (s *resyncMemoSnapshot) UnPartialStatedRoomsInRange(ctx context.Context, userID string, r types.Range) ([]string, error) {
+	key := resyncMemoKey{userID: userID, r: r}
+	if rooms, ok := s.resynced[key]; ok {
+		return rooms, nil
+	}
+	rooms, err := s.DatabaseTransaction.UnPartialStatedRoomsInRange(ctx, userID, r)
+	if err == nil {
+		s.resynced[key] = rooms
+	}
+	return rooms, err
+}
+
 func requiredStateResyncMarkerRange(roomState types.RoomStreamState, fromToken *types.StreamingToken, currentPos types.StreamingToken) (types.Range, bool) {
 	if fromToken == nil {
 		return types.Range{}, false

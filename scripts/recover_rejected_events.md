@@ -21,7 +21,7 @@ Needs `curl`, `jq`, `awk` and `psql`.
 
 ```bash
 export PSQL='ssh nightly psql -X -d dendrite'
-export WORKDIR=./recovery-live
+export WORKDIR="$HOME/recovery-live"
 export BASE_URL='https://YOUR_SERVER'
 read -rsp 'Admin token: ' ADMIN_TOKEN; export ADMIN_TOKEN
 S=scripts/recover_rejected_events.sh
@@ -31,7 +31,10 @@ S=scripts/recover_rejected_events.sh
 
 ## Rehearse on a copy
 
-Point `PSQL` and `BASE_URL` at the copy and use `WORKDIR=./recovery-copy`. Block
+The rehearsal takes its baseline on the fixed build, unlike the live order: it
+checks the script's steps, not the deployment.
+
+Point `PSQL` and `BASE_URL` at the copy and use `WORKDIR="$HOME/recovery-copy"`. Block
 all its outbound connections. Do not let it share the live server's message
 queue or other storage. Run the fixed build, then `baseline`, `export`, `first`,
 `rest`, `last` and `verify`.

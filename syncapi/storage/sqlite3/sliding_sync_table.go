@@ -155,8 +155,9 @@ const selectConnectionStreamsByPositionSQL = `
 	WHERE connection_position = $1
 `
 
-// deleteOtherConnectionPositionsSQL removes acknowledged older positions while
-// preserving newer positions which may belong to concurrent in-flight responses.
+// deleteOtherConnectionPositionsSQL removes positions older than the
+// acknowledged one, and newer positions that never completed. Newer completed
+// positions may belong to overlapping responses and are kept.
 const deleteOtherConnectionPositionsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_positions
 	WHERE connection_key = $1
@@ -591,7 +592,8 @@ func (s *slidingSyncStatements) SelectConnectionStreamsByPosition(
 	return result, rows.Err()
 }
 
-// DeleteOtherConnectionPositions removes all positions for a connection except the specified one
+// DeleteOtherConnectionPositions removes positions older than keepPosition, and
+// newer positions that never completed.
 // This is called when a client uses a position token, to clean up old state (like Synapse does).
 func (s *slidingSyncStatements) DeleteOtherConnectionPositions(
 	ctx context.Context, txn *sql.Tx, connectionKey int64, keepPosition int64,

@@ -43,10 +43,4 @@ func (c Caches) StoreServerKey(
 ) {
 	key := fmt.Sprintf("%s/%s", request.ServerName, request.KeyID)
 	c.ServerKeys.Set(key, response)
-	// Ristretto applies writes asynchronously. Key verification may happen
-	// immediately after a store (for example, retrying a failed X-Matrix
-	// signature), so make the new body visible before returning.
-	if waiter, ok := c.ServerKeys.(interface{ Wait() }); ok {
-		waiter.Wait()
-	}
 }

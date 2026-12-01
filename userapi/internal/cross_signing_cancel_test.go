@@ -349,3 +349,27 @@ func TestCrossSigningRefreshDropsOmittedPurpose(t *testing.T) {
 	require.NotContains(t, res.SelfSigningKeys, "@a:test",
 		"an omitted self-signing key must not survive next to the refreshed master key")
 }
+
+// On the first pass there is no earlier generation to protect, so a failed
+// signature read skips only its own key.
+func TestCrossSigningFirstPassFailureSkipsOnlyThatKey(t *testing.T) {
+	db := &stagedRefreshCrossSigningDB{
+		reads: []map[fclient.CrossSigningKeyPurpose]fclient.CrossSigningKey{{
+			fclient.CrossSigningKeyPurposeMaster:      crossSigningGenerationKey(fclient.CrossSigningKeyPurposeMaster, "a"),
+			fclient.CrossSigningKeyPurposeSelfSigning: crossSigningGenerationKey(fclient.CrossSigningKeyPurposeSelfSigning, "a"),
+			fclient.CrossSigningKeyPurposeUserSigning: crossSigningGenerationKey(fclient.CrossSigningKeyPurposeUserSigning, "a"),
+		}},
+		sigErr: "ed25519:a-self_signing",
+	}
+	a := &UserInternalAPI{KeyDatabase: db}
+	res := &api.QueryKeysResponse{
+		MasterKeys:      make(map[string]fclient.CrossSigningKey),
+		SelfSigningKeys: make(map[string]fclient.CrossSigningKey),
+		UserSigningKeys: make(map[string]fclient.CrossSigningKey),
+	}
+	a.crossSigningKeysFromDatabase(t.Context(), &api.QueryKeysRequest{UserToDevices: map[string][]string{"@a:test": nil}}, res, nil)
+
+	require.Contains(t, res.MasterKeys, "@a:test")
+	require.NotContains(t, res.SelfSigningKeys, "@a:test")
+	require.Contains(t, res.UserSigningKeys, "@a:test")
+}

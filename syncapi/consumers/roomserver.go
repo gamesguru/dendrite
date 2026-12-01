@@ -8,6 +8,7 @@ package consumers
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -145,8 +146,16 @@ func (s *OutputRoomEventConsumer) eventPositionInTopology(ctx context.Context, e
 		return err
 	}
 	defer snapshot.Rollback() //nolint:errcheck
-	_, err = snapshot.EventPositionInTopology(ctx, eventID)
-	return err
+	position, err := snapshot.EventPositionInTopology(ctx, eventID)
+	if err != nil {
+		return err
+	}
+	// Incremental sync reads only up to the notifier's position, which
+	// advances after the event is written.
+	if position.PDUPosition > s.notifier.CurrentPosition().PDUPosition {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // SetMetadataQueuer sets the room metadata queuer for notifying the worker of state changes.
@@ -214,22 +223,8 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			// to userapi so notification ordering doesn't have to reconstruct
 			// the position by walking the event's entire ancestry. Do this after
 			// publishing to appservices, which should receive the original event.
-			position, positionErr := s.db.NewDatabaseSnapshot(ctx)
-			if positionErr == nil {
-				defer position.Rollback() //nolint:errcheck
-				topology, topologyErr := position.EventPositionInTopology(ctx, output.NewRoomEvent.Event.EventID())
-				if topologyErr == nil {
-					if msg.Header == nil {
-						msg.Header = nats.Header{}
-					}
-					msg.Header.Set(producers.NotificationRoomDepthHeader, strconv.FormatInt(int64(topology.Depth), 10))
-				} else {
-					log.WithError(topologyErr).WithField("event_id", output.NewRoomEvent.Event.EventID()).
-						Warn("failed to read stored topology position for push event; userapi will resolve it")
-				}
-			} else {
-				log.WithError(positionErr).WithField("event_id", output.NewRoomEvent.Event.EventID()).
-					Warn("failed to open topology snapshot for push event; userapi will resolve it")
+			if s.pushProducer != nil {
+				s.setNotificationDepthHeader(ctx, msg, output.NewRoomEvent.Event.EventID())
 			}
 			if prodErr := s.producePushEvent(msg); prodErr != nil {
 				err = prodErr
@@ -291,6 +286,29 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	}
 
 	return true
+}
+
+// setNotificationDepthHeader adds the event's stored topological depth to msg.
+// It is best effort, and releases its snapshot before returning so that none is
+// held open while the push event is published.
+func (s *OutputRoomEventConsumer) setNotificationDepthHeader(ctx context.Context, msg *nats.Msg, eventID string) {
+	snapshot, err := s.db.NewDatabaseSnapshot(ctx)
+	if err != nil {
+		log.WithError(err).WithField("event_id", eventID).
+			Warn("failed to open topology snapshot for push event; userapi will resolve it")
+		return
+	}
+	defer snapshot.Rollback() //nolint:errcheck
+	topology, err := snapshot.EventPositionInTopology(ctx, eventID)
+	if err != nil {
+		log.WithError(err).WithField("event_id", eventID).
+			Warn("failed to read stored topology position for push event; userapi will resolve it")
+		return
+	}
+	if msg.Header == nil {
+		msg.Header = nats.Header{}
+	}
+	msg.Header.Set(producers.NotificationRoomDepthHeader, strconv.FormatInt(int64(topology.Depth), 10))
 }
 
 // producePushEvent republishes the raw roomserver message on the push topic so

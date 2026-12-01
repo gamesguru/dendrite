@@ -57,7 +57,8 @@ const selectAllJoinedHostsSQL = "" +
 	"SELECT DISTINCT server_name FROM federationsender_joined_hosts"
 
 const selectRoomsWithJoinedHostsSQL = "" +
-	"SELECT DISTINCT room_id FROM federationsender_joined_hosts"
+	"SELECT DISTINCT room_id FROM federationsender_joined_hosts" +
+	" WHERE room_id > $1 ORDER BY room_id LIMIT $2"
 
 const selectJoinedHostsForRoomsSQL = "" +
 	"SELECT DISTINCT server_name FROM federationsender_joined_hosts WHERE room_id IN ($1)"
@@ -98,8 +99,8 @@ func NewSQLiteJoinedHostsTable(db *sql.DB) (s *joinedHostsStatements, err error)
 	}.Prepare(db)
 }
 
-func (s *joinedHostsStatements) SelectRoomsWithJoinedHosts(ctx context.Context) ([]string, error) {
-	rows, err := s.selectRoomsWithJoinedHostsStmt.QueryContext(ctx)
+func (s *joinedHostsStatements) SelectRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error) {
+	rows, err := s.selectRoomsWithJoinedHostsStmt.QueryContext(ctx, afterRoomID, limit)
 	if err != nil {
 		return nil, err
 	}

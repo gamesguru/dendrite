@@ -567,6 +567,7 @@ index federationsender_inbound_peeks | federationsender_inbound_peeks_room_id_se
 index federationsender_joined_hosts | federatonsender_joined_hosts_event_id_idx | CREATE UNIQUE INDEX federatonsender_joined_hosts_event_id_idx ON public.federationsender_joined_hosts USING btree (event_id)
 index federationsender_joined_hosts | federatonsender_joined_hosts_room_id_idx | CREATE INDEX federatonsender_joined_hosts_room_id_idx ON public.federationsender_joined_hosts USING btree (room_id)
 index federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_pkey1 | CREATE UNIQUE INDEX federationsender_notary_server_keys_json_pkey1 ON public.federationsender_notary_server_keys_json USING btree (notary_id)
+index federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_server_name_idx | CREATE INDEX federationsender_notary_server_keys_json_server_name_idx ON public.federationsender_notary_server_keys_json USING btree (server_name)
 index federationsender_notary_server_keys_metadata | federationsender_notary_server_keys_meta_server_name_key_id_key | CREATE UNIQUE INDEX federationsender_notary_server_keys_meta_server_name_key_id_key ON public.federationsender_notary_server_keys_metadata USING btree (server_name, key_id)
 index federationsender_notary_server_keys_retention | federationsender_notary_server_keys_rete_server_name_key_id_key | CREATE UNIQUE INDEX federationsender_notary_server_keys_rete_server_name_key_id_key ON public.federationsender_notary_server_keys_retention USING btree (server_name, key_id)
 index federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | CREATE UNIQUE INDEX federationsender_outbound_peeks_room_id_server_name_peek_id_key ON public.federationsender_outbound_peeks USING btree (room_id, server_name, peek_id)
@@ -925,7 +926,9 @@ sequence userapi_device_session_id_seq | bigint | 1
 sequence userapi_key_backup_versions_seq | bigint | 1
 sequence userapi_notifications_id_seq | bigint | 1
 sequence userapi_pushers_id_seq | bigint | 1
+migration federationapi: add event_backed to notary key retention
 migration federationapi: add expiresat column
+migration federationapi: backfill retained server key bodies
 migration federationsender: drop federationsender_rooms
 migration keyserver: cross signing signature indexes
 migration keyserver: refactor key changes

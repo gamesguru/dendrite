@@ -404,8 +404,10 @@ federation_api:
   # unsupported. Default false.
   msc4521_enabled: false
 
-  # How often every federated room is queued for outbound MSC4521
-  # reconciliation. Rooms with local activity are reconciled sooner.
+  # How often a catch-up sweep queues federated rooms for outbound MSC4521
+  # reconciliation. Each sweep queues at most 1024 rooms, rotating through them,
+  # so with more rooms than that each room waits several intervals. Rooms with
+  # local activity are reconciled sooner.
   msc4521_catch_up_interval: 10m
 
   # Ask the remote server for the full room state on every join instead of using

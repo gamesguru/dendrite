@@ -85,9 +85,9 @@ type Events interface {
 	SelectEventRejected(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID, eventID string) (rejected bool, err error)
 
 	SelectRoomsWithEventTypeNID(ctx context.Context, txn *sql.Tx, eventTypeNID types.EventTypeNID) ([]types.RoomNID, error)
-	// SelectEventIDsInRoom returns the room's non-rejected timeline events
-	// that have a state snapshot, in event NID order. Outliers and events
-	// whose state has not been computed yet are excluded.
+	// SelectEventIDsInRoom returns the room's non-rejected event IDs in event
+	// NID order, including outliers and events whose state has not been
+	// computed yet.
 	SelectEventIDsInRoom(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) ([]string, error)
 }
 

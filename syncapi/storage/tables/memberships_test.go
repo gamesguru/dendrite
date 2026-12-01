@@ -451,9 +451,40 @@ func TestResyncUpsertPreservesUnchangedMembershipTopology(t *testing.T) {
 		// topology, so a historical depth/stream query can still find it.
 		require.NoError(t, table.UpsertMembership(ctx, nil, join, 30, 0))
 		afterResync, err := table.SelectMemberships(ctx, nil, room.ID,
-			types.TopologyToken{Depth: 150, PDUPosition: 20}, nil, nil)
+			types.TopologyToken{Depth: 150, PDUPosition: 5}, nil, nil)
 		require.NoError(t, err)
 		require.Contains(t, afterResync, join.EventID())
+	})
+}
+
+// A row first written by a resync has no topology. When the same event is later
+// written with its real one, the row takes it but keeps its stream position.
+func TestUpsertMembershipFillsMissingTopology(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		bob := test.NewUser(t)
+		join := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		table, _, close := newMembershipsTable(t, dbType)
+		defer close()
+		ctx := context.Background()
+
+		check := func() {
+			t.Helper()
+			membership, topologicalPos, err := table.SelectMembershipForUser(ctx, nil, room.ID, bob.ID, math.MaxInt64)
+			require.NoError(t, err)
+			require.Equal(t, spec.Join, membership)
+			require.EqualValues(t, 100, topologicalPos)
+			count, err := table.SelectMembershipCount(ctx, nil, room.ID, spec.Join, 10)
+			require.NoError(t, err)
+			require.Equal(t, 1, count, "the stream position must not move")
+		}
+
+		require.NoError(t, table.UpsertMembership(ctx, nil, join, 10, 0))
+		require.NoError(t, table.UpsertMembership(ctx, nil, join, 20, 100))
+		check()
+		require.NoError(t, table.UpsertMemberships(ctx, nil, []*rstypes.HeaderedEvent{join}, 30, 100))
+		check()
 	})
 }
 

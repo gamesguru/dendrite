@@ -51,6 +51,9 @@ const (
 	reconcileMinInterval    = time.Second
 	reconcileRequestTimeout = 5 * time.Second
 	reconcileTimeout        = 30 * time.Second
+	// The reconcileImportReserve constant is the end of a pass which fetching
+	// may not use, so events already fetched can still be imported.
+	reconcileImportReserve = 10 * time.Second
 	// The reconcileMaxRetryDelay constant caps the wait after a failed exchange.
 	reconcileMaxRetryDelay = time.Minute
 
@@ -67,7 +70,10 @@ const (
 	reconcileEventMemory   = time.Hour
 	reconcileSupportMemory = time.Hour
 
-	reconcileDiffRounds = 8
+	// The first eight rounds split the whole hash space into at most
+	// reconcileMaxBuckets buckets. Each later round halves the part covered, so
+	// that a larger difference is repaired a slice at a time.
+	reconcileDiffRounds = 14
 	reconcileRootCap    = 32
 	reconcileMaxBuckets = 128
 	reconcileMaxDepth   = 32
@@ -114,6 +120,10 @@ type reconcileSupport struct {
 // errReconcileDenied stops an exchange with a server which the room's ACLs no
 // longer allow.
 var errReconcileDenied = errors.New("server is blocked by the room's server ACLs")
+
+// errReconcileUndecodable means that not even the narrowest room_diff round
+// could be decoded.
+var errReconcileUndecodable = errors.New("room_diff could not decode the difference")
 
 // MSC4521Reconciler starts reconciliation exchanges towards the other servers
 // in a room: shortly after local activity in it, and in a periodic catch-up
@@ -239,9 +249,9 @@ func (r *MSC4521Reconciler) sweep() {
 	ctx := r.processContext.Context()
 	ticker := time.NewTicker(r.catchUpInterval)
 	defer ticker.Stop()
-	// next rotates the starting room, so rooms which do not fit in the queue
-	// are not always the same ones.
-	next := 0
+	// cursor is the last room queued, so rooms which do not fit in the queue
+	// are picked up by a later sweep.
+	cursor := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -249,23 +259,39 @@ func (r *MSC4521Reconciler) sweep() {
 		case <-ticker.C:
 		}
 		r.expireMemory()
-		rooms, err := r.db.GetRoomsWithJoinedHosts(ctx)
+		rooms, next, err := r.sweepPage(ctx, cursor, reconcileQueueSize)
 		if err != nil {
 			logrus.WithError(err).Debug("[MSC4521] Failed to enumerate rooms")
 			continue
 		}
-		if len(rooms) == 0 {
-			continue
-		}
-		sort.Strings(rooms)
-		for range min(len(rooms), reconcileQueueSize) {
-			roomID := rooms[next%len(rooms)]
-			next = (next + 1) % len(rooms)
+		cursor = next
+		for _, roomID := range rooms {
 			if r.markQueued(roomID) {
 				r.enqueue(roomID)
 			}
 		}
 	}
+}
+
+// sweepPage returns up to limit rooms following cursor in room ID order,
+// wrapping around to the start, and the cursor for the next sweep.
+func (r *MSC4521Reconciler) sweepPage(ctx context.Context, cursor string, limit int) ([]string, string, error) {
+	rooms, err := r.db.GetRoomsWithJoinedHosts(ctx, cursor, limit)
+	if err != nil {
+		return nil, cursor, err
+	}
+	if len(rooms) < limit && cursor != "" {
+		// A room returned twice is only queued once.
+		wrapped, err := r.db.GetRoomsWithJoinedHosts(ctx, "", limit-len(rooms))
+		if err != nil {
+			return nil, cursor, err
+		}
+		rooms = append(rooms, wrapped...)
+	}
+	if len(rooms) == 0 {
+		return nil, "", nil
+	}
+	return rooms, rooms[len(rooms)-1], nil
 }
 
 func (r *MSC4521Reconciler) expireMemory() {
@@ -317,7 +343,12 @@ func (r *MSC4521Reconciler) reconcileRoom(ctx context.Context, roomID string) {
 		}
 		asked++
 		if err := r.exchange(ctx, importer, roomID, serverName); err != nil {
-			r.delay(key, min(r.catchUpInterval, reconcileMaxRetryDelay))
+			wait := min(r.catchUpInterval, reconcileMaxRetryDelay)
+			if errors.Is(err, errReconcileUndecodable) {
+				// Asking again soon would repeat the same requests.
+				wait = max(r.catchUpInterval, reconcileEventMemory)
+			}
+			r.delay(key, wait)
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"room_id": roomID, "server_name": serverName,
 			}).Debug("[MSC4521] Outbound exchange did not complete")
@@ -447,7 +478,7 @@ func (r *MSC4521Reconciler) exchange(
 		return nil
 	}
 
-	missing, err := r.difference(ctx, roomID, destination, state.EventIDs, format, &remote)
+	missing, err := r.difference(ctx, roomID, destination, state.EventIDs, format, snapshot, &remote)
 	if err != nil {
 		return err
 	}
@@ -459,6 +490,9 @@ func (r *MSC4521Reconciler) exchange(
 	if err != nil {
 		return err
 	}
+	// Candidates left unasked when fetching ran out of time are for a later
+	// exchange, like those beyond the fetch limit.
+	truncated = truncated || len(fetched)+failures < len(wanted)
 	accepted := false
 	if len(fetched) > 0 {
 		// Only import candidates whose prev/auth dependencies are already local
@@ -512,18 +546,13 @@ func (r *MSC4521Reconciler) exchange(
 	return nil
 }
 
-// difference returns the event IDs destination reports as missing from local.
+// difference returns the event IDs destination reports as missing from local,
+// whose snapshot differs from remote. A difference too large to decode at once
+// yields only those in part of the hash space.
 func (r *MSC4521Reconciler) difference(
 	ctx context.Context, roomID string, destination spec.ServerName,
-	local []string, format string, remote *reconcileDigest,
+	local []string, format string, snapshot *reconciliation.RoomSnapshot, remote *reconcileDigest,
 ) ([]string, error) {
-	snapshot, err := reconciliation.Snapshot(local, format)
-	if err != nil {
-		return nil, err
-	}
-	if snapshot.Digest == remote.Digest && snapshot.Count == remote.KnownEventCount {
-		return nil, nil
-	}
 	path := msc4521Prefix + "room_diff/" + url.PathEscape(roomID)
 	requests := []reconciliation.BucketRequest{{Depth: 0, Prefix: 0, Capacity: reconcileRootCap}}
 	for round := 0; round < reconcileDiffRounds && len(requests) > 0; round++ {
@@ -552,7 +581,7 @@ func (r *MSC4521Reconciler) difference(
 			"scope":                   "event_set",
 		}
 		var diff reconcileDiff
-		if err = r.signedRequest(ctx, roomID, http.MethodPost, destination, path, body, &diff); err != nil {
+		if err := r.signedRequest(ctx, roomID, http.MethodPost, destination, path, body, &diff); err != nil {
 			return nil, err
 		}
 		switch diff.SketchStatus {
@@ -564,11 +593,12 @@ func (r *MSC4521Reconciler) difference(
 			return nil, fmt.Errorf("room_diff sketch status %q", diff.SketchStatus)
 		}
 	}
-	return nil, errors.New("room_diff could not decode the difference")
+	return nil, errReconcileUndecodable
 }
 
-// wantedEvents picks which of the claimed events to fetch: those not stored in
-// any form and not recently found unusable, up to the limit of one exchange.
+// wantedEvents picks which of the claimed events to fetch: those not stored, or
+// stored only as rejected, and not recently found unusable, up to the limit of
+// one exchange.
 func (r *MSC4521Reconciler) wantedEvents(
 	ctx context.Context, roomID string, destination spec.ServerName, claimed []string,
 ) (wanted []string, truncated bool, err error) {
@@ -577,7 +607,7 @@ func (r *MSC4521Reconciler) wantedEvents(
 	}
 	var stored roomserverAPI.QueryEventsByIDResponse
 	if err = r.rsAPI.QueryEventsByID(ctx, &roomserverAPI.QueryEventsByIDRequest{
-		RoomID: roomID, EventIDs: claimed,
+		RoomID: roomID, EventIDs: claimed, ExcludeRejected: true,
 	}, &stored); err != nil {
 		return nil, false, err
 	}
@@ -603,7 +633,8 @@ func (r *MSC4521Reconciler) wantedEvents(
 }
 
 // fetchEvents downloads the bounded candidate set without storing it. It keeps
-// successful candidates even when some advertised IDs cannot be fetched.
+// successful candidates even when some advertised IDs cannot be fetched, and
+// stops early to leave reconcileImportReserve of ctx's deadline for importing.
 func (r *MSC4521Reconciler) fetchEvents(
 	ctx context.Context, roomID string, destination spec.ServerName,
 	roomVersion gomatrixserverlib.RoomVersion, eventIDs []string,
@@ -615,15 +646,30 @@ func (r *MSC4521Reconciler) fetchEvents(
 	if err != nil {
 		return nil, 0, err
 	}
+	fetchCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancelFetch context.CancelFunc
+		fetchCtx, cancelFetch = context.WithDeadline(ctx, deadline.Add(-reconcileImportReserve))
+		defer cancelFetch()
+	}
 	for _, eventID := range eventIDs {
+		if ctx.Err() != nil {
+			return nil, failures, ctx.Err()
+		}
+		if fetchCtx.Err() != nil {
+			break
+		}
 		if err = r.checkAllowed(ctx, roomID, destination); err != nil {
 			return nil, failures, err
 		}
-		requestCtx, cancel := context.WithTimeout(ctx, reconcileRequestTimeout)
+		requestCtx, cancel := context.WithTimeout(fetchCtx, reconcileRequestTimeout)
 		txn, fetchErr := r.federation.GetEvent(requestCtx, r.origin, destination, eventID)
 		cancel()
 		if ctx.Err() != nil {
 			return nil, failures, ctx.Err()
+		}
+		if fetchErr != nil && fetchCtx.Err() != nil {
+			break
 		}
 		if fetchErr != nil {
 			failures++
@@ -718,9 +764,15 @@ func isRefusal(err error) bool {
 }
 
 func splitReconcileBuckets(requests []reconciliation.BucketRequest) []reconciliation.BucketRequest {
+	// Only half this many can be split. Take a random run of them, so that
+	// repeated exchanges do not always cover the same part of the hash space.
+	if keep := reconcileMaxBuckets / 2; len(requests) > keep { //nolint:mnd // each bucket splits in two
+		start := rand.Intn(len(requests) - keep + 1)
+		requests = requests[start : start+keep]
+	}
 	next := make([]reconciliation.BucketRequest, 0, len(requests)*2)
 	for _, request := range requests {
-		if request.Depth >= reconcileMaxDepth || len(next)+2 > reconcileMaxBuckets {
+		if request.Depth >= reconcileMaxDepth {
 			continue
 		}
 		next = append(next,

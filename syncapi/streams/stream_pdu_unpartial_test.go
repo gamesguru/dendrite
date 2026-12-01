@@ -135,6 +135,8 @@ func TestIncrementalSyncRefreshesSummaryForStateOnlyMembership(t *testing.T) {
 			StateEvents: []*rstypes.HeaderedEvent{membership},
 		}},
 		summaryCalls: &calls,
+		// Outside the synced range, so only the state block refreshes the summary.
+		marker: 1000,
 	}
 	req := newUnPartialRequest(t, alice.ID, true)
 	provider := &PDUStreamProvider{rsAPI: noPartialStateRooms{}}

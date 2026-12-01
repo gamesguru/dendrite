@@ -120,8 +120,10 @@ type failedLookupEntry struct {
 // missingStateFailureTTL bounds how long a failed event/state fetch is
 // remembered. It is long enough to cover a client paginating over the same
 // gaps and short enough that new key evidence is retried promptly.
-const missingStateFailureTTL = 5 * time.Minute
-const maxFailedLookupEntries = 4096
+const (
+	missingStateFailureTTL = 5 * time.Minute
+	maxFailedLookupEntries = 4096
+)
 
 func failureCacheKey(roomID, eventID string) string {
 	return roomID + "\x00" + eventID

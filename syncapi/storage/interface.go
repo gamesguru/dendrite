@@ -127,9 +127,6 @@ type DatabaseTransaction interface {
 	// RoomLiveStartPosition returns the first delivered non-create state event's
 	// topological position, and false when the room has no such event.
 	RoomLiveStartPosition(ctx context.Context, roomID string) (types.StreamPosition, bool, error)
-	// HasExcludedEventsAfterTopologyPosition reports whether the room has an
-	// event excluded from sync at a greater topological position.
-	HasExcludedEventsAfterTopologyPosition(ctx context.Context, roomID string, position types.StreamPosition) (bool, error)
 	// LastExcludedEventAfterTopologyPosition returns the newest event excluded
 	// from sync after position and at or before through in the room's topology.
 	LastExcludedEventAfterTopologyPosition(ctx context.Context, roomID string, position, through types.TopologyToken) (types.TopologyToken, bool, error)
@@ -354,7 +351,8 @@ type SlidingSync interface {
 	GetConnectionStreamsByPosition(ctx context.Context, connectionPosition int64) (map[string]map[string]*types.SlidingSyncStreamState, error)
 	// UpdateConnectionStream stores stream state for a room at a position
 	UpdateConnectionStream(ctx context.Context, connectionPosition int64, roomID, stream, roomStatus, lastToken string) error
-	// DeleteOtherConnectionPositions removes positions older than the acknowledged one.
+	// DeleteOtherConnectionPositions removes positions older than the acknowledged
+	// one, and newer positions that never completed.
 	DeleteOtherConnectionPositions(ctx context.Context, connectionKey int64, keepPosition int64) error
 	// DeleteConnectionReceipts removes all delivered receipt state for a connection
 	// This should be called on fresh sync (no pos token) to ensure receipts are re-delivered

@@ -55,10 +55,10 @@ type RequestPool struct {
 	toDeviceBarrier func()
 
 	// v4 sliding sync per-connection state tracking
-	// Key: "{user_id}|{device_id}|{conn_id}" -> *v4ConnectionGate
-	v4Connections *sync.Map
-	v4RequestSeq  atomic.Uint64
-	v4GateInit    sync.Once
+	// Key: "{user_id}|{device_id}|{conn_id}". Guarded by v4ConnectionsMu.
+	v4Connections   map[string]*v4ConnectionGate
+	v4ConnectionsMu sync.Mutex
+	v4RequestSeq    atomic.Uint64
 }
 
 // SetSendToDeviceBarrier sets a function that waits for send-to-device messages
@@ -101,18 +101,17 @@ func NewRequestPoolWithContext(
 		)
 	}
 	rp := &RequestPool{
-		ctx:           ctx,
-		db:            db,
-		cfg:           cfg,
-		userAPI:       userAPI,
-		rsAPI:         rsAPI,
-		lastseen:      &sync.Map{},
-		presence:      &sync.Map{},
-		streams:       streams,
-		Notifier:      notifier,
-		producer:      producer,
-		consumer:      consumer,
-		v4Connections: &sync.Map{},
+		ctx:      ctx,
+		db:       db,
+		cfg:      cfg,
+		userAPI:  userAPI,
+		rsAPI:    rsAPI,
+		lastseen: &sync.Map{},
+		presence: &sync.Map{},
+		streams:  streams,
+		Notifier: notifier,
+		producer: producer,
+		consumer: consumer,
 	}
 	process.Go(ctx, rp.cleanLastSeen)
 	process.Go(ctx, func() { rp.cleanPresence(db, time.Minute*5) }) //nolint:mnd // Existing presence cleanup interval.
@@ -156,8 +155,17 @@ func (rp *RequestPool) cleanPresence(db storage.Presence, cleanupTime time.Durat
 // Set a unix timestamp of when it last saw the types.
 // This way it can filter based on time.
 type PresenceMap struct {
-	mu   sync.Mutex
-	seen map[string]map[types.Presence]time.Time
+	mu    sync.Mutex
+	seen  map[string]map[types.Presence]time.Time
+	users map[string]*userPresenceOrder
+}
+
+// userPresenceOrder orders the publishing of one user's presence updates.
+type userPresenceOrder struct {
+	// publish is held while an update is read, published and emitted.
+	publish sync.Mutex
+	// latest numbers the newest update. It is guarded by PresenceMap.mu.
+	latest uint64
 }
 
 var lastPresence PresenceMap
@@ -202,7 +210,7 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 
 	now := time.Now()
 
-	// Hold the lock only for the in-memory presence bookkeeping. A database
+	// Hold the global lock only for the in-memory presence bookkeeping. A database
 	// read, NATS publish or consumer emit below can block when the server is
 	// busy; keeping the mutex across them would stall every sync request on
 	// the server before it could even enter its response loop.
@@ -237,6 +245,16 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		presenceToSet = types.PresenceOffline
 		checkOfflineAgain = checkAgain
 	}
+	if lastPresence.users == nil {
+		lastPresence.users = make(map[string]*userPresenceOrder)
+	}
+	order := lastPresence.users[userID]
+	if order == nil {
+		order = &userPresenceOrder{}
+		lastPresence.users[userID] = order
+	}
+	order.latest++
+	generation := order.latest
 	lastPresence.mu.Unlock()
 
 	if checkOfflineAgain {
@@ -247,6 +265,17 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 			}
 			rp.updatePresenceInternal(db, types.PresenceOffline.String(), userID, false, false)
 		})
+	}
+
+	// A slow older update must not overwrite a newer one, so publish one update
+	// per user at a time and drop any that were overtaken while waiting.
+	order.publish.Lock()
+	defer order.publish.Unlock()
+	lastPresence.mu.Lock()
+	superseded := generation != order.latest
+	lastPresence.mu.Unlock()
+	if superseded {
+		return
 	}
 
 	// ensure we also send the current status_msg to federated servers and not nil

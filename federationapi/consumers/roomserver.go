@@ -568,7 +568,13 @@ func (s *OutputRoomEventConsumer) sendDeviceLists(roomID, userID string, addedJo
 func (s *OutputRoomEventConsumer) sendPresence(roomID string, addedJoined []types.JoinedHost) {
 	joined := make([]spec.ServerName, 0, len(addedJoined))
 	for _, added := range addedJoined {
-		joined = append(joined, added.ServerName)
+		if !s.cfg.Matrix.IsLocalServerName(added.ServerName) {
+			joined = append(joined, added.ServerName)
+		}
+	}
+	// SendEDU drops local destinations, so there is nobody to tell.
+	if len(joined) == 0 || s.cfg.Matrix.DisableFederation {
+		return
 	}
 
 	// get our locally joined users
@@ -638,7 +644,7 @@ func (s *OutputRoomEventConsumer) sendPresence(roomID string, addedJoined []type
 		"room_id":                roomID,
 		"users":                  len(content.Push),
 		"requested_destinations": len(joined),
-	}).Info("Queued room-join presence EDU")
+	}).Info("Passed room-join presence EDU to the outgoing queues")
 }
 
 // roomPurged reports whether the roomserver no longer knows about roomID, which

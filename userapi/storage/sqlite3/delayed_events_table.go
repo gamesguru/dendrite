@@ -271,10 +271,10 @@ func (s *delayedEventsStatements) FinalizeDelayedEvent(
 
 func (s *delayedEventsStatements) CancelDelayedStateEvents(
 	ctx context.Context, txn *sql.Tx, roomID, eventType, stateKey, exceptLocalpart string,
-	exceptServerName spec.ServerName, scheduledBy, now spec.Timestamp,
+	exceptServerName spec.ServerName, publishedAt, now spec.Timestamp,
 ) error {
 	stmt := sqlutil.TxStmt(txn, s.cancelDelayedStateEventsStmt)
-	_, err := stmt.ExecContext(ctx, now, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, scheduledBy)
+	_, err := stmt.ExecContext(ctx, now, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, publishedAt)
 	return err
 }
 

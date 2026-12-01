@@ -11,6 +11,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"codefloe.com/pat-s/zendrite/syncapi/storage"
 )
 
@@ -49,16 +51,21 @@ func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(conte
 	defer cancel()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	var lookupErr error
 	for {
 		err := lookup(ctx, eventID)
 		if err == nil {
 			return true
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return false
+			// A transient database error must not end the wait early.
+			lookupErr = err
 		}
 		select {
 		case <-ctx.Done():
+			if lookupErr != nil {
+				logrus.WithError(lookupErr).WithField("event_id", eventID).Warn("Event lookup failed while waiting for the event")
+			}
 			return false
 		case <-ticker.C:
 		}

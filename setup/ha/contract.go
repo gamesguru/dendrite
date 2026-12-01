@@ -99,9 +99,10 @@ var release = Contract{
 // Level 30 stores notification depth walk progress, which older builds ignore.
 // Level 31 adds retained server-key bodies and event-backed key retention.
 // Level 32 marks unfinished sliding-sync positions so cleanup can remove only
-// those. Older builds ignore both changes.
+// those. Older builds ignore both changes. Level 33 indexes notary payloads by
+// server and records the server-key migrations; older builds ignore both.
 const (
-	releaseLevel           = 32
+	releaseLevel           = 33
 	rollbackToLevel        = 27
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

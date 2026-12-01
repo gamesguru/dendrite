@@ -128,6 +128,12 @@ const (
 // Returns the filtered events and an error, if any.
 //
 // This function assumes that all provided events are from the same room.
+//
+// If the lookup of the user's membership at the events fails or times out, it
+// returns the page filtered as if the user had not been a member together with
+// the error. Other errors return no page. Treating the error as fatal is the
+// safe default: the conservative page may lack events the user can see, which
+// must not be taken as "not found" or paginated past.
 func ApplyHistoryVisibilityFilter(
 	ctx context.Context,
 	syncDB storage.DatabaseTransaction,

@@ -39,7 +39,7 @@ diag AS (
 SELECT
     count(*) AS late_creates,
     count(*) FILTER (WHERE exclude_from_sync = FALSE) AS visible_to_sync,
-    count(*) FILTER (WHERE exclude_from_sync = TRUE) AS already_hidden,
+    count(*) FILTER (WHERE exclude_from_sync IS DISTINCT FROM FALSE) AS already_hidden,
     count(DISTINCT room_id) AS rooms,
     count(*) FILTER (WHERE rn > 1) AS extra_creates_in_same_room
 FROM
@@ -232,7 +232,7 @@ FROM
 WHERE
     o.type = 'm.room.create'
     AND o.id > f.first_id
-    AND o.exclude_from_sync = TRUE
+    AND o.exclude_from_sync IS DISTINCT FROM FALSE
 ORDER BY
     o.id;
 

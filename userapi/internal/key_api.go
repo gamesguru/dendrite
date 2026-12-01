@@ -239,7 +239,9 @@ func (a *UserInternalAPI) PerformMarkAsStaleIfNeeded(ctx context.Context, req *a
 		}
 	}
 
-	return a.Updater.ManualUpdate(ctx, req.Domain, req.UserID)
+	// Unlike a plain refresh request, an unknown device is newer information
+	// than any fetch which is already in flight.
+	return a.Updater.InvalidateAndUpdate(ctx, req.Domain, req.UserID)
 }
 
 //nolint:gocyclo
@@ -347,17 +349,25 @@ func (a *UserInternalAPI) QueryKeys(ctx context.Context, req *api.QueryKeysReque
 		// server again with /keys/query for them. Replace the entries from the
 		// first pass so the response does not pair an old master key with a
 		// refreshed self-signing key.
-		a.crossSigningKeysFromDatabase(ctx, req, res, func(targetUserID string, keyType fclient.CrossSigningKeyPurpose) bool {
+		// Only re-read users this pass can change: those whose device list was
+		// refreshed, and those still missing a key.
+		refreshedReq := *req
+		refreshedReq.UserToDevices = make(map[string][]string)
+		for userID, deviceIDs := range req.UserToDevices {
+			_, refreshed := refreshedDeviceLists[userID]
+			_, hasMaster := res.MasterKeys[userID]
+			_, hasSelfSigning := res.SelfSigningKeys[userID]
+			if refreshed || !hasMaster || !hasSelfSigning {
+				refreshedReq.UserToDevices[userID] = deviceIDs
+			}
+		}
+		outdated := func(targetUserID string, keyType fclient.CrossSigningKeyPurpose) bool {
 			_, ok := dbLoaded[targetUserID][keyType]
 			_, suppliedByFederation := federationKeys[targetUserID][keyType]
 			_, refreshed := refreshedDeviceLists[targetUserID]
 			return ok && refreshed && !suppliedByFederation
-		}, func(targetUserID string, keyType fclient.CrossSigningKeyPurpose) bool {
-			_, ok := dbLoaded[targetUserID][keyType]
-			_, suppliedByFederation := federationKeys[targetUserID][keyType]
-			_, refreshed := refreshedDeviceLists[targetUserID]
-			return ok && refreshed && !suppliedByFederation
-		})
+		}
+		a.crossSigningKeysFromDatabase(ctx, &refreshedReq, res, outdated, outdated)
 	}
 
 	// Finally, append signatures that we know about

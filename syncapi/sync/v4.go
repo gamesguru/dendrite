@@ -699,9 +699,10 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			}
 		}
 
-		// Retire acknowledged positions older than this token. Newer positions
-		// may belong to overlapping responses and must remain valid until the
-		// client advances past them.
+		// Retire acknowledged positions older than this token, and newer ones
+		// that never completed. Newer completed positions may belong to
+		// overlapping responses and must remain valid until the client
+		// advances past them.
 		if cleanupErr := rp.db.DeleteOtherConnectionPositions(ctx, connectionKey, since.ConnectionPosition); cleanupErr != nil {
 			logrus.WithError(cleanupErr).WithFields(logrus.Fields{
 				"connection_key": connectionKey,
@@ -1425,6 +1426,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				JSON: spec.InternalServerError{},
 			}
 		}
+		roomSnapshot := newResyncMemoSnapshot(snapshot)
 		var succeeded bool
 		iterationCleanups = append(iterationCleanups, func() {
 			if succeeded {
@@ -1518,7 +1520,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			if previous := connState.PreviousRoomConfigs[roomID]; previous != nil {
 				requiredStateExpanded = rp.requiredStateChanged(ctx, config.RequiredState, previous.RequiredStateID)
 			}
-			roomData, buildErr := rp.BuildRoomData(ctx, snapshot, roomID, device.UserID, config.TimelineLimit, roomState, currentPos, fromPosPtr, requiredStateConfig, timelineExpanded, requiredStateExpanded)
+			roomData, buildErr := rp.BuildRoomData(ctx, roomSnapshot, roomID, device.UserID, config.TimelineLimit, roomState, currentPos, fromPosPtr, requiredStateConfig, timelineExpanded, requiredStateExpanded)
 			if buildErr != nil {
 				if ctx.Err() != nil {
 					break populate
@@ -2356,6 +2358,7 @@ func (rp *RequestPool) buildInterruptResponse(
 					"num_rooms":     len(roomsInLists),
 					"response_type": responseType,
 				}).Debug("[V4_SYNC] Populating room data for interrupt response")
+				roomSnapshot := newResyncMemoSnapshot(snapshot)
 
 				for roomID, config := range roomsInLists {
 					if ctx.Err() != nil {
@@ -2384,7 +2387,7 @@ func (rp *RequestPool) buildInterruptResponse(
 						fromPosPtr = &since.StreamToken
 					}
 
-					roomData, buildErr := rp.BuildRoomData(ctx, snapshot, roomID, device.UserID, config.TimelineLimit, roomState, since.StreamToken, fromPosPtr, requiredStateConfig, false, false)
+					roomData, buildErr := rp.BuildRoomData(ctx, roomSnapshot, roomID, device.UserID, config.TimelineLimit, roomState, since.StreamToken, fromPosPtr, requiredStateConfig, false, false)
 					if buildErr != nil {
 						if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
 							return

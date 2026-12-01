@@ -1374,9 +1374,10 @@ func (d *Database) GetConnectionStreamsByPosition(ctx context.Context, connectio
 	return streams, err
 }
 
-// DeleteOtherConnectionPositions removes older positions and list windows for a
-// connection, preserving the acknowledged position and newer in-flight responses.
-// The cleanup runs in one transaction, and database errors propagate.
+// DeleteOtherConnectionPositions removes positions and list windows for a
+// connection older than keepPosition, and newer positions that never completed.
+// Newer completed positions are kept. The cleanup runs in one transaction,
+// and database errors propagate.
 func (d *Database) DeleteOtherConnectionPositions(ctx context.Context, connectionKey int64, keepPosition int64) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if err := d.SlidingSync.DeleteOtherConnectionPositions(ctx, txn, connectionKey, keepPosition); err != nil {

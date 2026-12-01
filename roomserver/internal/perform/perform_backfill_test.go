@@ -912,7 +912,7 @@ func TestBackfillRechecksAuthorizationAfterSignatureRecheckPasses(t *testing.T) 
 		create.EventID(): create, powerLevels.EventID(): powerLevels,
 		joinRules.EventID(): joinRules, join.EventID(): join,
 	}
-	provideEvents := func(_ gomatrixserverlib.RoomVersion, eventIDs []string) ([]gomatrixserverlib.PDU, error) {
+	provideEvents := func(_ gomatrixserverlib.RoomVersion, eventIDs []string) ([]gomatrixserverlib.PDU, error) { //nolint:unparam // must match EventProvider
 		provided := make([]gomatrixserverlib.PDU, 0, len(eventIDs))
 		for _, eventID := range eventIDs {
 			if ev, ok := authEvents[eventID]; ok {
@@ -932,27 +932,40 @@ func TestBackfillRechecksAuthorizationAfterSignatureRecheckPasses(t *testing.T) 
 		return senderID.ToUserID(), nil
 	}
 
-	// RequestBackfill's initial signature check failed, but the subsequent
-	// signature recheck passed. The auth chain itself is valid; authorization
-	// against the event's before-state must still reject the redaction.
+	// The auth chain itself is valid; authorization against the event's
+	// before-state must still reject the event.
 	require.NoError(t, gomatrixserverlib.VerifyEventAuthChain(t.Context(), redaction, provideEvents, userIDForSender))
-	failedSignatures := map[string]struct{}{}
-	_, signatureFailed := failedSignatures[redaction.EventID()]
-	stateAssignments := make(map[string][]string)
-	unvalidatedRedactions := make(map[string]struct{})
-	stateCache := map[string][]string{redaction.EventID(): {create.EventID(), powerLevels.EventID()}}
-	if !signatureFailed {
-		if err = verifyBackfillEventAuthorization(t.Context(), redaction, provideEvents, stateProvider, userIDForSender, func() {
-			delete(stateCache, redaction.EventID())
-		}); err == nil {
-			stateAssignments[redaction.EventID()] = []string{create.EventID()}
-		} else {
-			markUnvalidatedBackfillRedaction(redaction, unvalidatedRedactions)
-		}
+	message, err := verImpl.NewEventFromTrustedJSON([]byte(fmt.Sprintf(
+		`{"type":"m.room.message","room_id":"!r:test","sender":"@a:test","content":{},`+
+			`"origin_server_ts":6,"depth":6,"prev_events":[%q],"auth_events":[%q,%q,%q]}`,
+		joinRules.EventID(), create.EventID(), powerLevels.EventID(), join.EventID(),
+	)), false)
+	require.NoError(t, err)
+
+	require.NoError(t, gomatrixserverlib.VerifyEventAuthChain(t.Context(), message, provideEvents, userIDForSender))
+
+	check := func(ev gomatrixserverlib.PDU, failedSignatures map[string]struct{}) (usable, included, forgotCache bool) {
+		excluded := make(map[string]struct{})
+		usable = checkBackfillEvent(t.Context(), ev, failedSignatures, excluded, provideEvents, stateProvider,
+			userIDForSender, func() { forgotCache = true })
+		return usable, includeBackfillEventInResponse(ev, excluded), forgotCache
 	}
 
-	require.ErrorContains(t, err, "not in room", "the leave in the before-state must reject the event")
-	require.NotContains(t, stateAssignments, redaction.EventID(), "an unauthorized redaction cannot receive before-state")
-	require.Contains(t, unvalidatedRedactions, redaction.EventID(), "the unauthorized redaction is withheld from sync")
-	require.NotContains(t, stateCache, redaction.EventID(), "child state recovery must not reuse before-state cached for an unauthorized event")
+	// RequestBackfill's initial signature check failed, but the subsequent
+	// signature recheck passed, so authorization runs here and rejects.
+	for _, ev := range []gomatrixserverlib.PDU{redaction, message} {
+		usable, included, forgotCache := check(ev, map[string]struct{}{})
+		require.False(t, usable, "the leave in the before-state must reject the event")
+		require.False(t, included, "an unauthorized event must not be returned")
+		require.True(t, forgotCache, "child state recovery must not reuse before-state cached for an unauthorized event")
+	}
+
+	// A failed signature keeps everything but redactions in the response, so
+	// the backfill cursor can advance.
+	usable, included, _ := check(redaction, map[string]struct{}{redaction.EventID(): {}})
+	require.False(t, usable)
+	require.False(t, included, "the unvalidated redaction is withheld from sync")
+	usable, included, _ = check(message, map[string]struct{}{message.EventID(): {}})
+	require.False(t, usable)
+	require.True(t, included)
 }

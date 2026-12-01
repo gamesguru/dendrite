@@ -145,10 +145,6 @@ type Topology interface {
 	// delivered, non-create state event (not excluded from sync). ok is false when
 	// the room has none. Older state events sit below this position.
 	SelectLiveStartPosition(ctx context.Context, txn *sql.Tx, roomID string) (pos types.StreamPosition, ok bool, err error)
-	// HasExcludedEventsAfterTopologyPosition reports whether an event excluded
-	// from sync has a greater topological position. Such events are reachable
-	// only through /messages.
-	HasExcludedEventsAfterTopologyPosition(ctx context.Context, txn *sql.Tx, roomID string, position types.StreamPosition) (bool, error)
 	// LastExcludedEventAfterTopologyPosition returns the newest event excluded
 	// from sync after position and at or before through in the room's topology.
 	LastExcludedEventAfterTopologyPosition(ctx context.Context, txn *sql.Tx, roomID string, position, through types.TopologyToken) (types.TopologyToken, bool, error)
@@ -315,8 +311,9 @@ type Memberships interface {
 	// uninterrupted joined interval, or sql.ErrNoRows when it is unknown.
 	LatestJoinStreamPosition(ctx context.Context, txn *sql.Tx, roomID, userID string) (types.StreamPosition, error)
 	// InsertMissingResyncMembershipHistory seeds state first learned during a
-	// partial-state resync at the joining user's stream position. Existing event
-	// history is left untouched.
+	// partial-state resync at streamPos, for which the caller passes the earliest
+	// start of a current joined interval among the room's joined local users.
+	// Existing event history is left untouched.
 	InsertMissingResyncMembershipHistory(ctx context.Context, txn *sql.Tx, events []*rstypes.HeaderedEvent, streamPos types.StreamPosition) error
 	SelectMembershipCount(ctx context.Context, txn *sql.Tx, roomID, membership string, pos types.StreamPosition) (count int, err error)
 	SelectMembershipForUser(ctx context.Context, txn *sql.Tx, roomID, userID string, pos int64) (membership string, topologicalPos int64, err error)

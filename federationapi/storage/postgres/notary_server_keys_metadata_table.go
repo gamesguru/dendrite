@@ -14,6 +14,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	"codefloe.com/pat-s/zendrite/federationapi/storage/postgres/deltas"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/tables"
 	"codefloe.com/pat-s/zendrite/internal"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
@@ -74,10 +75,11 @@ const selectAllServerKeysJSONSQL = `
 	WHERE server_name = $1
 `
 
-// JOINs with the metadata table.
-const deleteUnusedServerKeysJSONSQL = `
-	DELETE FROM federationsender_notary_server_keys_json WHERE federationsender_notary_server_keys_json.notary_id NOT IN (
-		SELECT DISTINCT notary_id FROM federationsender_notary_server_keys_metadata
+// Delete a stored response which the metadata table no longer selects.
+const deleteUnreferencedServerKeysJSONSQL = `
+	DELETE FROM federationsender_notary_server_keys_json
+	WHERE server_name = $1 AND response_json = $2 AND notary_id NOT IN (
+		SELECT notary_id FROM federationsender_notary_server_keys_metadata
 	)
 `
 
@@ -93,6 +95,7 @@ const markKeyEventBackedSQL = `
 INSERT INTO federationsender_notary_server_keys_retention (server_name, key_id, expired_ts, corroborated, event_backed)
 VALUES ($1, $2, 0, FALSE, TRUE)
 ON CONFLICT (server_name, key_id) DO UPDATE SET event_backed = TRUE
+WHERE federationsender_notary_server_keys_retention.event_backed = FALSE
 `
 
 const evictRetiredMetadataSQL = `
@@ -118,7 +121,7 @@ type notaryServerKeysMetadataStatements struct {
 	selectNotaryKeyResponsesWithKeyIDsStmt *sql.Stmt
 	selectAllNotaryKeyResponsesStmt        *sql.Stmt
 	selectNotaryKeyMetadataStmt            *sql.Stmt
-	deleteUnusedServerKeysJSONStmt         *sql.Stmt
+	deleteUnreferencedJSONStmt             *sql.Stmt
 	upsertKeyRetentionStmt                 *sql.Stmt
 	markKeyEventBackedStmt                 *sql.Stmt
 	evictRetiredMetadataStmt               *sql.Stmt
@@ -133,9 +136,12 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 	if err != nil {
 		return
 	}
-	// Existing databases predate event-backed retention; add the column once.
-	if _, err = db.Exec(`ALTER TABLE federationsender_notary_server_keys_retention
-		ADD COLUMN IF NOT EXISTS event_backed BOOLEAN NOT NULL DEFAULT FALSE`); err != nil {
+	m := sqlutil.NewMigrator(db)
+	m.AddMigrations(sqlutil.Migration{
+		Version: "federationapi: add event_backed to notary key retention",
+		Up:      deltas.UpAddEventBacked,
+	})
+	if err = m.Up(context.Background()); err != nil {
 		return
 	}
 
@@ -145,7 +151,7 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 		{&s.selectNotaryKeyResponsesWithKeyIDsStmt, selectNotaryKeyResponsesWithKeyIDsSQL},
 		{&s.selectAllNotaryKeyResponsesStmt, selectAllServerKeysJSONSQL},
 		{&s.selectNotaryKeyMetadataStmt, selectNotaryKeyMetadataSQL},
-		{&s.deleteUnusedServerKeysJSONStmt, deleteUnusedServerKeysJSONSQL},
+		{&s.deleteUnreferencedJSONStmt, deleteUnreferencedServerKeysJSONSQL},
 		{&s.upsertKeyRetentionStmt, upsertKeyRetentionSQL},
 		{&s.markKeyEventBackedStmt, markKeyEventBackedSQL},
 		{&s.evictRetiredMetadataStmt, evictRetiredMetadataSQL},
@@ -204,8 +210,9 @@ func (s *notaryServerKeysMetadataStatements) UpsertKey(
 		// the existing valid_until is valid longer, so use that.
 		return existingNotaryID, nil
 	}
-	// Rebind the key ID to the newer response. The caller has already rejected
-	// responses whose key material differs from the stored one.
+	// Rebind the key ID to the newer response. This applies even if the key
+	// material differs: MSC4499 selects by greatest valid_until_ts, not arrival
+	// order, and superseded bodies stay available through history.
 	upsertStmt := txn.Stmt(s.upsertServerKeysStmt)
 	defer upsertStmt.Close()
 	_, err := upsertStmt.ExecContext(ctx, notaryID, serverName, keyID)
@@ -276,9 +283,11 @@ func (s *notaryServerKeysMetadataStatements) SelectAllKeys(ctx context.Context, 
 	return results, rows.Err()
 }
 
-func (s *notaryServerKeysMetadataStatements) DeleteOldJSONResponses(ctx context.Context, txn *sql.Tx) error {
-	deleteStmt := txn.Stmt(s.deleteUnusedServerKeysJSONStmt)
-	defer deleteStmt.Close()
-	_, err := deleteStmt.ExecContext(ctx)
+func (s *notaryServerKeysMetadataStatements) DeleteUnreferencedJSONResponse(
+	ctx context.Context, txn *sql.Tx, serverName spec.ServerName, responseJSON []byte,
+) error {
+	stmt := txn.Stmt(s.deleteUnreferencedJSONStmt)
+	defer internal.CloseAndLogIfError(ctx, stmt, "DeleteUnreferencedJSONResponse: failed to close statement")
+	_, err := stmt.ExecContext(ctx, string(serverName), string(responseJSON))
 	return err
 }

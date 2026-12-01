@@ -449,9 +449,9 @@ func (r *Queryer) dbPoolStats() (sql.DBStats, bool) {
 }
 
 // logDBPoolOnSlowLookup reports the pool counters when a roomserver lookup is
-// slow. WaitCount and WaitDuration are cumulative, so the per-call deltas are
-// what show whether this request waited for a connection.
-func (r *Queryer) logDBPoolOnSlowLookup(stage string, started time.Time, before sql.DBStats, haveBefore bool) {
+// slow. WaitCount and WaitDuration are cumulative and pool-wide, so the deltas
+// show contention during this call, including waits by other requests.
+func (r *Queryer) logDBPoolOnSlowLookup(ctx context.Context, stage string, started time.Time, before sql.DBStats, haveBefore bool) {
 	elapsed := time.Since(started)
 	if elapsed <= time.Second {
 		return
@@ -472,7 +472,7 @@ func (r *Queryer) logDBPoolOnSlowLookup(stage string, started time.Time, before 
 			fields["wait_ms_delta"] = (after.WaitDuration - before.WaitDuration).Milliseconds()
 		}
 	}
-	logrus.WithFields(fields).Warn("Slow roomserver database lookup")
+	util.GetLogger(ctx).WithFields(fields).Warn("Slow roomserver database lookup")
 }
 
 // QueryMembershipAtEvent returns the known memberships at a given event.
@@ -492,7 +492,7 @@ func (r *Queryer) QueryMembershipAtEvent(
 	// optimisation is unsupported, so no slow branch escapes the counters.
 	beforeStats, haveBeforeStats := r.dbPoolStats()
 	lookupStarted := time.Now()
-	defer r.logDBPoolOnSlowLookup("membership_at_event", lookupStarted, beforeStats, haveBeforeStats)
+	defer r.logDBPoolOnSlowLookup(ctx, "membership_at_event", lookupStarted, beforeStats, haveBeforeStats)
 
 	info, err := r.DB.RoomInfo(ctx, roomID.String())
 	if err != nil {
@@ -1099,77 +1099,10 @@ func (r *Queryer) QueryCurrentState(ctx context.Context, req *api.QueryCurrentSt
 	if roomInfo.IsStub() {
 		return nil
 	}
-	typeNames := make([]string, 0, len(exact))
-	stateKeys := make([]string, 0, len(exact))
-	for _, tuple := range exact {
-		typeNames = append(typeNames, tuple.EventType)
-		stateKeys = append(stateKeys, tuple.StateKey)
-	}
-	typeNIDs, err := r.DB.EventTypeNIDs(ctx, typeNames)
+	resolver := state.NewStateResolution(r.DB, roomInfo, r)
+	entries, err := resolver.LoadStateAtSnapshotForStringTuples(ctx, roomInfo.StateSnapshotNID(), exact)
 	if err != nil {
 		return err
-	}
-	stateKeyNIDs, err := r.DB.EventStateKeyNIDs(ctx, stateKeys)
-	if err != nil {
-		return err
-	}
-	numeric := make([]types.StateKeyTuple, 0, len(exact))
-	tupleByNID := make(map[types.StateKeyTuple]gomatrixserverlib.StateKeyTuple, len(exact))
-	for _, tuple := range exact {
-		typeNID, hasType := typeNIDs[tuple.EventType]
-		stateKeyNID, hasKey := stateKeyNIDs[tuple.StateKey]
-		if !hasType || !hasKey {
-			continue
-		}
-		key := types.StateKeyTuple{EventTypeNID: typeNID, EventStateKeyNID: stateKeyNID}
-		numeric = append(numeric, key)
-		tupleByNID[key] = tuple
-	}
-	if len(numeric) == 0 {
-		return nil
-	}
-	entries, supported, err := r.DB.StateHAMTEntriesForTuples(ctx, roomInfo.StateSnapshotNID(), numeric)
-	if err != nil {
-		return err
-	}
-	if !supported {
-		// Older snapshots have no persisted HAMT. Fetch only matching entries
-		// from their legacy state blocks, preserving the block precedence used
-		// by a full state load.
-		blockLists, blockErr := r.DB.StateBlockNIDs(ctx, []types.StateSnapshotNID{roomInfo.StateSnapshotNID()})
-		if blockErr != nil {
-			return blockErr
-		}
-		if len(blockLists) == 0 {
-			return nil
-		}
-		blockIDs := blockLists[0].StateBlockNIDs
-		selected, selectErr := r.DB.StateEntriesForTuples(ctx, blockIDs, numeric)
-		if selectErr != nil {
-			return selectErr
-		}
-		byBlock := make(map[types.StateBlockNID][]types.StateEntry, len(selected))
-		for _, block := range selected {
-			byBlock[block.StateBlockNID] = block.StateEntries
-		}
-		for _, blockID := range blockIDs {
-			entries = append(entries, byBlock[blockID]...)
-		}
-		sort.SliceStable(entries, func(i, j int) bool {
-			return entries[i].StateKeyTuple.LessThan(entries[j].StateKeyTuple)
-		})
-		if len(entries) > 1 {
-			unique := entries[:0]
-			for i := 0; i < len(entries); {
-				j := i + 1
-				for j < len(entries) && entries[i].StateKeyTuple == entries[j].StateKeyTuple {
-					j++
-				}
-				unique = append(unique, entries[j-1])
-				i = j
-			}
-			entries = unique
-		}
 	}
 	eventNIDs := make([]types.EventNID, 0, len(entries))
 	for _, entry := range entries {
@@ -1179,16 +1112,12 @@ func (r *Queryer) QueryCurrentState(ctx context.Context, req *api.QueryCurrentSt
 	if err != nil {
 		return err
 	}
-	byNID := make(map[types.EventNID]*types.HeaderedEvent, len(events))
 	for _, event := range events {
-		byNID[event.EventNID] = &types.HeaderedEvent{PDU: event.PDU}
-	}
-	for _, entry := range entries {
-		if tuple, ok := tupleByNID[entry.StateKeyTuple]; ok {
-			if event := byNID[entry.EventNID]; event != nil {
-				res.StateEvents[tuple] = event
-			}
+		if event.StateKey() == nil {
+			continue
 		}
+		tuple := gomatrixserverlib.StateKeyTuple{EventType: event.Type(), StateKey: *event.StateKey()}
+		res.StateEvents[tuple] = &types.HeaderedEvent{PDU: event.PDU}
 	}
 	return nil
 }

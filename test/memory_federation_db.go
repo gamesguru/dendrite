@@ -449,7 +449,7 @@ func (d *InMemoryFederationDatabase) GetAllJoinedHosts(ctx context.Context) ([]s
 	return nil, nil
 }
 
-func (d *InMemoryFederationDatabase) GetRoomsWithJoinedHosts(ctx context.Context) ([]string, error) {
+func (d *InMemoryFederationDatabase) GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error) {
 	return nil, nil
 }
 

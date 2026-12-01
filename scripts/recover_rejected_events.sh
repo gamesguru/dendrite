@@ -101,7 +101,8 @@ latest_events_after() {
 	kept=$(query "SELECT e.event_id FROM roomserver_rooms r
 	       JOIN roomserver_events e ON e.event_nid = ANY(r.latest_event_nids)
 	       WHERE r.room_id = '$ROOM' AND NOT EXISTS
-	         (SELECT 1 FROM roomserver_previous_events p WHERE p.previous_event_id = e.event_id);")
+	         (SELECT 1 FROM roomserver_previous_events p WHERE p.previous_event_id = e.event_id);") ||
+		die "could not read the latest events for the expected frontier"
 	printf '%s\n%s\n' "$1" "$kept" | sed '/^$/d' | LC_ALL=C sort -u
 }
 
@@ -206,15 +207,21 @@ baseline)
 export)
 	[[ ! -e $WORKDIR/events.tsv ]] || die "$WORKDIR/events.tsv exists; not overwriting it"
 	rows=$(query "\\pset fieldsep '\\t'
-	  SELECT e.event_id, j.event_json
-	  FROM roomserver_events e
-	  JOIN roomserver_rooms r USING (room_nid)
-	  JOIN roomserver_event_json j USING (event_nid)
-	  WHERE r.room_id = '$ROOM' AND e.is_rejected AND NOT e.sent_to_output
-	    AND e.depth BETWEEN $MIN_DEPTH AND $MAX_DEPTH
-	    AND j.event_json::jsonb->>'sender' = '$SENDER'
-	    AND j.event_json::jsonb->>'type' = 'm.room.message'
-	  ORDER BY e.depth, e.event_id;")
+	  -- Narrow the rows before any JSON cast: event JSON elsewhere can hold
+	  -- escapes that jsonb rejects.
+	  WITH candidates AS MATERIALIZED (
+	    SELECT e.event_id, e.depth, j.event_json
+	    FROM roomserver_events e
+	    JOIN roomserver_rooms r USING (room_nid)
+	    JOIN roomserver_event_types t USING (event_type_nid)
+	    JOIN roomserver_event_json j USING (event_nid)
+	    WHERE r.room_id = '$ROOM' AND e.is_rejected AND NOT e.sent_to_output
+	      AND e.depth BETWEEN $MIN_DEPTH AND $MAX_DEPTH
+	      AND t.event_type = 'm.room.message')
+	  SELECT event_id, event_json
+	  FROM candidates
+	  WHERE event_json::jsonb->>'sender' = '$SENDER'
+	  ORDER BY depth, event_id;")
 	matches_reviewed_ids "$(cut -f1 <<<"$rows")" ||
 		die "the query did not return exactly the ${#EXPECTED_IDS[@]} reviewed events"
 	printf '%s\n' "$rows" >"$WORKDIR/events.tsv"

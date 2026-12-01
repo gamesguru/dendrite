@@ -29,8 +29,10 @@
 
 BEGIN ISOLATION LEVEL READ COMMITTED;
 
--- Keep sync writers out while the candidate set and the UPDATE run, so a
--- create cannot be stored between the two steps and missed.
+-- Keep sync writers out so a create cannot be stored between the candidate
+-- query and the UPDATE and be missed. The lock is held until COMMIT or
+-- ROLLBACK, so sync writes wait for the whole review: use a quiet window.
+SET LOCAL lock_timeout = '10s';
 LOCK TABLE syncapi_output_room_events IN SHARE ROW EXCLUSIVE MODE;
 
 CREATE TEMP TABLE zz_first_event ON COMMIT DROP AS

@@ -106,11 +106,11 @@ func (d *Database) GetAllJoinedHosts(
 	return d.FederationJoinedHosts.SelectAllJoinedHosts(ctx)
 }
 
-// GetRoomsWithJoinedHosts returns rooms which currently have at least one
-// joined host. It is used by the MSC4521 catch-up worker to revisit rooms after
+// GetRoomsWithJoinedHosts returns, in room ID order, up to limit rooms after
+// afterRoomID which currently have at least one joined host. It is used by the MSC4521 catch-up worker to revisit rooms after
 // missed events or a process pause.
-func (d *Database) GetRoomsWithJoinedHosts(ctx context.Context) ([]string, error) {
-	return d.FederationJoinedHosts.SelectRoomsWithJoinedHosts(ctx)
+func (d *Database) GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error) {
+	return d.FederationJoinedHosts.SelectRoomsWithJoinedHosts(ctx, afterRoomID, limit)
 }
 
 func (d *Database) GetJoinedHostsForRooms(
@@ -382,10 +382,64 @@ func (d *Database) UpdateNotaryKeys(
 			return err
 		}
 
-		// Keep superseded responses: MSC4499 requires historical notary
-		// queries and trial verification to see every retained body.
-		return nil
+		return d.pruneNotaryResponses(ctx, txn, serverName)
 	})
+}
+
+// pruneNotaryResponses bounds payload retention. Origins commonly sign a new
+// valid_until_ts on every request, so keeping every payload grows without
+// limit. MSC4499 requires historical notary queries and trial verification to
+// see every retained body, for which two anchor payloads per body suffice: the
+// one with the greatest valid_until_ts listing it in verify_keys, and the one
+// with the greatest expired_ts listing it in old_verify_keys. Payloads which
+// are neither an anchor nor selected for ordinary queries are deleted.
+func (d *Database) pruneNotaryResponses(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) error {
+	all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
+	if err != nil {
+		return err
+	}
+	type body struct {
+		keyID   gomatrixserverlib.KeyID
+		key     string
+		retired bool
+	}
+	type anchor struct {
+		ts      spec.Timestamp
+		digest  string
+		payload int
+	}
+	anchors := make(map[body]anchor)
+	for i, sk := range all {
+		digest, err := canonicalPayloadDigest(sk)
+		if err != nil {
+			return err
+		}
+		consider := func(b body, ts spec.Timestamp) {
+			best, ok := anchors[b]
+			if !ok || ts > best.ts || (ts == best.ts && digest < best.digest) {
+				anchors[b] = anchor{ts: ts, digest: digest, payload: i}
+			}
+		}
+		for keyID, key := range sk.VerifyKeys {
+			consider(body{keyID: keyID, key: string(key.Key)}, sk.ValidUntilTS)
+		}
+		for keyID, key := range sk.OldVerifyKeys {
+			consider(body{keyID: keyID, key: string(key.Key), retired: true}, key.ExpiredTS)
+		}
+	}
+	keep := make(map[int]bool, len(anchors))
+	for _, a := range anchors {
+		keep[a.payload] = true
+	}
+	for i, sk := range all {
+		if keep[i] {
+			continue
+		}
+		if err := d.NotaryServerKeysMetadata.DeleteUnreferencedJSONResponse(ctx, txn, serverName, sk.Raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *Database) GetNotaryKeys(

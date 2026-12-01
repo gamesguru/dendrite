@@ -73,11 +73,11 @@ func NewDatabase(ctx context.Context, conMan *sqlutil.Connections, dbProperties 
 	if err != nil {
 		return nil, err
 	}
-	notaryKeysMetadata, err := NewSQLiteNotaryServerKeysMetadataTable(d.db)
+	notaryKeysMetadata, err := NewSQLiteNotaryServerKeysMetadataTable(d.db) //nolint:contextcheck
 	if err != nil {
 		return nil, err
 	}
-	serverSigningKeys, err := NewSQLiteServerSigningKeysTable(d.db)
+	serverSigningKeys, err := NewSQLiteServerSigningKeysTable(d.db) //nolint:contextcheck
 	if err != nil {
 		return nil, err
 	}

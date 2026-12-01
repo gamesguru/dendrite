@@ -84,18 +84,25 @@ $func$;
 CREATE TEMP TABLE zz_room_create_delivery_scan ON COMMIT DROP AS
 WITH create_room_ids AS (
     SELECT
-        e.event_id,
-        CASE WHEN (pg_temp.zz_safe_jsonb(j.event_json) -> 'content' ->> 'room_version') ~ '^[0-9]+$'
-            AND (pg_temp.zz_safe_jsonb(j.event_json) -> 'content' ->> 'room_version')::int >= 12 THEN
-            '!' || substring(e.event_id FROM 2)
+        c.event_id,
+        -- At most 9 digits, so the cast cannot overflow.
+        CASE WHEN (c.doc -> 'content' ->> 'room_version') ~ '^[0-9]{1,9}$'
+            AND (c.doc -> 'content' ->> 'room_version')::int >= 12 THEN
+            '!' || substring(c.event_id FROM 2)
         ELSE
-            pg_temp.zz_safe_jsonb(j.event_json) ->> 'room_id'
+            c.doc ->> 'room_id'
         END AS room_id
-    FROM
-        roomserver_events e
-        JOIN roomserver_event_types et ON et.event_type_nid = e.event_type_nid
-            AND et.event_type = 'm.room.create'
-        JOIN roomserver_event_json j USING (event_nid)
+    FROM (
+        SELECT
+            e.event_id,
+            pg_temp.zz_safe_jsonb(j.event_json) AS doc
+        FROM
+            roomserver_events e
+            JOIN roomserver_event_types et ON et.event_type_nid = e.event_type_nid
+                AND et.event_type = 'm.room.create'
+            JOIN roomserver_event_json j USING (event_nid)
+        -- OFFSET 0 stops the planner repeating the parse for each reference.
+        OFFSET 0) c
 ),
 room_ids AS (
     SELECT
@@ -280,10 +287,19 @@ sync_state_roll AS (
             AND membership = 'join') AS joined_member_rows,
         count(*) FILTER (WHERE type = 'm.room.member'
             AND membership = 'join'
-            AND coalesce(pg_temp.zz_safe_jsonb(headered_event_json) -> 'content' ->> 'displayname', '') <> '') AS joined_members_with_displayname,
+            AND displayname <> '') AS joined_members_with_displayname,
             count(*) FILTER (WHERE type = 'm.room.member'
                 AND membership = 'join'
-                AND coalesce(pg_temp.zz_safe_jsonb(headered_event_json) -> 'content' ->> 'displayname', '') = '') AS joined_members_without_displayname FROM syncapi_current_room_state
+                AND displayname = '') AS joined_members_without_displayname FROM (
+                SELECT
+                    room_id, type, state_key, membership,
+                    CASE WHEN type = 'm.room.member'
+                        AND membership = 'join' THEN
+                        coalesce(pg_temp.zz_safe_jsonb(headered_event_json) -> 'content' ->> 'displayname', '')
+                    END AS displayname
+                FROM
+                    syncapi_current_room_state
+                OFFSET 0) parsed
             GROUP BY
                 room_id
 )

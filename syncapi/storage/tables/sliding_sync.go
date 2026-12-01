@@ -158,7 +158,8 @@ type SlidingSync interface {
 	// Returns map[roomID]map[stream]*SlidingSyncConnectionStream
 	SelectConnectionStreamsByPosition(ctx context.Context, txn *sql.Tx, connectionPosition int64) (map[string]map[string]*SlidingSyncConnectionStream, error)
 
-	// DeleteOtherConnectionPositions removes all positions for a connection except the specified one
+	// DeleteOtherConnectionPositions removes positions older than keepPosition, and
+	// newer positions that never completed.
 	// This is called when a client uses a position token, to clean up old state (like Synapse does)
 	DeleteOtherConnectionPositions(ctx context.Context, txn *sql.Tx, connectionKey int64, keepPosition int64) error
 

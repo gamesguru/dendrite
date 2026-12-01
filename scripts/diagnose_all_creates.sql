@@ -15,14 +15,15 @@
 --                      /messages at the end of history (normally renders first)
 --   stream_late        create visible to sync but stored after the room's first
 --                      stream event (the reposition script targets this)
---   topo_late          create's topological position is not the room minimum
+--   not_first_visible  a visible event is topologically before the create
+--   topo_late          create's topological position is not the room minimum,
+--                      with no visible event before it
 --   window_mismatch    create is visible AND hidden events sit above it in
 --                      topology. The create is in the live /sync window while
 --                      the hidden history is paginated in above it, so clients
 --                      bury the create and drop the "created the room" tile.
 --                      No stream reposition fixes this shape.
---   not_first_visible  a visible event is topologically before the create
---   clean              none of the above
+--   clean             none of the above
 \pset pager off
 \set ON_ERROR_STOP on
 BEGIN;
@@ -124,12 +125,12 @@ flags AS (
             'hidden_backfill'
         WHEN f.create_id > f.first_id THEN
             'stream_late'
+        WHEN f.has_visible_before THEN
+            'not_first_visible'
         WHEN f.create_topo > f.min_topo THEN
             'topo_late'
         WHEN f.has_hidden_after THEN
             'window_mismatch'
-        WHEN f.has_visible_before THEN
-            'not_first_visible'
         ELSE
             'clean'
         END AS class

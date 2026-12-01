@@ -3,10 +3,12 @@ package sync
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
@@ -145,4 +147,53 @@ func TestRequestPool_updatePresence(t *testing.T) {
 			time.Sleep(tt.args.sleep)
 		})
 	}
+}
+
+// blockingPublisher holds its first publish until released and records the
+// order in which publishes complete.
+type blockingPublisher struct {
+	entered, release chan struct{}
+	calls            atomic.Int32
+	mu               sync.Mutex
+	published        []types.Presence
+}
+
+func (p *blockingPublisher) SendPresence(_ string, presence types.Presence, _ *string) error {
+	// Only the first call blocks, so the publisher itself does not queue others.
+	if p.calls.Add(1) == 1 {
+		close(p.entered)
+		<-p.release
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.published = append(p.published, presence)
+	return nil
+}
+
+func TestRequestPool_updatePresenceSlowOlderUpdateDoesNotOverwriteNewer(t *testing.T) {
+	publisher := &blockingPublisher{entered: make(chan struct{}), release: make(chan struct{})}
+	rp := &RequestPool{
+		ctx:      t.Context(),
+		presence: &sync.Map{},
+		producer: publisher,
+		consumer: &dummyConsumer{},
+		cfg:      &config.SyncAPI{Matrix: &config.Global{Presence: config.PresenceOptions{EnableOutbound: true}}},
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rp.updatePresenceExplicit(dummyDB{}, "online", "@ordering:test")
+	}()
+	<-publisher.entered
+	go func() {
+		defer wg.Done()
+		rp.updatePresenceExplicit(dummyDB{}, "unavailable", "@ordering:test")
+	}()
+	// Give the newer update the chance to overtake the blocked one.
+	time.Sleep(50 * time.Millisecond)
+	close(publisher.release)
+	wg.Wait()
+
+	require.Equal(t, []types.Presence{types.PresenceOnline, types.PresenceUnavailable}, publisher.published)
 }

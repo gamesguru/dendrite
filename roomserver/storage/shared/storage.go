@@ -102,22 +102,14 @@ func (d *Database) GetMembershipForHistoryVisibility(
 	// Read each event's state from its HAMT. Snapshots that predate HAMT
 	// persistence are read from their state blocks instead; a HAMT-only
 	// snapshot has no blocks, so the two sets cannot be swapped wholesale.
-	if result, ok, err := d.membershipFromHAMT(ctx, userNID, roomInfo, eventIDs); err != nil {
-		var missingEventErr types.MissingEventError
-		if !errors.As(err, &missingEventErr) {
-			return nil, err
-		}
-	} else if ok {
-		return result, nil
-	}
-	return d.StateSnapshotTable.BulkSelectMembershipForHistoryVisibility(ctx, nil, userNID, roomInfo, eventIDs...)
+	return d.membershipFromHAMT(ctx, userNID, roomInfo, eventIDs)
 }
 
 func (d *Database) membershipFromHAMT(
 	ctx context.Context, userNID types.EventStateKeyNID, roomInfo *types.RoomInfo, eventIDs []string,
-) (map[string]*types.HeaderedEvent, bool, error) {
+) (map[string]*types.HeaderedEvent, error) {
 	if len(eventIDs) == 0 {
-		return map[string]*types.HeaderedEvent{}, true, nil
+		return map[string]*types.HeaderedEvent{}, nil
 	}
 	// An event without state has no membership event at it, which the caller
 	// treats as a leave.
@@ -193,7 +185,7 @@ func (d *Database) membershipFromHAMT(
 		return nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	eventNIDList := make([]types.EventNID, 0, len(membershipNIDs))
 	for _, nid := range membershipNIDs {
@@ -201,7 +193,7 @@ func (d *Database) membershipFromHAMT(
 	}
 	events, err := d.Events(ctx, roomInfo.RoomVersion, eventNIDList)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	byNID := make(map[types.EventNID]*types.HeaderedEvent, len(events))
 	for _, event := range events {
@@ -220,7 +212,7 @@ func (d *Database) membershipFromHAMT(
 	for eventID, event := range blockMemberships {
 		result[eventID] = event
 	}
-	return result, true, nil
+	return result, nil
 }
 
 func (d *EventDatabase) EventTypeNIDs(

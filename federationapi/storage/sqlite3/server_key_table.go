@@ -15,6 +15,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	"codefloe.com/pat-s/zendrite/federationapi/storage/sqlite3/deltas"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 )
 
@@ -65,23 +66,14 @@ const upsertServerSigningKeysSQL = "" +
 	" server_name_and_key_id, valid_until_ts, expired_ts, server_key)" +
 	" VALUES ($1, $2, $3, $4, $5, $6)" +
 	" ON CONFLICT (server_name, server_key_id)" +
-	" DO UPDATE SET valid_until_ts = $4," +
+	// A body which stays retired keeps valid_until_ts at 0.
+	" DO UPDATE SET valid_until_ts = CASE WHEN keydb_server_keys.server_key = excluded.server_key" +
+	" AND keydb_server_keys.expired_ts > 0 THEN 0 ELSE $4 END," +
 	// An expiry belongs to the key material, so new material does not inherit it.
 	" expired_ts = CASE WHEN keydb_server_keys.server_key = excluded.server_key" +
 	" THEN MAX(keydb_server_keys.expired_ts, $5) ELSE $5 END," +
 	" server_key = excluded.server_key" +
 	" WHERE keydb_server_keys.server_key = excluded.server_key OR keydb_server_keys.valid_until_ts <= $4"
-
-// backfillServerKeyBodiesSQL seeds retained bodies from the current key rows.
-// Bodies written by newer builds are already present; DO NOTHING keeps repeated
-// startups idempotent and preserves the oldest retained evidence.
-const backfillServerKeyBodiesSQL = `
-	INSERT INTO keydb_server_key_bodies (server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key)
-	SELECT server_name, server_key_id, server_name_and_key_id, valid_until_ts, expired_ts, server_key
-	FROM keydb_server_keys
-	WHERE 1
-	ON CONFLICT (server_name, server_key_id, server_key) DO NOTHING
-`
 
 const bulkSelectServerKeyBodiesSQL = "" +
 	"SELECT server_name, server_key_id, valid_until_ts, expired_ts, " +
@@ -112,7 +104,12 @@ func NewSQLiteServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatements,
 	if err != nil {
 		return
 	}
-	if _, err = db.Exec(backfillServerKeyBodiesSQL); err != nil {
+	m := sqlutil.NewMigrator(db)
+	m.AddMigrations(sqlutil.Migration{
+		Version: "federationapi: backfill retained server key bodies",
+		Up:      deltas.UpBackfillServerKeyBodies,
+	})
+	if err = m.Up(context.Background()); err != nil {
 		return
 	}
 	return s, sqlutil.StatementList{

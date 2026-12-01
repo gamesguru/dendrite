@@ -178,8 +178,14 @@ jobs:
         with:
           # Optional: pass GITHUB_TOKEN to avoid rate limiting.
           token: ${{ secrets.GITHUB_TOKEN }}
-      - run: go test -json -v ./... 2>&1 | gotestfmt -hide all
+      # pipefail keeps a go test failure from being masked by gotestfmt.
+      # gotestfmt 2.5.0 panics on Go's JSON build-output events, so build
+      # output stays plain text, on stderr, outside the pipe.
+      - run: |
+          set -o pipefail
+          go test -json -v ./... | gotestfmt -hide all
         env:
+          GODEBUG: gotestjsonbuildtext=1
           POSTGRES_HOST: localhost
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -278,8 +284,12 @@ jobs:
           key: ${{ runner.os }}-go-stable-test-race-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-stable-test-race-
-      - run: go test -race -json -v -coverpkg=./... -coverprofile=cover.out $(go list ./... | grep -v /cmd/dendrite*) 2>&1 | gotestfmt -hide all
+      # See the unit test step for pipefail and GODEBUG.
+      - run: |
+          set -o pipefail
+          go test -race -json -v -coverpkg=./... -coverprofile=cover.out $(go list ./... | grep -v /cmd/dendrite*) | gotestfmt -hide all
         env:
+          GODEBUG: gotestjsonbuildtext=1
           POSTGRES_HOST: localhost
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -352,7 +362,7 @@ jobs:
       - name: Checkout Rezzy submodule
         run: git -C dendrite submodule update --init --depth 1 rezzy
 
-      # Run the Complement suite from the fork at a pinned commit.
+      # Run the Complement suite from the head of the fork's MSC4521 branch.
       - name: Checkout complement
         shell: bash
         run: |

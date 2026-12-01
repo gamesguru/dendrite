@@ -293,13 +293,27 @@ func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.Se
 	// A refresh request carries no newer device information, so it does not
 	// supersede a fetch that is already in flight. Discarding that fetch would
 	// start a second one (and, in QueryKeys, a direct /keys/query) for the same
-	// answer. Only a device-list update or a partial-state invalidation does.
+	// answer. Callers which do know of a newer change use InvalidateAndUpdate.
+	return u.markStaleAndNotify(ctx, userID, false)
+}
+
+// InvalidateAndUpdate is ManualUpdate for a caller which has learnt that the
+// user's devices changed, such as by seeing an unknown device. A fetch already
+// in flight may predate that change, so its result is discarded.
+func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
+	return u.markStaleAndNotify(ctx, userID, true)
+}
+
+func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
 	mu := u.mutex(userID)
 	mu.Lock()
+	if supersede {
+		u.bumpUpdateGenerationLocked(userID)
+	}
 	err := u.db.MarkDeviceListStale(ctx, userID, true)
 	mu.Unlock()
 	if err != nil {
-		return fmt.Errorf("ManualUpdate: failed to mark device list for %s as stale: %w", userID, err)
+		return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
 	}
 	u.notifyWorkers(userID)
 	return nil

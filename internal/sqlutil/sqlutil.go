@@ -80,7 +80,7 @@ func Open(dbProperties *config.DatabaseOptions, writer Writer, options ...Connec
 		db.SetConnMaxLifetime(dbProperties.ConnMaxLifetime())
 
 		if !*skipSanityChecks {
-			if dbProperties.MaxOpenConns() == 0 {
+			if dbProperties.MaxOpenConns() <= 0 {
 				logrus.Warnf("WARNING: Configuring 'max_open_conns' to be unlimited is not recommended. This can result in bad performance or deadlocks.")
 			} else if dbProperties.MaxOpenConns() < minRecommendedMaxOpenConns {
 				logger.Warnf("WARNING: max_open_conns is only %d; a shared pool this small can starve sync and history requests. Consider at least 10.", dbProperties.MaxOpenConns())

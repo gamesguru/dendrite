@@ -77,8 +77,9 @@ func DeviceListCatchup(
 			"newly_joined_count":  len(newlyJoinedRooms),
 			"newly_left_count":    len(newlyLeftRooms),
 			"tracked_users_count": len(changed),
-			"changed_users":       changed,
-			"left_users":          left,
+			"left_users_count":    len(left),
+			"changed_users":       logSample(changed),
+			"left_users":          logSample(left),
 		}).Debug("Device lists changed by newly joined or left rooms")
 	}
 
@@ -169,8 +170,8 @@ func DeviceListCatchup(
 		"response_offset": queryRes.Offset,
 		"changed_count":   len(res.DeviceLists.Changed),
 		"left_count":      len(res.DeviceLists.Left),
-		"changed_users":   res.DeviceLists.Changed,
-		"left_users":      res.DeviceLists.Left,
+		"changed_users":   logSample(res.DeviceLists.Changed),
+		"left_users":      logSample(res.DeviceLists.Left),
 	}).Trace("QueryKeyChanges request result")
 
 	return types.StreamPosition(queryRes.Offset), hasNew, nil
@@ -432,4 +433,11 @@ func membershipEvents(res *types.Response) (joinUserIDs, leaveUserIDs []string) 
 		}
 	}
 	return
+}
+
+// logSample bounds a list of user IDs for logging, as a large room would
+// otherwise produce an oversized log entry.
+func logSample(userIDs []string) []string {
+	const maxLogged = 10
+	return userIDs[:min(len(userIDs), maxLogged)]
 }
