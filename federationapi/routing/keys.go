@@ -204,17 +204,20 @@ type NotaryKeysResponse struct {
 	NextBatch  map[string]string `json:"next_batch,omitempty"`
 }
 
-// includesHistorical reports whether either historical query name is true.
-func includesHistorical(criteria map[string]json.RawMessage) bool {
+func historicalFlag(criteria map[string]json.RawMessage) (bool, bool) {
+	value, found := false, false
 	for _, name := range []string{"include_historical", "tk.nutra.msc4499.include_historical"} {
-		if raw, ok := criteria[name]; ok {
-			var value bool
-			if json.Unmarshal(raw, &value) == nil && value {
-				return true
-			}
+		raw, ok := criteria[name]
+		if !ok {
+			continue
 		}
+		var parsed bool
+		if json.Unmarshal(raw, &parsed) != nil {
+			continue
+		}
+		value, found = parsed, true
 	}
-	return false
+	return value, found
 }
 
 // malformedHistoricalFlag reports whether either include_historical name is set
@@ -306,6 +309,7 @@ func NotaryKeys(
 	// sent explicitly.
 	now := spec.AsTimestamp(time.Now())
 	includeHistorical := make(map[spec.ServerName]bool)
+	historicalFlagSeen := make(map[spec.ServerName]bool)
 	historicalLimits := make(map[spec.ServerName]int)
 	historicalFroms := make(map[spec.ServerName]string)
 	if req == nil {
@@ -338,8 +342,12 @@ func NotaryKeys(
 						JSON: spec.InvalidParam("conflicting historical query flags"),
 					}
 				}
-				if includesHistorical(rawCriteria) {
-					includeHistorical[serverName] = true
+				if value, found := historicalFlag(rawCriteria); found {
+					if historicalFlagSeen[serverName] && includeHistorical[serverName] != value {
+						return util.JSONResponse{Code: http.StatusBadRequest, JSON: spec.InvalidParam("conflicting include_historical values")}
+					}
+					includeHistorical[serverName] = value
+					historicalFlagSeen[serverName] = true
 				}
 				limit, hasLimit, err := historicalLimit(rawCriteria)
 				if err != nil {

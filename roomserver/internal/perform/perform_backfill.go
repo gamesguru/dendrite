@@ -347,6 +347,12 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 		}
 		res.Events = append(res.Events, &types.HeaderedEvent{PDU: events[i], Visibility: vis})
 	}
+	if len(excluded) > 0 {
+		res.ExcludedEvents = make([]string, 0, len(excluded))
+		for eventID := range excluded {
+			res.ExcludedEvents = append(res.ExcludedEvents, eventID)
+		}
+	}
 	inResponse := make(map[string]struct{}, len(events))
 	for _, ev := range events {
 		inResponse[ev.EventID()] = struct{}{}

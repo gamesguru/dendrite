@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"time"
 
@@ -69,7 +70,7 @@ func isDefinitiveStateFetchError(err error) bool {
 		if fedErr.Blacklisted || fedErr.RetryAfter > 0 {
 			return false
 		}
-		if fedErr.Code == 404 {
+		if fedErr.Code == http.StatusNotFound {
 			return true
 		}
 	}
@@ -78,13 +79,13 @@ func isDefinitiveStateFetchError(err error) bool {
 		if fedErrPtr.Blacklisted || fedErrPtr.RetryAfter > 0 {
 			return false
 		}
-		if fedErrPtr.Code == 404 {
+		if fedErrPtr.Code == http.StatusNotFound {
 			return true
 		}
 	}
 	var httpErr spec.HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.Code == 404
+		return httpErr.Code == http.StatusNotFound
 	}
 	var respErr spec.RespError
 	if errors.As(err, &respErr) {
@@ -639,15 +640,24 @@ func (t *missingStateReq) lookupStateAfterEvent(ctx context.Context, roomVersion
 	case errors.As(err, &evtValErr):
 		if !evtValErr.Persistable {
 			logrus.WithContext(ctx).WithError(err).Errorf("Failed to look up event %s", eventID)
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID, true)
+			}
 			return nil, false, fmt.Errorf("%w: %w", errStateDefinitivelyUnavailable, evtValErr)
 		}
 		validationError = evtValErr
 	case errors.As(err, &sigErr):
+		if ctx.Err() == nil {
+			t.inputer.recordFailedState(roomID, eventID, true)
+		}
 		return nil, false, fmt.Errorf("%w: invalid prev_event signature: %w", errStateDefinitivelyUnavailable, err)
 	case err == nil:
 		// do nothing
 	default:
 		if isDefinitiveStateFetchError(err) {
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID, true)
+			}
 			return nil, false, fmt.Errorf("%w: prev_event is definitively unavailable: %w", errStateDefinitivelyUnavailable, err)
 		}
 		logrus.WithContext(ctx).WithError(err).Errorf("Failed to look up event %s", eventID)
@@ -1132,15 +1142,27 @@ func (t *missingStateReq) lookupMissingStateViaState(
 	if len(sigErrs) != len(all) {
 		return nil, fmt.Errorf("expected %d signature results but got %d", len(all), len(sigErrs))
 	}
+	badSig := map[string]bool{}
 	for i, e := range all {
 		if sigErrs[i] != nil {
 			t.log.WithError(sigErrs[i]).Warnf("Signature validation failed for event %q", e.EventID())
-			return nil, fmt.Errorf("%w: state event %s has an invalid signature", errStateDefinitivelyUnavailable, e.EventID())
+			badSig[e.EventID()] = true
 		}
 	}
+	// Omit bad-signature events from this parsed response. The /state_ids path
+	// below rejects its branch when a named state event cannot be verified.
+	keep := func(events []gomatrixserverlib.PDU) []gomatrixserverlib.PDU {
+		kept := events[:0:0]
+		for _, e := range events {
+			if !badSig[e.EventID()] {
+				kept = append(kept, e)
+			}
+		}
+		return kept
+	}
 	return &parsedRespState{
-		AuthEvents:  authEvents,
-		StateEvents: stateEvents,
+		AuthEvents:  keep(authEvents),
+		StateEvents: keep(stateEvents),
 	}, nil
 }
 
@@ -1209,14 +1231,17 @@ func (t *missingStateReq) fetchAndStoreStateInChunks(
 							// may be valid after state resolution. Keep it for the
 							// same outlier processing used by the non-chunked path.
 						case errors.As(herr, &validationErr), errors.As(herr, &sigErr):
-							// Non-persistable events and bad signatures cannot be
-							// part of valid state. Remember that this response
-							// cannot be completed so later events do not repeat it.
 							mu.Lock()
 							unverifiableState = true
 							mu.Unlock()
 							continue
 						default:
+							if isDefinitiveStateFetchError(herr) {
+								mu.Lock()
+								unverifiableState = true
+								mu.Unlock()
+								continue
+							}
 							mu.Lock()
 							if fetchErr == nil {
 								fetchErr = fmt.Errorf("fetching state event %s: %w: %w", id, errStateUnavailable, herr)
@@ -1241,11 +1266,16 @@ func (t *missingStateReq) fetchAndStoreStateInChunks(
 		}
 		wg.Wait()
 		if fetchErr != nil {
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID, false)
+			}
 			return nil, fetchErr
 		}
-		if unverifiableState && ctx.Err() == nil {
-			t.inputer.recordFailedState(roomID, eventID, true)
-			return nil, fmt.Errorf("%w: state response contains an event with an invalid signature", errStateDefinitivelyUnavailable)
+		if unverifiableState {
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID, true)
+			}
+			return nil, fmt.Errorf("%w: state response contains an invalid or missing event", errStateDefinitivelyUnavailable)
 		}
 
 		// Store this batch as outliers immediately.
@@ -1308,7 +1338,8 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		if !allDefinitive {
 			// At least one server failed transiently, so this branch is worth
 			// retrying even if another server answered "not found".
-			return nil, fmt.Errorf("t.federation.LookupStateIDs tried %d server(s) without a definitive answer: %v", count, err)
+			t.log.WithError(err).Warnf("LookupStateIDs tried %d server(s) without a definitive answer", count)
+			return nil, fmt.Errorf("t.federation.LookupStateIDs tried %d server(s) without a definitive answer: %w", count, err)
 		}
 		return nil, fmt.Errorf("%w: t.federation.LookupStateIDs tried %d server(s), last error: %w", errStateDefinitivelyUnavailable, count, err)
 	}
@@ -1427,9 +1458,8 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 						return
 					}
 					t.log.WithFields(logrus.Fields{"missing_event_id": missingEventID}).WithError(herr).Warn("Failed to fetch missing event")
-					// The state cannot be built without this event. Leaving
-					// it out would authorize the new event against the
-					// wrong state and could reset the room's state.
+					// A transient failure says nothing about the event. Retry
+					// rather than authorizing against incomplete state.
 					haveEventsMutex.Lock()
 					if fetchErr == nil {
 						fetchErr = fmt.Errorf("fetching state event %s: %w: %w", missingEventID, errStateUnavailable, herr)
@@ -1464,12 +1494,10 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 			}
 			return nil, fetchErr
 		}
-		if unverifiableState && ctx.Err() == nil {
-			// The state response named an event whose copy cannot be verified.
-			// No later gap sharing this parent can complete it either until new
-			// key evidence arrives, so remember the definitive failure and let
-			// other prev_event branches authorize the event.
-			t.inputer.recordFailedState(roomID, eventID, true)
+		if unverifiableState {
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID, true)
+			}
 			return nil, fmt.Errorf("%w: state response contains an invalid or missing event", errStateDefinitivelyUnavailable)
 		}
 	}
@@ -1543,15 +1571,15 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 			}
 		}
 	}
-	if t.inputer.recentlyFailedEvent(missingEventID) {
-		return nil, fmt.Errorf("event %s was recently fetched but could not be verified: %w", missingEventID, errStateDefinitivelyUnavailable)
-	}
 	var event gomatrixserverlib.PDU
 	found := false
 	var validationError error
+	var eventServer spec.ServerName
+	allDefinitive := true
 	// A copy that looks hash-pruned is only used if no server has a full one.
 	var prunedEvent gomatrixserverlib.PDU
 	var prunedValidationError error
+	var prunedServer spec.ServerName
 	// Cap the number of servers to try per event to avoid exhaustively
 	// iterating hundreds of servers that don't have the event.
 	serversToTry := t.servers
@@ -1560,10 +1588,18 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 	}
 serverLoop:
 	for _, serverName := range serversToTry {
+		// A bad copy from one server must not suppress the event for every
+		// server. Remember the failure per server instead.
+		if t.inputer.recentlyFailedEvent(missingEventID, serverName) {
+			continue
+		}
 		reqctx, cancel := context.WithTimeout(ctx, time.Second*30) //nolint:mnd
 		defer cancel()
 		txn, err := t.federation.GetEvent(reqctx, t.virtualHost, serverName, missingEventID)
 		if err != nil || len(txn.PDUs) == 0 {
+			if !isDefinitiveStateFetchError(err) {
+				allDefinitive = false
+			}
 			t.log.WithError(err).WithField("missing_event_id", missingEventID).Warn("Failed to get missing /event for event ID")
 			if errors.Is(err, context.DeadlineExceeded) {
 				select {
@@ -1583,6 +1619,7 @@ serverLoop:
 				if e.Persistable {
 					validationError = e
 					found = true
+					eventServer = serverName
 					break serverLoop
 				}
 				break serverLoop
@@ -1595,12 +1632,15 @@ serverLoop:
 					}).Debug("Event from /event looks hash-pruned (redacted with no redaction metadata); preferring a full copy if one is available")
 					if prunedEvent == nil {
 						prunedEvent = event
+						prunedServer = serverName
 					}
 					continue
 				}
 				found = true
+				eventServer = serverName
 				break serverLoop
 			default:
+				allDefinitive = false
 				t.log.WithError(err).WithField("missing_event_id", missingEventID).Warnf("Failed to parse event JSON of event returned from /event")
 				continue
 			}
@@ -1609,6 +1649,7 @@ serverLoop:
 	if !found && prunedEvent != nil {
 		// Every server returned a pruned copy: store it rather than leave a hole in the DAG.
 		event, validationError = prunedEvent, prunedValidationError
+		eventServer = prunedServer
 		found = true
 	}
 	if !found && storedPrunedFallback != nil {
@@ -1623,6 +1664,9 @@ serverLoop:
 		t.unfindableEvents[missingEventID] = true
 		t.unfindableEventsMu.Unlock()
 		t.log.WithField("missing_event_id", missingEventID).Warnf("Failed to get missing /event for event ID from %d server(s)", len(serversToTry))
+		if allDefinitive && len(serversToTry) > 0 {
+			return nil, fmt.Errorf("%w: wasn't able to find event via %d server(s)", errStateDefinitivelyUnavailable, len(serversToTry))
+		}
 		return nil, fmt.Errorf("wasn't able to find event via %d server(s)", len(serversToTry))
 	}
 	if err := verifyFetchedEventSignatures(ctx, event, missingEventID, t.keys, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
@@ -1635,7 +1679,7 @@ serverLoop:
 		}
 		t.log.WithError(err).Warnf("Couldn't validate signature of event %q from /event", missingEventID)
 		if ctx.Err() == nil {
-			t.inputer.recordFailedEvent(missingEventID)
+			t.inputer.recordFailedEvent(missingEventID, eventServer)
 		}
 		return nil, err
 	}

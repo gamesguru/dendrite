@@ -252,6 +252,27 @@ BEGIN
         LOOP
             assigned := false;
             unsafe_carrier := false;
+            SELECT EXISTS (
+                SELECT 1
+                FROM syncapi_output_room_events moved
+                CROSS JOIN LATERAL unnest(
+                    coalesce(moved.add_state_ids, ARRAY[]::text[]) ||
+                    coalesce(moved.remove_state_ids, ARRAY[]::text[])
+                ) delta(event_id)
+                WHERE moved.id = candidate.old_id
+                    AND delta.event_id <> candidate.event_id
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM syncapi_output_room_events other
+                        WHERE other.id > candidate.old_id
+                            AND other.room_id = moved.room_id
+                            AND NOT EXISTS (
+                                SELECT 1 FROM zz_late_creates pending
+                                WHERE pending.old_id = other.id)
+                            AND (delta.event_id = ANY(coalesce(other.add_state_ids, ARRAY[]::text[]))
+                                OR delta.event_id = ANY(coalesce(other.remove_state_ids, ARRAY[]::text[])))
+                    )
+            ) INTO unsafe_carrier;
             FOR free_candidate IN
                 SELECT f.free_id
                 FROM zz_free_ids f
@@ -259,27 +280,6 @@ BEGIN
                     AND NOT (f.free_id = ANY (used))
                 ORDER BY f.rn
             LOOP
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM syncapi_output_room_events moved
-                    CROSS JOIN LATERAL unnest(
-                        coalesce(moved.add_state_ids, ARRAY[]::text[]) ||
-                        coalesce(moved.remove_state_ids, ARRAY[]::text[])
-                    ) delta(event_id)
-                    WHERE moved.id = candidate.old_id
-                        AND delta.event_id <> candidate.event_id
-                        AND NOT EXISTS (
-                            SELECT 1
-                            FROM syncapi_output_room_events other
-                            WHERE other.id > candidate.old_id
-                                AND other.room_id = moved.room_id
-                                AND NOT EXISTS (
-                                    SELECT 1 FROM zz_late_creates pending
-                                    WHERE pending.old_id = other.id)
-                                AND (delta.event_id = ANY(coalesce(other.add_state_ids, ARRAY[]::text[]))
-                                    OR delta.event_id = ANY(coalesce(other.remove_state_ids, ARRAY[]::text[])))
-                        )
-                ) INTO unsafe_carrier;
                 IF NOT unsafe_carrier THEN
                     UPDATE zz_plan
                     SET new_id = free_candidate.free_id, skip_reason = NULL

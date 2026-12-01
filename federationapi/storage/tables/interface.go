@@ -134,6 +134,8 @@ type FederationNotaryServerKeysMetadata interface {
 	// caller filters by key ID; this is used for historical notary queries and
 	// trial verification across retained bodies.
 	SelectAllKeys(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) ([]gomatrixserverlib.ServerKeys, error)
+	// SelectRetainedKeyIDs returns key IDs which have not been evicted from history.
+	SelectRetainedKeyIDs(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) ([]gomatrixserverlib.KeyID, error)
 	// DeleteUnreferencedJSONResponse removes the server's stored response with
 	// this JSON, unless FederationNotaryServerKeysMetadata still references it.
 	DeleteUnreferencedJSONResponse(ctx context.Context, txn *sql.Tx, serverName spec.ServerName, responseJSON []byte) error

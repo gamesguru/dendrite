@@ -107,18 +107,22 @@ func (a *FederationInternalAPI) recordServerKeyFetchFailure(serverName spec.Serv
 		backoff = a.cfg.ServerKeyFetchBackoff
 	}
 	now := time.Now()
-	if len(a.serverKeyFetchBackoff) >= maxServerKeyFetchBackoffEntries {
+	if _, exists := a.serverKeyFetchBackoff[serverName]; !exists && len(a.serverKeyFetchBackoff) >= maxServerKeyFetchBackoffEntries {
 		for name, until := range a.serverKeyFetchBackoff {
 			if !now.Before(until) {
 				delete(a.serverKeyFetchBackoff, name)
 			}
 		}
-		// Everything is still backing off; make room for the newest failure.
-		for name := range a.serverKeyFetchBackoff {
-			if len(a.serverKeyFetchBackoff) < maxServerKeyFetchBackoffEntries {
-				break
+		// If all entries are still active, replace the one closest to expiry.
+		if len(a.serverKeyFetchBackoff) >= maxServerKeyFetchBackoffEntries {
+			var earliestServer spec.ServerName
+			var earliest time.Time
+			for name, until := range a.serverKeyFetchBackoff {
+				if earliest.IsZero() || until.Before(earliest) {
+					earliestServer, earliest = name, until
+				}
 			}
-			delete(a.serverKeyFetchBackoff, name)
+			delete(a.serverKeyFetchBackoff, earliestServer)
 		}
 	}
 	a.serverKeyFetchBackoff[serverName] = now.Add(backoff)

@@ -95,7 +95,7 @@ type serverSigningKeyStatements struct {
 	upsertServerKeyBodiesStmt     *sql.Stmt
 }
 
-func NewPostgresServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatements, err error) {
+func NewPostgresServerSigningKeysTable(ctx context.Context, db *sql.DB) (s *serverSigningKeyStatements, err error) {
 	s = &serverSigningKeyStatements{}
 	_, err = db.Exec(serverSigningKeysSchema)
 	if err != nil {
@@ -106,7 +106,7 @@ func NewPostgresServerSigningKeysTable(db *sql.DB) (s *serverSigningKeyStatement
 		Version: "federationapi: backfill retained server key bodies",
 		Up:      deltas.UpBackfillServerKeyBodies,
 	})
-	if err = m.Up(context.Background()); err != nil {
+	if err = m.Up(ctx); err != nil {
 		return
 	}
 	return s, sqlutil.StatementList{

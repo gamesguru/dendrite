@@ -18,7 +18,7 @@ import (
 func TestFailureCacheIsBounded(t *testing.T) {
 	var inputer Inputer
 	for i := 0; i < maxFailedLookupEntries+100; i++ {
-		inputer.recordFailedEvent(fmt.Sprintf("$%d", i))
+		inputer.recordFailedEvent(fmt.Sprintf("$%d", i), "remote.test")
 	}
 
 	count := 0
@@ -27,7 +27,7 @@ func TestFailureCacheIsBounded(t *testing.T) {
 		return true
 	})
 	require.LessOrEqual(t, count, maxFailedLookupEntries)
-	require.False(t, inputer.recentlyFailedEvent("$0"), "the oldest entry was not evicted")
-	require.True(t, inputer.recentlyFailedEvent(fmt.Sprintf("$%d", maxFailedLookupEntries+99)),
+	require.False(t, inputer.recentlyFailedEvent("$0", "remote.test"), "the oldest entry was not evicted")
+	require.True(t, inputer.recentlyFailedEvent(fmt.Sprintf("$%d", maxFailedLookupEntries+99), "remote.test"),
 		"the newest entry was evicted")
 }

@@ -336,7 +336,7 @@ func (d *Database) UpdateNotaryKeys(
 	serverName spec.ServerName,
 	serverKeys gomatrixserverlib.ServerKeys,
 ) error {
-	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+	err := d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		validUntil := serverKeys.ValidUntilTS
 		// Servers MUST use the lesser of this field and 7 days into the future when determining if a key is valid.
 		// This is to avoid a situation where an attacker publishes a key which is valid for a significant amount of
@@ -387,6 +387,7 @@ func (d *Database) UpdateNotaryKeys(
 
 		return d.pruneNotaryResponses(ctx, txn, serverName)
 	})
+	return err
 }
 
 // pruneNotaryResponses bounds payload retention. Origins commonly sign a new
@@ -397,6 +398,14 @@ func (d *Database) UpdateNotaryKeys(
 // with the greatest expired_ts listing it in old_verify_keys. Payloads which
 // are neither an anchor nor selected for ordinary queries are deleted.
 func (d *Database) pruneNotaryResponses(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) error {
+	retainedIDs, err := d.NotaryServerKeysMetadata.SelectRetainedKeyIDs(ctx, txn, serverName)
+	if err != nil {
+		return err
+	}
+	retained := make(map[gomatrixserverlib.KeyID]struct{}, len(retainedIDs))
+	for _, id := range retainedIDs {
+		retained[id] = struct{}{}
+	}
 	all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
 	if err != nil {
 		return err
@@ -424,9 +433,15 @@ func (d *Database) pruneNotaryResponses(ctx context.Context, txn *sql.Tx, server
 			}
 		}
 		for keyID, key := range sk.VerifyKeys {
+			if _, keep := retained[keyID]; !keep {
+				continue
+			}
 			consider(body{keyID: keyID, key: string(key.Key)}, sk.ValidUntilTS)
 		}
 		for keyID, key := range sk.OldVerifyKeys {
+			if _, keep := retained[keyID]; !keep {
+				continue
+			}
 			consider(body{keyID: keyID, key: string(key.Key), retired: true}, key.ExpiredTS)
 		}
 	}
@@ -487,6 +502,14 @@ func (d *Database) GetNotaryKeyHistory(
 	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string,
 ) (sks []gomatrixserverlib.ServerKeys, next string, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		retainedIDs, err := d.NotaryServerKeysMetadata.SelectRetainedKeyIDs(ctx, txn, serverName)
+		if err != nil {
+			return err
+		}
+		retained := make(map[gomatrixserverlib.KeyID]struct{}, len(retainedIDs))
+		for _, id := range retainedIDs {
+			retained[id] = struct{}{}
+		}
 		all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
 		if err != nil {
 			return err
@@ -502,6 +525,28 @@ func (d *Database) GetNotaryKeyHistory(
 		seen := make(map[string]struct{}, len(all))
 		items := make([]payloadWithDigest, 0, len(all))
 		for _, sk := range all {
+			matchedRetained := false
+			for id := range sk.VerifyKeys {
+				if _, ok := retained[id]; ok {
+					if len(want) == 0 {
+						matchedRetained = true
+					} else if _, requested := want[id]; requested {
+						matchedRetained = true
+					}
+				}
+			}
+			for id := range sk.OldVerifyKeys {
+				if _, ok := retained[id]; ok {
+					if len(want) == 0 {
+						matchedRetained = true
+					} else if _, requested := want[id]; requested {
+						matchedRetained = true
+					}
+				}
+			}
+			if !matchedRetained {
+				continue
+			}
 			if len(want) > 0 {
 				matched := false
 				for id := range want {

@@ -14,7 +14,6 @@ import (
 	"math"
 	"net/http"
 	"path"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1609,9 +1608,17 @@ func (r *messagesReq) extremityAtCursor() (map[string][]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read events below the cursor: %w", err)
 	}
-	// Nearest the cursor first on each side: the window above is read in
-	// ascending order and the one below in descending order.
-	events := slices.Concat(above, below)
+	// Each window is nearest-first, so interleave them by distance from the
+	// cursor instead of exhausting one side before looking at the other.
+	events := make([]types.StreamEvent, 0, len(above)+len(below))
+	for i := 0; i < len(above) || i < len(below); i++ {
+		if i < len(above) {
+			events = append(events, above[i])
+		}
+		if i < len(below) {
+			events = append(events, below[i])
+		}
+	}
 	var parentIDs []string
 	for _, ev := range events {
 		parentIDs = append(parentIDs, ev.PrevEventIDs()...)
@@ -2403,6 +2410,14 @@ func backfillEvents(
 	}
 	if len(res.Events) > 0 {
 		defaultTerminalBackfillCache.forget(cacheKey)
+	}
+	if len(res.ExcludedEvents) > 0 {
+		// The events were stored but deliberately left out of the response.
+		// Clear their markers so the next page does not request the same
+		// unauthorized event forever.
+		if err = db.PurgeBackwardExtremitiesForEvents(ctx, roomID, res.ExcludedEvents); err != nil {
+			return nil, err
+		}
 	}
 	util.GetLogger(ctx).WithField("new_events", len(res.Events)).Info("Storing new events from backfill")
 

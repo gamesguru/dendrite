@@ -76,6 +76,29 @@ func TestServerKeyFetchBackoffIsBounded(t *testing.T) {
 	require.Len(t, a.serverKeyFetchBackoff, maxServerKeyFetchBackoffEntries)
 }
 
+func TestServerKeyFetchBackoffEvictsEarliestAndRefreshesInPlace(t *testing.T) {
+	a := FederationInternalAPI{serverKeyFetchBackoff: make(map[spec.ServerName]time.Time, maxServerKeyFetchBackoffEntries)}
+	now := time.Now()
+	for i := 0; i < maxServerKeyFetchBackoffEntries; i++ {
+		a.serverKeyFetchBackoff[spec.ServerName(fmt.Sprintf("s%d.test", i))] = now.Add(time.Hour + time.Duration(i)*time.Second)
+	}
+	existing := spec.ServerName("s1.test")
+	previousDeadline := a.serverKeyFetchBackoff[existing]
+	a.recordServerKeyFetchFailure(existing)
+	require.Len(t, a.serverKeyFetchBackoff, maxServerKeyFetchBackoffEntries)
+	require.NotEqual(t, previousDeadline, a.serverKeyFetchBackoff[existing])
+	require.Contains(t, a.serverKeyFetchBackoff, spec.ServerName("s2.test"))
+
+	delete(a.serverKeyFetchBackoff, existing)
+	earliest := spec.ServerName("earliest.test")
+	latest := spec.ServerName("latest.test")
+	a.serverKeyFetchBackoff[earliest] = now.Add(time.Minute)
+	a.serverKeyFetchBackoff[latest] = now.Add(2 * time.Hour)
+	a.recordServerKeyFetchFailure("new.test")
+	require.NotContains(t, a.serverKeyFetchBackoff, earliest)
+	require.Contains(t, a.serverKeyFetchBackoff, latest)
+}
+
 type recordingKeyDatabase struct {
 	gomatrixserverlib.KeyDatabase
 	stored map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult

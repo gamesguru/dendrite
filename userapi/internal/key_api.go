@@ -357,7 +357,8 @@ func (a *UserInternalAPI) QueryKeys(ctx context.Context, req *api.QueryKeysReque
 			_, refreshed := refreshedDeviceLists[userID]
 			_, hasMaster := res.MasterKeys[userID]
 			_, hasSelfSigning := res.SelfSigningKeys[userID]
-			if refreshed || !hasMaster || !hasSelfSigning {
+			_, hasUserSigning := res.UserSigningKeys[userID]
+			if refreshed || !hasMaster || !hasSelfSigning || !hasUserSigning {
 				refreshedReq.UserToDevices[userID] = deviceIDs
 			}
 		}

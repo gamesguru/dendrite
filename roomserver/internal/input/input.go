@@ -171,6 +171,19 @@ func (r *Inputer) recordLookupFailure(cache *sync.Map, key string, definitive bo
 		kept = append(kept, entry)
 	}
 	r.failedLookupKeys = kept
+	if value, ok := cache.Load(key); ok {
+		if previous, ok := value.(failedLookup); ok && now.Sub(previous.failedAt) < missingStateFailureTTL {
+			cache.Store(key, record)
+			for i := range r.failedLookupKeys {
+				entry := &r.failedLookupKeys[i]
+				if entry.cache == cache && entry.key == key && entry.failed == previous {
+					entry.failed = record
+					return
+				}
+			}
+			return
+		}
+	}
 	cache.Store(key, record)
 	r.failedLookupKeys = append(r.failedLookupKeys, failedLookupEntry{cache: cache, key: key, failed: record})
 	for len(r.failedLookupKeys) > maxFailedLookupEntries {
@@ -182,17 +195,17 @@ func (r *Inputer) recordLookupFailure(cache *sync.Map, key string, definitive bo
 	}
 }
 
-func (r *Inputer) recentlyFailedEvent(eventID string) bool {
+func (r *Inputer) recentlyFailedEvent(eventID string, serverName spec.ServerName) bool {
 	if r == nil {
 		return false
 	}
-	failed, _ := recentlyFailed(&r.failedEventLookups, eventID)
+	failed, _ := recentlyFailed(&r.failedEventLookups, failureCacheKey(eventID, string(serverName)))
 	return failed
 }
 
-func (r *Inputer) recordFailedEvent(eventID string) {
+func (r *Inputer) recordFailedEvent(eventID string, serverName spec.ServerName) {
 	if r != nil {
-		r.recordLookupFailure(&r.failedEventLookups, eventID, true)
+		r.recordLookupFailure(&r.failedEventLookups, failureCacheKey(eventID, string(serverName)), true)
 	}
 }
 

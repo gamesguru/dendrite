@@ -75,6 +75,8 @@ const selectAllServerKeysJSONSQL = `
 	WHERE server_name = $1
 `
 
+const selectRetainedKeyIDsSQL = `SELECT key_id FROM federationsender_notary_server_keys_metadata WHERE server_name = $1`
+
 // Delete a stored response which the metadata table no longer selects.
 const deleteUnreferencedServerKeysJSONSQL = `
 	DELETE FROM federationsender_notary_server_keys_json
@@ -87,7 +89,8 @@ const upsertKeyRetentionSQL = `
 INSERT INTO federationsender_notary_server_keys_retention (server_name, key_id, expired_ts, corroborated)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (server_name, key_id) DO UPDATE SET
-	expired_ts = EXCLUDED.expired_ts,
+	expired_ts = CASE WHEN federationsender_notary_server_keys_retention.expired_ts > 0
+		THEN federationsender_notary_server_keys_retention.expired_ts ELSE EXCLUDED.expired_ts END,
 	corroborated = federationsender_notary_server_keys_retention.corroborated OR EXCLUDED.corroborated
 `
 
@@ -120,6 +123,7 @@ type notaryServerKeysMetadataStatements struct {
 	selectNotaryKeyResponsesStmt           *sql.Stmt
 	selectNotaryKeyResponsesWithKeyIDsStmt *sql.Stmt
 	selectAllNotaryKeyResponsesStmt        *sql.Stmt
+	selectRetainedKeyIDsStmt               *sql.Stmt
 	selectNotaryKeyMetadataStmt            *sql.Stmt
 	deleteUnreferencedJSONStmt             *sql.Stmt
 	upsertKeyRetentionStmt                 *sql.Stmt
@@ -128,7 +132,7 @@ type notaryServerKeysMetadataStatements struct {
 	evictRetiredRetentionStmt              *sql.Stmt
 }
 
-func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMetadataStatements, err error) {
+func NewPostgresNotaryServerKeysMetadataTable(ctx context.Context, db *sql.DB) (s *notaryServerKeysMetadataStatements, err error) {
 	s = &notaryServerKeysMetadataStatements{
 		db: db,
 	}
@@ -141,7 +145,7 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 		Version: "federationapi: add event_backed to notary key retention",
 		Up:      deltas.UpAddEventBacked,
 	})
-	if err = m.Up(context.Background()); err != nil {
+	if err = m.Up(ctx); err != nil {
 		return
 	}
 
@@ -150,6 +154,7 @@ func NewPostgresNotaryServerKeysMetadataTable(db *sql.DB) (s *notaryServerKeysMe
 		{&s.selectNotaryKeyResponsesStmt, selectNotaryKeyResponsesSQL},
 		{&s.selectNotaryKeyResponsesWithKeyIDsStmt, selectNotaryKeyResponsesWithKeyIDsSQL},
 		{&s.selectAllNotaryKeyResponsesStmt, selectAllServerKeysJSONSQL},
+		{&s.selectRetainedKeyIDsStmt, selectRetainedKeyIDsSQL},
 		{&s.selectNotaryKeyMetadataStmt, selectNotaryKeyMetadataSQL},
 		{&s.deleteUnreferencedJSONStmt, deleteUnreferencedServerKeysJSONSQL},
 		{&s.upsertKeyRetentionStmt, upsertKeyRetentionSQL},
@@ -281,6 +286,25 @@ func (s *notaryServerKeysMetadataStatements) SelectAllKeys(ctx context.Context, 
 		results = append(results, sk)
 	}
 	return results, rows.Err()
+}
+
+func (s *notaryServerKeysMetadataStatements) SelectRetainedKeyIDs(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) ([]gomatrixserverlib.KeyID, error) {
+	stmt := txn.Stmt(s.selectRetainedKeyIDsStmt)
+	defer internal.CloseAndLogIfError(ctx, stmt, "SelectRetainedKeyIDs: failed to close statement")
+	rows, err := stmt.QueryContext(ctx, string(serverName))
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectRetainedKeyIDs: rows.close() failed")
+	var ids []gomatrixserverlib.KeyID
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, gomatrixserverlib.KeyID(id))
+	}
+	return ids, rows.Err()
 }
 
 func (s *notaryServerKeysMetadataStatements) DeleteUnreferencedJSONResponse(

@@ -141,11 +141,18 @@ func (rp *RequestPool) cleanPresence(db storage.Presence, cleanupTime time.Durat
 				return true
 			}
 			if time.Since(p.LastActiveTS.Time()) > cleanupTime {
-				rp.updatePresence(db, types.PresenceUnavailable.String(), p.UserID)
-				rp.presence.Delete(key)
+				if p.Presence != types.PresenceUnavailable {
+					rp.updatePresence(db, types.PresenceUnavailable.String(), p.UserID)
+				}
+				if current, ok := rp.presence.Load(key); ok {
+					if latest, ok := current.(types.PresenceInternal); ok && latest.Presence == p.Presence && latest.LastActiveTS == p.LastActiveTS {
+						rp.presence.CompareAndDelete(key, current)
+					}
+				}
 			}
 			return true
 		})
+		lastPresence.prune(cleanupTime, rp.presence)
 		if !process.Sleep(rp.ctx, cleanupTime) {
 			return
 		}
@@ -165,7 +172,41 @@ type userPresenceOrder struct {
 	// publish is held while an update is read, published and emitted.
 	publish sync.Mutex
 	// latest numbers the newest update. It is guarded by PresenceMap.mu.
-	latest uint64
+	latest   uint64
+	inFlight int
+}
+
+func (p *PresenceMap) prune(cleanupTime time.Duration, presence *sync.Map) {
+	p.mu.Lock()
+	users := make(map[string]*userPresenceOrder, len(p.users))
+	for userID, order := range p.users {
+		users[userID] = order
+	}
+	p.mu.Unlock()
+	now := time.Now()
+	for userID, order := range users {
+		if !order.publish.TryLock() {
+			continue
+		}
+		p.mu.Lock()
+		stale := p.users[userID] == order && order.inFlight == 0
+		if stale {
+			for _, seenAt := range p.seen[userID] {
+				if now.Sub(seenAt) <= cleanupTime {
+					stale = false
+					break
+				}
+			}
+		}
+		if stale {
+			if _, ok := presence.Load(userID); !ok {
+				delete(p.users, userID)
+				delete(p.seen, userID)
+			}
+		}
+		p.mu.Unlock()
+		order.publish.Unlock()
+	}
 }
 
 var lastPresence PresenceMap
@@ -254,6 +295,7 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		lastPresence.users[userID] = order
 	}
 	order.latest++
+	order.inFlight++
 	generation := order.latest
 	lastPresence.mu.Unlock()
 
@@ -270,7 +312,12 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 	// A slow older update must not overwrite a newer one, so publish one update
 	// per user at a time and drop any that were overtaken while waiting.
 	order.publish.Lock()
-	defer order.publish.Unlock()
+	defer func() {
+		order.publish.Unlock()
+		lastPresence.mu.Lock()
+		order.inFlight--
+		lastPresence.mu.Unlock()
+	}()
 	lastPresence.mu.Lock()
 	superseded := generation != order.latest
 	lastPresence.mu.Unlock()

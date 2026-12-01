@@ -983,6 +983,7 @@ func (r *Admin) PerformAdminImportEvents(
 	done := make(map[string]struct{}, len(pdus))
 	// IDs in the batch which could not be stored.
 	unstored := make(map[string]struct{})
+	storedDependencies := make(map[string]bool)
 	for i, raw := range pdus {
 		line := i + 1
 		ev, parseErr := verImpl.NewEventFromUntrustedJSON(raw)
@@ -1008,7 +1009,7 @@ func (r *Admin) PerformAdminImportEvents(
 		}
 		// Submitting an event whose dependency failed would make input fetch
 		// that dependency from the origin.
-		dependency, depErr := r.unstoredDependency(ctx, p.ev, unstored)
+		dependency, depErr := r.unstoredDependency(ctx, p.ev, unstored, storedDependencies)
 		var outcome string
 		var ingestErr error
 		switch {
@@ -1038,7 +1039,7 @@ func (r *Admin) PerformAdminImportEvents(
 // unstoredDependency returns a prev or auth event of ev which is in unstored
 // and is not stored from before either, or "" if there is none.
 func (r *Admin) unstoredDependency(
-	ctx context.Context, ev gomatrixserverlib.PDU, unstored map[string]struct{},
+	ctx context.Context, ev gomatrixserverlib.PDU, unstored map[string]struct{}, storedDependencies map[string]bool,
 ) (string, error) {
 	for _, eventIDs := range [][]string{ev.PrevEventIDs(), ev.AuthEventIDs()} {
 		for _, eventID := range eventIDs {
@@ -1046,11 +1047,16 @@ func (r *Admin) unstoredDependency(
 				continue
 			}
 			// A bad copy of an event which is already stored blocks nothing.
-			stored, err := r.DB.EventNIDs(ctx, []string{eventID})
-			if err != nil {
-				return "", fmt.Errorf("looking up dependency %s: %w", eventID, err)
+			stored, ok := storedDependencies[eventID]
+			if !ok {
+				storedNIDs, err := r.DB.EventNIDs(ctx, []string{eventID})
+				if err != nil {
+					return "", fmt.Errorf("looking up dependency %s: %w", eventID, err)
+				}
+				_, stored = storedNIDs[eventID]
+				storedDependencies[eventID] = stored
 			}
-			if _, ok := stored[eventID]; !ok {
+			if !stored {
 				return eventID, nil
 			}
 		}

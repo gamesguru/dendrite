@@ -28,7 +28,7 @@ func mustCreateServerKeyDB(t *testing.T, dbType test.DBType) (tables.FederationS
 	var tab tables.FederationServerSigningKeys
 	switch dbType {
 	case test.DBTypePostgres:
-		tab, err = postgres.NewPostgresServerSigningKeysTable(db)
+		tab, err = postgres.NewPostgresServerSigningKeysTable(context.Background(), db)
 	case test.DBTypeSQLite:
 		tab, err = sqlite3.NewSQLiteServerSigningKeysTable(db)
 	}

@@ -63,7 +63,7 @@ func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(conte
 		}
 		select {
 		case <-ctx.Done():
-			if lookupErr != nil {
+			if lookupErr != nil && !errors.Is(lookupErr, context.Canceled) && !errors.Is(lookupErr, context.DeadlineExceeded) {
 				logrus.WithError(lookupErr).WithField("event_id", eventID).Warn("Event lookup failed while waiting for the event")
 			}
 			return false

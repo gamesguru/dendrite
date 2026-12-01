@@ -31,10 +31,9 @@ import (
 	"codefloe.com/pat-s/zendrite/test"
 )
 
-var rejectedEvent *types.HeaderedEvent
-
 type reconcileRoomserver struct {
 	roomserverAPI.FederationRoomserverAPI
+	rejected *types.HeaderedEvent
 }
 
 func (reconcileRoomserver) QueryServerBannedFromRoom(
@@ -89,25 +88,24 @@ func TestReconcileFetchKeepsEventsWhenOutOfTime(t *testing.T) {
 }
 
 // QueryEventsByID treats every requested event as stored but rejected.
-func (reconcileRoomserver) QueryEventsByID(
+func (r reconcileRoomserver) QueryEventsByID(
 	_ context.Context, req *roomserverAPI.QueryEventsByIDRequest, res *roomserverAPI.QueryEventsByIDResponse,
 ) error {
 	if !req.ExcludeRejected {
-		event := rejectedEvent
-		res.Events = append(res.Events, event)
+		res.Events = append(res.Events, r.rejected)
 	}
 	return nil
 }
 
 func TestReconcileWantsLocallyRejectedEvents(t *testing.T) {
-	rejectedEvent = test.NewRoom(t, test.NewUser(t)).Events()[0]
-	r := &MSC4521Reconciler{rsAPI: reconcileRoomserver{}, unusable: map[string]time.Time{}}
+	rejected := test.NewRoom(t, test.NewUser(t)).Events()[0]
+	r := &MSC4521Reconciler{rsAPI: reconcileRoomserver{rejected: rejected}, unusable: map[string]time.Time{}}
 
-	wanted, truncated, err := r.wantedEvents(context.Background(), rejectedEvent.RoomID().String(), "remote",
-		[]string{rejectedEvent.EventID()})
+	wanted, truncated, err := r.wantedEvents(context.Background(), rejected.RoomID().String(), "remote",
+		[]string{rejected.EventID()})
 	require.NoError(t, err)
 	require.False(t, truncated)
-	require.Equal(t, []string{rejectedEvent.EventID()}, wanted)
+	require.Equal(t, []string{rejected.EventID()}, wanted)
 }
 
 // diffFederation answers room_diff from a fixed event set.
