@@ -8,27 +8,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAppendKeyCandidateExpiryMergeIsOrderIndependent(t *testing.T) {
+func TestAppendKeyCandidateRetirementIsOrderIndependent(t *testing.T) {
 	lookup := gomatrixserverlib.PublicKeyLookupRequest{ServerName: "example.org", KeyID: "ed25519:test"}
-	active := gomatrixserverlib.PublicKeyLookupResult{
-		VerifyKey:    gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes{1, 2, 3}},
-		ValidUntilTS: 100,
-	}
 	retired := gomatrixserverlib.PublicKeyLookupResult{
 		VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes{1, 2, 3}},
 		ExpiredTS: spec.Timestamp(200),
 	}
 
-	for _, order := range [][]gomatrixserverlib.PublicKeyLookupResult{
-		{active, retired}, {retired, active},
-	} {
-		candidates := make(map[gomatrixserverlib.PublicKeyLookupRequest][]gomatrixserverlib.PublicKeyLookupResult)
-		for _, candidate := range order {
-			appendKeyCandidate(candidates, lookup, candidate)
+	// An active body may have been retained before the retirement was known.
+	// It must not extend eligibility past the retirement, even when its own
+	// validity reaches further.
+	for _, activeValidUntil := range []spec.Timestamp{100, 300} {
+		active := gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes{1, 2, 3}},
+			ValidUntilTS: activeValidUntil,
 		}
-		require.Len(t, candidates[lookup], 1)
-		require.Equal(t, gomatrixserverlib.PublicKeyNotExpired, candidates[lookup][0].ExpiredTS)
-		require.Equal(t, spec.Timestamp(200), candidates[lookup][0].ValidUntilTS)
+		for _, order := range [][]gomatrixserverlib.PublicKeyLookupResult{
+			{active, retired}, {retired, active},
+		} {
+			candidates := make(map[gomatrixserverlib.PublicKeyLookupRequest][]gomatrixserverlib.PublicKeyLookupResult)
+			for _, candidate := range order {
+				appendKeyCandidate(candidates, lookup, candidate)
+			}
+			require.Len(t, candidates[lookup], 1)
+			require.Equal(t, spec.Timestamp(200), candidates[lookup][0].ExpiredTS)
+			require.Equal(t, gomatrixserverlib.PublicKeyNotValid, candidates[lookup][0].ValidUntilTS)
+			require.False(t, candidates[lookup][0].WasValidAt(spec.Timestamp(250), gomatrixserverlib.NoStrictValidityCheck),
+				"an active copy must not reactivate a retired key")
+		}
 	}
 }
 
