@@ -110,7 +110,7 @@ func testLazyLoadRetriedSync(t *testing.T, dbType test.DBType) {
 	// Give alice a room of her own, so her sync has a position to resume from.
 	aliceRoom := test.NewRoom(t, alice)
 	send(aliceRoom.Events()...)
-	syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t, t.Context(), routers, aliceDev.AccessToken, false, func(syncBody string) bool {
 		return gjson.Get(syncBody, "rooms.join."+gjson.Escape(aliceRoom.ID)).Exists()
 	})
 	since := gjson.Get(sync(""), "next_batch").Str

@@ -215,7 +215,7 @@ func testSyncAccessTokens(t *testing.T, dbType test.DBType) {
 		},
 	}
 
-	syncUntil(t, routers, alice.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t.Context(), t, routers, alice.AccessToken, false, func(syncBody string) bool {
 		// wait for the last sent eventID to come down sync
 		path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, room.Events()[len(room.Events())-1].EventID())
 		return gjson.Get(syncBody, path).Exists()
@@ -303,7 +303,7 @@ func testSyncEventFormatPowerLevels(t *testing.T, dbType test.DBType) {
 		},
 	}
 
-	syncUntil(t, routers, alice.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t.Context(), t, routers, alice.AccessToken, false, func(syncBody string) bool {
 		// wait for the last sent eventID to come down sync
 		path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, room.Events()[len(room.Events())-1].EventID())
 		return gjson.Get(syncBody, path).Exists()
@@ -350,7 +350,7 @@ func testSyncEventFormatPowerLevels(t *testing.T, dbType test.DBType) {
 			msgs := toNATSMsgs(t, cfg, event)
 			testrig.MustPublishMsgs(t, jsctx, msgs...)
 
-			syncUntil(t, routers, alice.AccessToken, false, func(syncBody string) bool {
+			syncUntil(t.Context(), t, routers, alice.AccessToken, false, func(syncBody string) bool {
 				// wait for the last sent eventID to come down sync
 				path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, room.Events()[len(room.Events())-1].EventID())
 				return gjson.Get(syncBody, path).Exists()
@@ -666,7 +666,7 @@ func testHistoryVisibility(t *testing.T, dbType test.DBType) {
 					if err := rsapi.SendEvents(ctx, rsAPI, rsapi.KindNew, eventsToSend, "test", "test", "test", nil, false); err != nil {
 						t.Fatalf("failed to send events: %v", err)
 					}
-					syncUntil(t, routers, aliceDev.AccessToken, false,
+					syncUntil(ctx, t, routers, aliceDev.AccessToken, false,
 						func(syncBody string) bool {
 							path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(content.body=="%s")`, room.ID, beforeJoinBody)
 							return gjson.Get(syncBody, path).Exists()
@@ -706,7 +706,7 @@ func testHistoryVisibility(t *testing.T, dbType test.DBType) {
 					if err := rsapi.SendEvents(ctx, rsAPI, rsapi.KindNew, eventsToSend, "test", "test", "test", nil, false); err != nil {
 						t.Fatalf("failed to send events: %v", err)
 					}
-					syncUntil(t, routers, aliceDev.AccessToken, false,
+					syncUntil(ctx, t, routers, aliceDev.AccessToken, false,
 						func(syncBody string) bool {
 							path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(content.body=="%s")`, room.ID, afterJoinBody)
 							return gjson.Get(syncBody, path).Exists()
@@ -949,7 +949,7 @@ func TestGetMembership(t *testing.T) {
 					waitAs = aliceDev.AccessToken
 				}
 				eventID := room.Events()[len(room.Events())-1].EventID()
-				syncUntil(t, routers, waitAs, false, func(syncBody string) bool {
+				syncUntil(t.Context(), t, routers, waitAs, false, func(syncBody string) bool {
 					return strings.Contains(syncBody, eventID)
 				})
 
@@ -1085,7 +1085,7 @@ func testSendToDevice(t *testing.T, dbType test.DBType) {
 			}
 		}
 
-		syncUntil(t, routers, alice.AccessToken,
+		syncUntil(t.Context(), t, routers, alice.AccessToken,
 			len(tc.want) == 0,
 			func(body string) bool {
 				return gjson.Get(body, fmt.Sprintf(`to_device.events.#(content.dummy=="message %d")`, msgCounter)).Exists()
@@ -1234,7 +1234,7 @@ func testContext(t *testing.T, dbType test.DBType) {
 	jsctx, _ := natsInstance.Prepare(processCtx, &cfg.Global.JetStream)
 	defer jetstream.DeleteAllStreams(jsctx, &cfg.Global.JetStream)
 
-	syncUntil(t, routers, alice.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t.Context(), t, routers, alice.AccessToken, false, func(syncBody string) bool {
 		// Wait for the LAST sent eventID, not the one the context requests are
 		// centered on: "all events are limited" expects an event after thirdMsg,
 		// so gating on thirdMsg lets the request run while lastMsg is still in
@@ -1434,7 +1434,7 @@ func TestRemoveEditedEventFromSearchIndex(t *testing.T) {
 			t.Fatalf("failed to send events: %v", err)
 		}
 
-		syncUntil(t, routers, alice.AccessToken, false, func(syncBody string) bool {
+		syncUntil(t.Context(), t, routers, alice.AccessToken, false, func(syncBody string) bool {
 			// wait for the last sent eventID to come down sync
 			path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, e.EventID())
 
@@ -1488,7 +1488,7 @@ func searchRequest(t *testing.T, router *httputil.Router, accessToken, searchTer
 	return body
 }
 
-func syncUntil(t *testing.T,
+func syncUntil(ctx context.Context, t *testing.T,
 	routers httputil.Routers, accessToken string,
 	skip bool,
 	checkFunc func(syncBody string) bool,
@@ -1503,7 +1503,7 @@ func syncUntil(t *testing.T,
 	// Loop on /sync until the event arrives or the overall timeout expires.
 	// Cancel an outstanding request on timeout so it cannot outlive the test
 	// and use the database after cleanup.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
