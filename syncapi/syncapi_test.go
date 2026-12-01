@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -777,7 +778,9 @@ func TestGetMembership(t *testing.T) {
 		request          func(t *testing.T, room *test.Room) *http.Request
 		wantOK           bool
 		wantMemberCount  int
-		useSleep         bool // :/
+		// waitForEvent overrides the event used to wait for sync; by default the
+		// last event is used. Use it when that event is not visible to Alice.
+		waitForEvent func(room *test.Room) *rstypes.HeaderedEvent
 	}{
 		{
 			name: "/members - Alice joined",
@@ -813,7 +816,11 @@ func TestGetMembership(t *testing.T) {
 					"membership": "join",
 				}, test.WithStateKey(bob.ID))
 			},
-			useSleep:        true,
+			// Bob's join is not visible to Alice, so wait for Alice's leave.
+			waitForEvent: func(room *test.Room) *rstypes.HeaderedEvent {
+				events := room.Events()
+				return events[len(events)-2]
+			},
 			wantOK:          true,
 			wantMemberCount: 1,
 		},
@@ -832,7 +839,6 @@ func TestGetMembership(t *testing.T) {
 					"membership": "leave",
 				}, test.WithStateKey(alice.ID))
 			},
-			useSleep:        true,
 			wantOK:          true,
 			wantMemberCount: 2,
 		},
@@ -851,7 +857,6 @@ func TestGetMembership(t *testing.T) {
 					"membership": "join",
 				}, test.WithStateKey(bob.ID))
 			},
-			useSleep:        true,
 			wantOK:          true,
 			wantMemberCount: 1,
 		},
@@ -938,16 +943,16 @@ func TestGetMembership(t *testing.T) {
 					t.Fatalf("failed to send events: %v", err)
 				}
 
-				// wait for the events to come down sync
-				if tc.useSleep {
-					time.Sleep(time.Millisecond * 100)
-				} else {
-					syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
-						// wait for the last sent eventID to come down sync
-						path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, room.Events()[len(room.Events())-1].EventID())
-						return gjson.Get(syncBody, path).Exists()
-					})
+				// Wait for sync to project the event that /members will use. A
+				// fixed sleep can race with the sync consumer and make the
+				// topology lookup for a leave event fail.
+				event := room.Events()[len(room.Events())-1]
+				if tc.waitForEvent != nil {
+					event = tc.waitForEvent(room)
 				}
+				syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+					return strings.Contains(syncBody, event.EventID())
+				})
 
 				w := httptest.NewRecorder()
 				routers.Client.ServeHTTP(w, tc.request(t, room))
