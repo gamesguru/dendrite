@@ -82,7 +82,7 @@ func testBundledAggregations(t *testing.T, dbType test.DBType) {
 	const rootTimelineLimit = 8
 
 	require.NoError(t, rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, room.Events(), "test", "test", "test", nil, false))
-	syncUntil(t, t.Context(), routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t.Context(), t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
 		path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, gjson.Escape(room.ID), last.EventID())
 		return gjson.Get(syncBody, path).Exists()
 	})
@@ -219,7 +219,7 @@ func testEditAggregation(t *testing.T, dbType test.DBType) {
 	last := room.CreateAndInsert(t, alice, "m.room.message", text("last"), test.WithTimestamp(at(10)))
 
 	require.NoError(t, rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, room.Events(), "test", "test", "test", nil, false))
-	syncUntil(t, t.Context(), routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+	syncUntil(t.Context(), t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
 		return gjson.Get(syncBody, fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, gjson.Escape(room.ID), last.EventID())).Exists()
 	})
 

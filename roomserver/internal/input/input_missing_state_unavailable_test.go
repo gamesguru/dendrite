@@ -193,3 +193,78 @@ func TestUnavailableGrandparentLeavesChainUnrejected(t *testing.T) {
 		require.False(t, slices.Contains(res.LatestEvents, e2.EventID()), "E2 was accepted without the state before it")
 	})
 }
+
+// An event with two prev_events must not be accepted when the state after one
+// of them is unavailable, even if the other branch resolves locally. Resolving
+// only the available branch would authorize and store the event against
+// incomplete state.
+func TestUnavailablePrevBranchLeavesEventUnaccepted(t *testing.T) {
+	alice := test.NewUser(t, test.WithSigningServer("test", "ed25519:test", test.PrivateKeyB))
+	bob := test.NewUser(t, test.WithSigningServer(remoteServer, "ed25519:remote", test.PrivateKeyA))
+	ctx := context.Background()
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+		room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		knownCount := len(room.Events())
+		stateIDs := make([]string, 0, knownCount+1)
+		for _, ev := range room.Events()[:knownCount] {
+			if ev.StateKey() != nil {
+				stateIDs = append(stateIDs, ev.EventID())
+			}
+		}
+		// One branch is stored locally. The other leads to a state event this
+		// server never receives and cannot fetch.
+		known := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "known"})
+		topic := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join, "displayname": "unreachable"}, test.WithStateKey(bob.ID))
+		stateIDs = append(stateIDs, topic.EventID())
+		hidden := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "hidden"})
+		live := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "live"},
+			test.WithPrevEvents(known.EventID(), hidden.EventID()))
+		require.ElementsMatch(t, []string{known.EventID(), hidden.EventID()}, live.PrevEventIDs())
+
+		cfg, processCtx, closeDB := testrig.CreateConfig(t, dbType)
+		defer closeDB()
+		cm := sqlutil.NewConnectionManager(processCtx, cfg.Global.DatabaseOptions)
+		caches := caching.NewRistrettoCache(128*1024*1024, time.Hour, caching.DisableMetrics)
+		natsInstance := jetstream.NATSInstance{}
+		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, &natsInstance, caches, caching.DisableMetrics)
+		keyRing := &gomatrixserverlib.KeyRing{KeyDatabase: serverKeys{"test": test.PrivateKeyB, remoteServer: test.PrivateKeyA}}
+		federation := &unreachableStateFederation{
+			hiddenPrevFederation: hiddenPrevFederation{
+				remoteFederation: remoteFederation{room: room, keyRing: keyRing},
+				hidden: map[string]*types.HeaderedEvent{
+					hidden.EventID(): hidden,
+					topic.EventID():  topic,
+				},
+				stateIDs: stateIDs,
+			},
+			unreachable: map[string]bool{topic.EventID(): true},
+		}
+		rsAPI.SetFederationAPI(federation, keyRing)
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, room.Events()[:knownCount+1], "test", "test", "test", nil, false))
+		internalAPI, ok := rsAPI.(*rsinternal.RoomserverInternalAPI)
+		require.True(t, ok)
+
+		var before api.QueryLatestEventsAndStateResponse
+		require.NoError(t, rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &before))
+
+		sendErr := api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{live}, "test", remoteServer, api.DoNotSendToOtherServers, nil, false)
+		require.ErrorContains(t, sendErr, "state before the event is unavailable")
+		require.Positive(t, federation.failedHits.Load(), "the unreachable state event was not requested via /event")
+
+		roomInfo, err := internalAPI.DB.RoomInfo(ctx, room.ID)
+		require.NoError(t, err)
+		rejected, err := internalAPI.DB.IsEventRejected(ctx, roomInfo.RoomNID, live.EventID())
+		if !errors.Is(err, sql.ErrNoRows) {
+			require.NoError(t, err)
+		}
+		require.False(t, rejected, "the live event was stored as rejected")
+
+		var after api.QueryLatestEventsAndStateResponse
+		require.NoError(t, rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &after))
+		require.False(t, slices.Contains(after.LatestEvents, live.EventID()),
+			"the live event was accepted on partial state; latest events %v", after.LatestEvents)
+		require.Equal(t, stateKeys(before.StateEvents), stateKeys(after.StateEvents), "the room's current state changed")
+	})
+}

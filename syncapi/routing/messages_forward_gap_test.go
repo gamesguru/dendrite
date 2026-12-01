@@ -243,8 +243,8 @@ func TestFillForwardGapReportsIncompleteGap(t *testing.T) {
 	assert.NotEmpty(t, state.extremities, "an open gap is still ahead of the cursor")
 }
 
-// Only a gap between the cursor and the first event on the page can be filled;
-// deeper markers belong to a part of the walk that has not been reached, and
+// Only a gap between the cursor and the supplied page bound can be filled;
+// markers beyond it belong to a later page that this request must not fill, and
 // markers behind the cursor were already passed.
 func TestForwardGapExtremityOnlyTakesGapsAheadOfTheCursor(t *testing.T) {
 	state := &forwardGapState{

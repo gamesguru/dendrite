@@ -421,7 +421,6 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 	// the state AFTER all the prev_events for this event, then apply state resolution to that to get the state before the event.
 	var states []*respState
 	var validationError error
-	var unavailableErr error
 	for _, prevEventID := range e.PrevEventIDs() {
 		// Skip prev_events that are already rejected in the DB. There is no
 		// point asking federation for state after a rejected event — the
@@ -445,20 +444,14 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 			}
 			validationError = err2
 		default:
-			// One branch of the DAG may be an open gap whose state cannot be
-			// fetched. If another prev event gives us state, that branch can
-			// still authorize the event; remember the failure and carry on.
-			unavailableErr = err
-			t.log.WithError(err).WithField("prev_event", prevEventID).Warn("State for a prev event is unavailable; using the remaining branches")
-			continue
+			// State resolution needs every non-rejected prev branch. Resolving
+			// only the branches we could fetch could omit authorization changes
+			// and persist an incomplete before-state for this event.
+			return nil, fmt.Errorf("state for prev_event %s: %w: %w", prevEventID, errStateUnavailable, err)
 		}
 		// Append the state onto the collected state. We'll run this through the
 		// state resolution next.
 		states = append(states, &respState{trustworthy, prevState})
-	}
-
-	if len(states) == 0 && unavailableErr != nil {
-		return nil, fmt.Errorf("t.lookupStateAfterEvent: %w: %w", errStateUnavailable, unavailableErr)
 	}
 
 	// If all prev_events were rejected, we have no state to work with.

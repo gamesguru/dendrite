@@ -727,12 +727,15 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 		// A sender/type filter can remove every stored event of a non-empty
 		// range, including the event that marks a gap. The raw range end then
 		// bounds the fill, so the cursor cannot move past the marker.
-		// Fill every open gap ahead of the cursor, including one inside the
-		// page. A forward cursor never comes back to a hole it steps over, so
-		// it is not enough to consider only the gap before the first event.
-		firstPos := types.TopologyToken{
-			Depth:       types.StreamPosition(math.MaxInt64),
-			PDUPosition: types.StreamPosition(math.MaxInt64),
+		// Fill open gaps only through the raw page end. A forward cursor never
+		// comes back to a hole it steps over, so it is not enough to consider only
+		// the gap before the first event.
+		firstPos := end
+		if !topologyHadEvents {
+			firstPos = types.TopologyToken{
+				Depth:       types.StreamPosition(math.MaxInt64),
+				PDUPosition: types.StreamPosition(math.MaxInt64),
+			}
 		}
 		filled, fErr := r.fillForwardGap(ctx, firstPos)
 		if fErr != nil {
@@ -1325,13 +1328,12 @@ func (r *messagesReq) forwardGapCandidates(ctx context.Context) (*forwardGapScan
 // extremity marker when it is written, so the first event after a hole is the
 // marker for that hole.
 //
-// Only extremities between the cursor and the page's first event are eligible:
-// the gap they mark is exactly the one the page would jump over. An extremity
-// deeper in the room belongs to a gap the walk has not reached yet, and filling
-// it here would store events newer than the page's own range. Extremities at or
-// behind the cursor are history the walk already passed.
-func (r *messagesReq) forwardGapExtremity(ctx context.Context, firstEventPosition types.TopologyToken) (string, []string, error) {
-	return r.forwardGapExtremitySkipping(ctx, firstEventPosition, nil)
+// Only extremities between the cursor and the page end are eligible. An
+// extremity deeper in the room belongs to a gap the walk has not reached yet,
+// and filling it here could make an unrelated later gap block this page.
+// Extremities at or behind the cursor are history the walk already passed.
+func (r *messagesReq) forwardGapExtremity(ctx context.Context, pageEndPosition types.TopologyToken) (string, []string, error) {
+	return r.forwardGapExtremitySkipping(ctx, pageEndPosition, nil)
 }
 
 // forwardGapExtremitySkipping is forwardGapExtremity that ignores extremities
@@ -1339,7 +1341,7 @@ func (r *messagesReq) forwardGapExtremity(ctx context.Context, firstEventPositio
 // gap already tried in this request, and not closed, does not hide a newer gap
 // behind it. The selector stays free of device and config state.
 func (r *messagesReq) forwardGapExtremitySkipping(
-	ctx context.Context, firstEventPosition types.TopologyToken, skip map[string]struct{},
+	ctx context.Context, pageEndPosition types.TopologyToken, skip map[string]struct{},
 ) (string, []string, error) {
 	scan, err := r.forwardGapCandidates(ctx)
 	if err != nil || scan == nil {
@@ -1357,7 +1359,7 @@ func (r *messagesReq) forwardGapExtremitySkipping(
 		if r.from != nil && !topologyTokenLess(*r.from, candidate.pos) {
 			continue
 		}
-		if topologyTokenLess(firstEventPosition, candidate.pos) {
+		if topologyTokenLess(pageEndPosition, candidate.pos) {
 			continue
 		}
 		if skip != nil {

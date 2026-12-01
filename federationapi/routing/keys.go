@@ -291,7 +291,7 @@ func NotaryKeys(
 	// here, so that a zero reaching the federation API is one the requester
 	// sent explicitly.
 	now := spec.AsTimestamp(time.Now())
-	includeHistorical := false
+	includeHistorical := make(map[spec.ServerName]bool)
 	historicalLimits := make(map[spec.ServerName]int)
 	historicalFroms := make(map[spec.ServerName]string)
 	if req == nil {
@@ -319,7 +319,7 @@ func NotaryKeys(
 					}
 				}
 				if includesHistorical(rawCriteria) {
-					includeHistorical = true
+					includeHistorical[serverName] = true
 				}
 				limit, hasLimit, err := historicalLimit(rawCriteria)
 				if err != nil {
@@ -390,7 +390,7 @@ func NotaryKeys(
 			err := fsAPI.QueryServerKeys(httpReq.Context(), &federationAPI.QueryServerKeysRequest{
 				ServerName:        serverName,
 				KeyIDToCriteria:   kidToCriteria,
-				IncludeHistorical: includeHistorical,
+				IncludeHistorical: includeHistorical[serverName],
 				HistoricalLimit:   limit,
 				HistoricalFrom:    historicalFroms[serverName],
 			}, &resp)
