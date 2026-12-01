@@ -2414,9 +2414,11 @@ func backfillEvents(
 	if len(res.ExcludedEvents) > 0 {
 		// The events were stored but deliberately left out of the response.
 		// Clear their markers so the next page does not request the same
-		// unauthorized event forever.
+		// unauthorized event forever. This is best-effort: a marker left behind
+		// is requested, excluded and purged again by a later backfill.
+		// retryBackwardExtremityCleanup cannot do it, as sync never stores these.
 		if err = db.PurgeBackwardExtremitiesForEvents(ctx, roomID, res.ExcludedEvents); err != nil {
-			return nil, err
+			util.GetLogger(ctx).WithError(err).Warn("Failed to purge backward extremities of excluded backfill events")
 		}
 	}
 	util.GetLogger(ctx).WithField("new_events", len(res.Events)).Info("Storing new events from backfill")

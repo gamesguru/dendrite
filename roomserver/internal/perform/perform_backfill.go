@@ -226,17 +226,18 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 	// have no before-state here, so they are returned with the most restrictive
 	// visibility rather than left invisible to the sync API.
 	var sideEffectEvents []gomatrixserverlib.PDU
-	// Events that failed authorization, and redactions whose state assignment
-	// or validation did not complete. They are left out of the response: sync
-	// must not show an unauthorized event, or store a redaction that never
-	// redacted its target. A retry fetches and validates them again.
-	excluded := make(map[string]struct{})
+	// Both sets are left out of the response: sync must not show an unauthorized
+	// event, or store a redaction that never redacted its target. Only the
+	// authorization failures are reported to sync, which stops requesting them.
+	// Unvalidated redactions keep their markers so a later backfill retries them.
+	authFailed := make(map[string]struct{})
+	unvalidated := make(map[string]struct{})
 	phaseStarted = time.Now()
 	markUnvalidated := func(ev gomatrixserverlib.PDU) {
-		markUnvalidatedBackfillRedaction(ev, excluded)
+		markUnvalidatedBackfillRedaction(ev, unvalidated)
 	}
 	for _, ev := range storedEvents {
-		if !checkBackfillEvent(ctx, ev.PDU, failedSignatures, excluded, requester.ProvideEvents, requester, userIDForSender, func() {
+		if !checkBackfillEvent(ctx, ev.PDU, failedSignatures, authFailed, unvalidated, requester.ProvideEvents, requester, userIDForSender, func() {
 			delete(requester.eventIDToBeforeStateIDs, ev.EventID())
 		}) {
 			continue
@@ -333,7 +334,7 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 
 	res.Events = make([]*types.HeaderedEvent, 0, len(events))
 	for i := range events {
-		if !includeBackfillEventInResponse(events[i], excluded) {
+		if !includeBackfillEventInResponse(events[i], authFailed, unvalidated) {
 			continue
 		}
 		if redacted, ok := redactedInBatch[events[i].EventID()]; ok {
@@ -347,9 +348,9 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 		}
 		res.Events = append(res.Events, &types.HeaderedEvent{PDU: events[i], Visibility: vis})
 	}
-	if len(excluded) > 0 {
-		res.ExcludedEvents = make([]string, 0, len(excluded))
-		for eventID := range excluded {
+	if len(authFailed) > 0 {
+		res.ExcludedEvents = make([]string, 0, len(authFailed))
+		for eventID := range authFailed {
 			res.ExcludedEvents = append(res.ExcludedEvents, eventID)
 		}
 	}
@@ -388,12 +389,12 @@ func markUnvalidatedBackfillRedaction(ev gomatrixserverlib.PDU, unvalidated map[
 // checkBackfillEvent reports whether a stored backfill event may be used to
 // recover before-state and apply redactions. An event that failed signature
 // verification stays in the response, unless it is a redaction, so the backfill
-// cursor can move past it. An event that failed authorization is added to
-// excluded whatever its type.
+// cursor can move past it; such a redaction is added to unvalidated. An event
+// that failed authorization is added to authFailed whatever its type.
 func checkBackfillEvent(
 	ctx context.Context,
 	ev gomatrixserverlib.PDU,
-	failedSignatures, excluded map[string]struct{},
+	failedSignatures, authFailed, unvalidated map[string]struct{},
 	provideEvents gomatrixserverlib.EventProvider,
 	stateProvider gomatrixserverlib.StateProvider,
 	userIDForSender spec.UserIDForSender,
@@ -405,7 +406,7 @@ func checkBackfillEvent(
 	})
 	if _, failedSignature := failedSignatures[ev.EventID()]; failedSignature {
 		logger.Warn("backfillViaFederation: skipping state and redaction processing for event that failed signature verification")
-		markUnvalidatedBackfillRedaction(ev, excluded)
+		markUnvalidatedBackfillRedaction(ev, unvalidated)
 		return false
 	}
 	// RequestBackfill skips authorization when the initial signature check
@@ -414,7 +415,7 @@ func checkBackfillEvent(
 	// Re-run both authorization checks before using any returned event.
 	if err := verifyBackfillEventAuthorization(ctx, ev, provideEvents, stateProvider, userIDForSender, onAuthFailure); err != nil {
 		logger.WithError(err).Warn("backfillViaFederation: dropping event that failed authorization")
-		excluded[ev.EventID()] = struct{}{}
+		authFailed[ev.EventID()] = struct{}{}
 		return false
 	}
 	return true
@@ -445,9 +446,13 @@ func verifyBackfillEventAuthorization(
 	return nil
 }
 
-func includeBackfillEventInResponse(ev gomatrixserverlib.PDU, excluded map[string]struct{}) bool {
-	_, skip := excluded[ev.EventID()]
-	return !skip
+func includeBackfillEventInResponse(ev gomatrixserverlib.PDU, omitted ...map[string]struct{}) bool {
+	for _, set := range omitted {
+		if _, skip := set[ev.EventID()]; skip {
+			return false
+		}
+	}
+	return true
 }
 
 // historyVisibilityBeforeEvent returns the history visibility in force in the

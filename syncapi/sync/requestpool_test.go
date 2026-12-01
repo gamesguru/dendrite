@@ -197,3 +197,38 @@ func TestRequestPool_updatePresenceSlowOlderUpdateDoesNotOverwriteNewer(t *testi
 
 	require.Equal(t, []types.Presence{types.PresenceOnline, types.PresenceUnavailable}, publisher.published)
 }
+
+func TestRequestPool_cleanPresenceUsesEffectivePresence(t *testing.T) {
+	publisher := &dummyPublisher{}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	rp := &RequestPool{
+		ctx:      ctx,
+		presence: &sync.Map{},
+		producer: publisher,
+		consumer: &dummyConsumer{},
+		cfg: &config.SyncAPI{Matrix: &config.Global{
+			Presence: config.PresenceOptions{EnableOutbound: true},
+		}},
+	}
+	// The client asked for unavailable, but another device kept the user online.
+	const userID = "@cleanup-effective:test"
+	rp.presence.Store(userID, types.PresenceInternal{
+		UserID:       userID,
+		Presence:     types.PresenceUnavailable,
+		ClientFields: types.PresenceClientResponse{Presence: types.PresenceOnline.String()},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rp.cleanPresence(dummyDB{}, time.Hour)
+	}()
+	defer func() {
+		cancel(nil)
+		<-done
+	}()
+	require.Eventually(t, func() bool {
+		publisher.lock.Lock()
+		defer publisher.lock.Unlock()
+		return publisher.count == 1
+	}, time.Second, time.Millisecond*10)
+}

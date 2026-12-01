@@ -945,10 +945,17 @@ func TestBackfillRechecksAuthorizationAfterSignatureRecheckPasses(t *testing.T) 
 	require.NoError(t, gomatrixserverlib.VerifyEventAuthChain(t.Context(), message, provideEvents, userIDForSender))
 
 	check := func(ev gomatrixserverlib.PDU, failedSignatures map[string]struct{}) (usable, included, forgotCache bool) {
-		excluded := make(map[string]struct{})
-		usable = checkBackfillEvent(t.Context(), ev, failedSignatures, excluded, provideEvents, stateProvider,
+		authFailed := make(map[string]struct{})
+		unvalidated := make(map[string]struct{})
+		usable = checkBackfillEvent(t.Context(), ev, failedSignatures, authFailed, unvalidated, provideEvents, stateProvider,
 			userIDForSender, func() { forgotCache = true })
-		return usable, includeBackfillEventInResponse(ev, excluded), forgotCache
+		// Only authorization failures may be reported to sync for purging.
+		if len(failedSignatures) == 0 {
+			require.Contains(t, authFailed, ev.EventID())
+		} else {
+			require.Empty(t, authFailed)
+		}
+		return usable, includeBackfillEventInResponse(ev, authFailed, unvalidated), forgotCache
 	}
 
 	// RequestBackfill's initial signature check failed, but the subsequent

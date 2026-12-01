@@ -45,7 +45,7 @@ func LookupEventLocalFirstForTest(
 		servers:          servers,
 		hadEvents:        make(map[string]bool),
 		haveEvents:       make(map[string]gomatrixserverlib.PDU),
-		unfindableEvents: make(map[string]bool),
+		unfindableEvents: make(map[string]error),
 	}
 	return lookup.lookupEvent(ctx, roomInfo.RoomVersion, "", eventID, true)
 }

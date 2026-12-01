@@ -146,7 +146,7 @@ type missingStateReq struct {
 	haveEventsMutex sync.Mutex
 	// unfindableEvents tracks event IDs that could not be found from any
 	// server during this request, so we don't waste time retrying them.
-	unfindableEvents   map[string]bool
+	unfindableEvents   map[string]error
 	unfindableEventsMu sync.Mutex
 }
 
@@ -1545,9 +1545,10 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 
 	// Check if we already know this event can't be found.
 	t.unfindableEventsMu.Lock()
-	if t.unfindableEvents[missingEventID] {
+	if previous := t.unfindableEvents[missingEventID]; previous != nil {
 		t.unfindableEventsMu.Unlock()
-		return nil, fmt.Errorf("event %s previously unfindable, skipping", missingEventID)
+		// Wrap the first error so a repeat lookup is classified the same way.
+		return nil, fmt.Errorf("event %s previously unfindable, skipping: %w", missingEventID, previous)
 	}
 	t.unfindableEventsMu.Unlock()
 
@@ -1660,14 +1661,15 @@ serverLoop:
 	if !found {
 		// Remember that this event is unfindable so we don't retry it
 		// within this request.
-		t.unfindableEventsMu.Lock()
-		t.unfindableEvents[missingEventID] = true
-		t.unfindableEventsMu.Unlock()
 		t.log.WithField("missing_event_id", missingEventID).Warnf("Failed to get missing /event for event ID from %d server(s)", len(serversToTry))
+		notFound := fmt.Errorf("wasn't able to find event via %d server(s)", len(serversToTry))
 		if allDefinitive && len(serversToTry) > 0 {
-			return nil, fmt.Errorf("%w: wasn't able to find event via %d server(s)", errStateDefinitivelyUnavailable, len(serversToTry))
+			notFound = fmt.Errorf("%w: %w", errStateDefinitivelyUnavailable, notFound)
 		}
-		return nil, fmt.Errorf("wasn't able to find event via %d server(s)", len(serversToTry))
+		t.unfindableEventsMu.Lock()
+		t.unfindableEvents[missingEventID] = notFound
+		t.unfindableEventsMu.Unlock()
+		return nil, notFound
 	}
 	if err := verifyFetchedEventSignatures(ctx, event, missingEventID, t.keys, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
 		return t.inputer.Queryer.QueryUserIDForSender(ctx, roomID, senderID)

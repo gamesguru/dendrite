@@ -141,7 +141,9 @@ func (rp *RequestPool) cleanPresence(db storage.Presence, cleanupTime time.Durat
 				return true
 			}
 			if time.Since(p.LastActiveTS.Time()) > cleanupTime {
-				if p.Presence != types.PresenceUnavailable {
+				// p.Presence is what the client requested; ClientFields holds
+				// the effective value that was stored.
+				if p.ClientFields.Presence != types.PresenceUnavailable.String() {
 					rp.updatePresence(db, types.PresenceUnavailable.String(), p.UserID)
 				}
 				if current, ok := rp.presence.Load(key); ok {

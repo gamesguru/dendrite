@@ -501,7 +501,7 @@ func (r *Inputer) processRoomEvent(
 				servers:          serverRes.ServerNames,
 				hadEvents:        map[string]bool{},
 				haveEvents:       map[string]gomatrixserverlib.PDU{},
-				unfindableEvents: map[string]bool{},
+				unfindableEvents: map[string]error{},
 			}
 			var stateSnapshot *parsedRespState
 			gapFilled := false
