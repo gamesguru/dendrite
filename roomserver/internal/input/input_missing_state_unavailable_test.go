@@ -34,12 +34,17 @@ import (
 type unreachableStateFederation struct {
 	hiddenPrevFederation
 	unreachable map[string]bool
+	notFound    map[string]bool
 	failedHits  atomic.Int32
 }
 
 func (f *unreachableStateFederation) LookupStateIDs(
 	ctx context.Context, origin, s spec.ServerName, roomID, eventID string,
 ) (gomatrixserverlib.StateIDResponse, error) {
+	if f.notFound[eventID] {
+		f.failedHits.Add(1)
+		return nil, spec.HTTPError{Code: 404}
+	}
 	if f.unreachable[eventID] {
 		f.failedHits.Add(1)
 		return nil, errors.New("server \"remote.test\" is backing off")
@@ -50,6 +55,10 @@ func (f *unreachableStateFederation) LookupStateIDs(
 func (f *unreachableStateFederation) GetEvent(
 	ctx context.Context, origin, s spec.ServerName, eventID string,
 ) (gomatrixserverlib.Transaction, error) {
+	if f.notFound[eventID] {
+		f.failedHits.Add(1)
+		return gomatrixserverlib.Transaction{}, spec.HTTPError{Code: 404}
+	}
 	if f.unreachable[eventID] {
 		f.failedHits.Add(1)
 		return gomatrixserverlib.Transaction{}, errors.New("server \"remote.test\" is backing off")
@@ -265,6 +274,54 @@ func TestUnavailablePrevBranchLeavesEventUnaccepted(t *testing.T) {
 		require.NoError(t, rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &after))
 		require.False(t, slices.Contains(after.LatestEvents, live.EventID()),
 			"the live event was accepted on partial state; latest events %v", after.LatestEvents)
+		require.Equal(t, stateKeys(before.StateEvents), stateKeys(after.StateEvents), "the room's current state changed")
+	})
+}
+
+// A branch whose state the remote definitively says does not exist cannot start
+// working by retrying. The other prev_event branch can still authorize the
+// event, as it could before stricter handling of transient failures.
+func TestNotFoundPrevBranchUsesOtherBranches(t *testing.T) {
+	alice := test.NewUser(t, test.WithSigningServer("test", "ed25519:test", test.PrivateKeyB))
+	bob := test.NewUser(t, test.WithSigningServer(remoteServer, "ed25519:remote", test.PrivateKeyA))
+	ctx := context.Background()
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+		room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		knownCount := len(room.Events())
+		known := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "known"})
+		hidden := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "hidden"})
+		live := room.CreateAndInsert(t, bob, "m.room.message", map[string]any{"body": "live"},
+			test.WithPrevEvents(known.EventID(), hidden.EventID()))
+		require.ElementsMatch(t, []string{known.EventID(), hidden.EventID()}, live.PrevEventIDs())
+
+		cfg, processCtx, closeDB := testrig.CreateConfig(t, dbType)
+		defer closeDB()
+		cm := sqlutil.NewConnectionManager(processCtx, cfg.Global.DatabaseOptions)
+		caches := caching.NewRistrettoCache(128*1024*1024, time.Hour, caching.DisableMetrics)
+		natsInstance := jetstream.NATSInstance{}
+		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, &natsInstance, caches, caching.DisableMetrics)
+		keyRing := &gomatrixserverlib.KeyRing{KeyDatabase: serverKeys{"test": test.PrivateKeyB, remoteServer: test.PrivateKeyA}}
+		federation := &unreachableStateFederation{
+			hiddenPrevFederation: hiddenPrevFederation{
+				remoteFederation: remoteFederation{room: room, keyRing: keyRing},
+				hidden:           map[string]*types.HeaderedEvent{hidden.EventID(): hidden},
+			},
+			notFound: map[string]bool{hidden.EventID(): true},
+		}
+		rsAPI.SetFederationAPI(federation, keyRing)
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, room.Events()[:knownCount+1], "test", "test", "test", nil, false))
+
+		var before api.QueryLatestEventsAndStateResponse
+		require.NoError(t, rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &before))
+
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{live}, "test", remoteServer, api.DoNotSendToOtherServers, nil, false))
+		require.Positive(t, federation.failedHits.Load(), "the missing branch's state was not requested")
+
+		var after api.QueryLatestEventsAndStateResponse
+		require.NoError(t, rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &after))
+		require.True(t, slices.Contains(after.LatestEvents, live.EventID()), "latest events %v", after.LatestEvents)
 		require.Equal(t, stateKeys(before.StateEvents), stateKeys(after.StateEvents), "the room's current state changed")
 	})
 }

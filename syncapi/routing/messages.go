@@ -726,16 +726,24 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 	// by topology, so it is backfilled too.
 	if !r.backwardOrdering && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
 		// A sender/type filter can remove every stored event of a non-empty
-		// range, including the event that marks a gap. The raw range end then
-		// bounds the fill, so the cursor cannot move past the marker.
-		// Fill open gaps only through the raw page end. A forward cursor never
-		// comes back to a hole it steps over, so it is not enough to consider only
-		// the gap before the first event.
+		// range, including the event that marks a gap. With no visible event to
+		// anchor the page end, fill the open gaps across the requested range so
+		// the client walks forward instead of retrying the same hidden range.
+		// A non-empty page is bounded by its raw end: later gaps belong to a
+		// later request and must not delay or fail this one.
 		firstPos := end
 		if !topologyHadEvents {
 			firstPos = types.TopologyToken{
 				Depth:       types.StreamPosition(math.MaxInt64),
 				PDUPosition: types.StreamPosition(math.MaxInt64),
+			}
+		} else if len(streamEvents) == 0 {
+			firstPos = types.TopologyToken{
+				Depth:       types.StreamPosition(math.MaxInt64),
+				PDUPosition: types.StreamPosition(math.MaxInt64),
+			}
+			if r.to != nil {
+				firstPos = *r.to
 			}
 		}
 		filled, fErr := r.fillForwardGap(ctx, firstPos)

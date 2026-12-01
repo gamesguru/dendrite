@@ -48,6 +48,55 @@ var errNoValidMissingEvents = errors.New("/get_missing_events returned no valid 
 // used: without a prev_event of e they do not connect it to our history.
 var errNoPrevEventsReturned = errors.New("/get_missing_events returned none of the prev_events")
 
+// errStateDefinitivelyUnavailable marks a state lookup that cannot start
+// working by retrying: the remote answered that the event does not exist, or
+// the copy it returned cannot be verified. Other prev_event branches can still
+// authorize the event. Transient failures do not carry this marker.
+var errStateDefinitivelyUnavailable = errors.New("state before the event is definitively unavailable")
+
+// isDefinitiveStateFetchError reports whether a /state_ids or event fetch
+// failure means the branch can never be resolved, rather than a temporary
+// failure worth retrying.
+func isDefinitiveStateFetchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errStateDefinitivelyUnavailable) {
+		return true
+	}
+	var fedErr fedapi.FederationClientError
+	if errors.As(err, &fedErr) {
+		if fedErr.Blacklisted || fedErr.RetryAfter > 0 {
+			return false
+		}
+		if fedErr.Code == 404 {
+			return true
+		}
+	}
+	var fedErrPtr *fedapi.FederationClientError
+	if errors.As(err, &fedErrPtr) && fedErrPtr != nil {
+		if fedErrPtr.Blacklisted || fedErrPtr.RetryAfter > 0 {
+			return false
+		}
+		if fedErrPtr.Code == 404 {
+			return true
+		}
+	}
+	var httpErr spec.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Code == 404
+	}
+	var respErr spec.RespError
+	if errors.As(err, &respErr) {
+		return respErr.ErrCode == string(spec.ErrorNotFound)
+	}
+	var matrixErr spec.MatrixError
+	if errors.As(err, &matrixErr) {
+		return matrixErr.ErrCode == spec.ErrorNotFound
+	}
+	return false
+}
+
 // isMalformedJSONError reports whether err came from decoding a response body
 // that was empty or not valid JSON. Those responses are worth retrying once,
 // unlike a connection failure or an HTTP error status.
@@ -421,6 +470,7 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 	// the state AFTER all the prev_events for this event, then apply state resolution to that to get the state before the event.
 	var states []*respState
 	var validationError error
+	var unavailableErr error
 	for _, prevEventID := range e.PrevEventIDs() {
 		// Skip prev_events that are already rejected in the DB. There is no
 		// point asking federation for state after a rejected event — the
@@ -438,20 +488,31 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 		var err2 gomatrixserverlib.EventValidationError
 		switch {
 		case err == nil:
+		case errors.Is(err, errStateDefinitivelyUnavailable):
+			// The remote says this branch's state does not exist, or the copy it
+			// returned cannot be verified. No retry can change that, so use the
+			// other prev_event branches rather than blocking the event forever.
+			unavailableErr = err
+			t.log.WithError(err).WithField("prev_event", prevEventID).Warn("State for a prev event is definitively unavailable; using the remaining branches")
+			continue
 		case errors.As(err, &err2):
 			if !err2.Persistable {
 				return nil, err2
 			}
 			validationError = err2
 		default:
-			// State resolution needs every non-rejected prev branch. Resolving
-			// only the branches we could fetch could omit authorization changes
-			// and persist an incomplete before-state for this event.
+			// A transient failure may resolve on retry. Resolving only the
+			// branches we could fetch could omit authorization changes and
+			// persist an incomplete before-state for this event.
 			return nil, fmt.Errorf("state for prev_event %s: %w: %w", prevEventID, errStateUnavailable, err)
 		}
 		// Append the state onto the collected state. We'll run this through the
 		// state resolution next.
 		states = append(states, &respState{trustworthy, prevState})
+	}
+
+	if len(states) == 0 && unavailableErr != nil {
+		return nil, fmt.Errorf("t.lookupStateAfterEvent: %w: %w", errStateUnavailable, unavailableErr)
 	}
 
 	// If all prev_events were rejected, we have no state to work with.
@@ -578,14 +639,17 @@ func (t *missingStateReq) lookupStateAfterEvent(ctx context.Context, roomVersion
 	case errors.As(err, &evtValErr):
 		if !evtValErr.Persistable {
 			logrus.WithContext(ctx).WithError(err).Errorf("Failed to look up event %s", eventID)
-			return nil, false, evtValErr
+			return nil, false, fmt.Errorf("%w: %w", errStateDefinitivelyUnavailable, evtValErr)
 		}
 		validationError = evtValErr
 	case errors.As(err, &sigErr):
-		return respState, false, nil
+		return nil, false, fmt.Errorf("%w: invalid prev_event signature: %w", errStateDefinitivelyUnavailable, err)
 	case err == nil:
 		// do nothing
 	default:
+		if isDefinitiveStateFetchError(err) {
+			return nil, false, fmt.Errorf("%w: prev_event is definitively unavailable: %w", errStateDefinitivelyUnavailable, err)
+		}
 		logrus.WithContext(ctx).WithError(err).Errorf("Failed to look up event %s", eventID)
 		return nil, false, fmt.Errorf("t.lookupEvent: %w", err)
 	}
@@ -710,15 +774,24 @@ func (t *missingStateReq) lookupStateBeforeEvent(ctx context.Context, roomVersio
 	// working just because another event shares the same missing parent. The
 	// failure is remembered briefly so a batch does not repeat /state_ids and
 	// the same event fetches for every event.
-	if t.inputer.recentlyFailedState(roomID, eventID) {
+	if failed, definitive := t.inputer.recentlyFailedState(roomID, eventID); failed {
+		if definitive {
+			return nil, fmt.Errorf("state before %s recently could not be resolved: %w", eventID, errStateDefinitivelyUnavailable)
+		}
 		return nil, fmt.Errorf("state before %s recently could not be resolved", eventID)
 	}
 
 	// Attempt to fetch the missing state using /state_ids and /events
 	resp, err := t.lookupMissingStateViaStateIDs(ctx, roomID, eventID, roomVersion)
-	// A lookup our caller gave up on says nothing about whether it can succeed.
-	if err != nil && ctx.Err() == nil {
-		t.inputer.recordFailedState(roomID, eventID)
+	if err != nil {
+		definitive := isDefinitiveStateFetchError(err)
+		if definitive {
+			err = fmt.Errorf("%w: %w", errStateDefinitivelyUnavailable, err)
+		}
+		// A lookup our caller gave up on says nothing about whether it can succeed.
+		if ctx.Err() == nil {
+			t.inputer.recordFailedState(roomID, eventID, definitive)
+		}
 	}
 	return resp, err
 }
@@ -1059,25 +1132,15 @@ func (t *missingStateReq) lookupMissingStateViaState(
 	if len(sigErrs) != len(all) {
 		return nil, fmt.Errorf("expected %d signature results but got %d", len(all), len(sigErrs))
 	}
-	badSig := map[string]bool{}
 	for i, e := range all {
 		if sigErrs[i] != nil {
 			t.log.WithError(sigErrs[i]).Warnf("Signature validation failed for event %q", e.EventID())
-			badSig[e.EventID()] = true
+			return nil, fmt.Errorf("%w: state event %s has an invalid signature", errStateDefinitivelyUnavailable, e.EventID())
 		}
-	}
-	keep := func(events []gomatrixserverlib.PDU) []gomatrixserverlib.PDU {
-		kept := events[:0:0]
-		for _, e := range events {
-			if !badSig[e.EventID()] {
-				kept = append(kept, e)
-			}
-		}
-		return kept
 	}
 	return &parsedRespState{
-		AuthEvents:  keep(authEvents),
-		StateEvents: keep(stateEvents),
+		AuthEvents:  authEvents,
+		StateEvents: stateEvents,
 	}, nil
 }
 
@@ -1087,7 +1150,7 @@ func (t *missingStateReq) lookupMissingStateViaState(
 // in the room, avoiding OOM for very large rooms (e.g. 30K+ state events).
 func (t *missingStateReq) fetchAndStoreStateInChunks(
 	ctx context.Context,
-	roomID string,
+	roomID, eventID string,
 	roomVersion gomatrixserverlib.RoomVersion,
 	stateIDs gomatrixserverlib.StateIDResponse,
 	missing map[string]bool,
@@ -1128,6 +1191,7 @@ func (t *missingStateReq) fetchAndStoreStateInChunks(
 
 		var batchEvents []gomatrixserverlib.PDU
 		var fetchErr error
+		var unverifiableState bool
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		wg.Add(workers)
@@ -1146,7 +1210,11 @@ func (t *missingStateReq) fetchAndStoreStateInChunks(
 							// same outlier processing used by the non-chunked path.
 						case errors.As(herr, &validationErr), errors.As(herr, &sigErr):
 							// Non-persistable events and bad signatures cannot be
-							// part of valid state.
+							// part of valid state. Remember that this response
+							// cannot be completed so later events do not repeat it.
+							mu.Lock()
+							unverifiableState = true
+							mu.Unlock()
 							continue
 						default:
 							mu.Lock()
@@ -1174,6 +1242,10 @@ func (t *missingStateReq) fetchAndStoreStateInChunks(
 		wg.Wait()
 		if fetchErr != nil {
 			return nil, fetchErr
+		}
+		if unverifiableState && ctx.Err() == nil {
+			t.inputer.recordFailedState(roomID, eventID, true)
+			return nil, fmt.Errorf("%w: state response contains an event with an invalid signature", errStateDefinitivelyUnavailable)
 		}
 
 		// Store this batch as outliers immediately.
@@ -1217,6 +1289,7 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 	var stateIDs gomatrixserverlib.StateIDResponse
 	var err error
 	count := 0
+	allDefinitive := true
 	totalctx, totalcancel := context.WithTimeout(ctx, time.Minute*5) //nolint:mnd
 	for _, serverName := range t.servers {
 		reqctx, reqcancel := context.WithTimeout(totalctx, time.Second*20) //nolint:mnd
@@ -1226,10 +1299,18 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 			break
 		}
 		count++
+		if !isDefinitiveStateFetchError(err) {
+			allDefinitive = false
+		}
 	}
 	totalcancel()
 	if err != nil {
-		return nil, fmt.Errorf("t.federation.LookupStateIDs tried %d server(s), last error: %w", count, err)
+		if !allDefinitive {
+			// At least one server failed transiently, so this branch is worth
+			// retrying even if another server answered "not found".
+			return nil, fmt.Errorf("t.federation.LookupStateIDs tried %d server(s) without a definitive answer: %v", count, err)
+		}
+		return nil, fmt.Errorf("%w: t.federation.LookupStateIDs tried %d server(s), last error: %w", errStateDefinitivelyUnavailable, count, err)
 	}
 	// work out which auth/state IDs are missing
 	wantIDs := append(stateIDs.GetStateEventIDs(), stateIDs.GetAuthEventIDs()...)
@@ -1279,7 +1360,7 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		}).Debug("Fetching missing state at event")
 		const chunkedStateThreshold = 10_000
 		if totalState > chunkedStateThreshold {
-			return t.fetchAndStoreStateInChunks(ctx, roomID, roomVersion, stateIDs, missing)
+			return t.fetchAndStoreStateInChunks(ctx, roomID, eventID, roomVersion, stateIDs, missing)
 		}
 		return t.lookupMissingStateViaState(ctx, roomID, eventID, roomVersion)
 	}
@@ -1326,6 +1407,9 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 				switch {
 				case errors.As(herr, &e):
 					if !e.Persistable {
+						haveEventsMutex.Lock()
+						unverifiableState = true
+						haveEventsMutex.Unlock()
 						return
 					}
 				case errors.As(herr, &e1):
@@ -1336,6 +1420,12 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 				case herr == nil:
 					break
 				default:
+					if isDefinitiveStateFetchError(herr) {
+						haveEventsMutex.Lock()
+						unverifiableState = true
+						haveEventsMutex.Unlock()
+						return
+					}
 					t.log.WithFields(logrus.Fields{"missing_event_id": missingEventID}).WithError(herr).Warn("Failed to fetch missing event")
 					// The state cannot be built without this event. Leaving
 					// it out would authorize the new event against the
@@ -1370,15 +1460,17 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		fetchgroup.Wait()
 		if fetchErr != nil {
 			if ctx.Err() == nil {
-				t.inputer.recordFailedState(roomID, eventID)
+				t.inputer.recordFailedState(roomID, eventID, false)
 			}
 			return nil, fetchErr
 		}
 		if unverifiableState && ctx.Err() == nil {
 			// The state response named an event whose copy cannot be verified.
 			// No later gap sharing this parent can complete it either until new
-			// key evidence arrives, so remember the failure.
-			t.inputer.recordFailedState(roomID, eventID)
+			// key evidence arrives, so remember the definitive failure and let
+			// other prev_event branches authorize the event.
+			t.inputer.recordFailedState(roomID, eventID, true)
+			return nil, fmt.Errorf("%w: state response contains an invalid or missing event", errStateDefinitivelyUnavailable)
 		}
 	}
 
@@ -1452,7 +1544,7 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 		}
 	}
 	if t.inputer.recentlyFailedEvent(missingEventID) {
-		return nil, fmt.Errorf("event %s was recently fetched but could not be verified", missingEventID)
+		return nil, fmt.Errorf("event %s was recently fetched but could not be verified: %w", missingEventID, errStateDefinitivelyUnavailable)
 	}
 	var event gomatrixserverlib.PDU
 	found := false

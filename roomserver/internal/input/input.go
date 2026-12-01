@@ -102,19 +102,28 @@ type Inputer struct {
 	// failedEventLookups remembers missing events whose fetched copy could not
 	// be verified. They cannot become usable until new key evidence arrives, so
 	// repeating the fetch for every gap only multiplies the same failure.
-	failedEventLookups sync.Map // event ID -> time.Time
+	failedEventLookups sync.Map // event ID -> failedLookup
 	// failedStateLookups remembers state-before-event lookups that could not be
 	// completed. A batch of events sharing one unfetchable parent must not pay
 	// for the same /state_ids response once per event.
-	failedStateLookups sync.Map // room ID + event ID -> time.Time
+	failedStateLookups sync.Map // room ID + event ID -> failedLookup
 	failedLookupMu     sync.Mutex
 	failedLookupKeys   []failedLookupEntry
 }
 
+// failedLookup records a remembered failure. A definitive failure (the remote
+// answered that the event does not exist, or its copy cannot be verified)
+// cannot start working until new evidence arrives, so a caller can continue
+// with its other input branches. A transient failure must be retried instead.
+type failedLookup struct {
+	failedAt   time.Time
+	definitive bool
+}
+
 type failedLookupEntry struct {
-	cache    *sync.Map
-	key      string
-	failedAt time.Time
+	cache  *sync.Map
+	key    string
+	failed failedLookup
 }
 
 // missingStateFailureTTL bounds how long a failed event/state fetch is
@@ -129,31 +138,32 @@ func failureCacheKey(roomID, eventID string) string {
 	return roomID + "\x00" + eventID
 }
 
-func recentlyFailed(cache *sync.Map, key string) bool {
+func recentlyFailed(cache *sync.Map, key string) (failed, definitive bool) {
 	value, ok := cache.Load(key)
 	if !ok {
-		return false
+		return false, false
 	}
-	failedAt, ok := value.(time.Time)
+	entry, ok := value.(failedLookup)
 	if !ok {
 		cache.Delete(key)
-		return false
+		return false, false
 	}
-	if time.Since(failedAt) >= missingStateFailureTTL {
+	if time.Since(entry.failedAt) >= missingStateFailureTTL {
 		cache.Delete(key)
-		return false
+		return false, false
 	}
-	return true
+	return true, entry.definitive
 }
 
-func (r *Inputer) recordLookupFailure(cache *sync.Map, key string) {
+func (r *Inputer) recordLookupFailure(cache *sync.Map, key string, definitive bool) {
 	now := time.Now()
+	record := failedLookup{failedAt: now, definitive: definitive}
 	r.failedLookupMu.Lock()
 	defer r.failedLookupMu.Unlock()
 	kept := r.failedLookupKeys[:0]
 	for _, entry := range r.failedLookupKeys {
-		if now.Sub(entry.failedAt) >= missingStateFailureTTL {
-			if value, ok := entry.cache.Load(entry.key); ok && value == entry.failedAt {
+		if now.Sub(entry.failed.failedAt) >= missingStateFailureTTL {
+			if value, ok := entry.cache.Load(entry.key); ok && value == entry.failed {
 				entry.cache.Delete(entry.key)
 			}
 			continue
@@ -161,11 +171,11 @@ func (r *Inputer) recordLookupFailure(cache *sync.Map, key string) {
 		kept = append(kept, entry)
 	}
 	r.failedLookupKeys = kept
-	cache.Store(key, now)
-	r.failedLookupKeys = append(r.failedLookupKeys, failedLookupEntry{cache: cache, key: key, failedAt: now})
+	cache.Store(key, record)
+	r.failedLookupKeys = append(r.failedLookupKeys, failedLookupEntry{cache: cache, key: key, failed: record})
 	for len(r.failedLookupKeys) > maxFailedLookupEntries {
 		oldest := r.failedLookupKeys[0]
-		if value, ok := oldest.cache.Load(oldest.key); ok && value == oldest.failedAt {
+		if value, ok := oldest.cache.Load(oldest.key); ok && value == oldest.failed {
 			oldest.cache.Delete(oldest.key)
 		}
 		r.failedLookupKeys = r.failedLookupKeys[1:]
@@ -173,22 +183,29 @@ func (r *Inputer) recordLookupFailure(cache *sync.Map, key string) {
 }
 
 func (r *Inputer) recentlyFailedEvent(eventID string) bool {
-	return r != nil && recentlyFailed(&r.failedEventLookups, eventID)
+	if r == nil {
+		return false
+	}
+	failed, _ := recentlyFailed(&r.failedEventLookups, eventID)
+	return failed
 }
 
 func (r *Inputer) recordFailedEvent(eventID string) {
 	if r != nil {
-		r.recordLookupFailure(&r.failedEventLookups, eventID)
+		r.recordLookupFailure(&r.failedEventLookups, eventID, true)
 	}
 }
 
-func (r *Inputer) recentlyFailedState(roomID, eventID string) bool {
-	return r != nil && recentlyFailed(&r.failedStateLookups, failureCacheKey(roomID, eventID))
+func (r *Inputer) recentlyFailedState(roomID, eventID string) (failed, definitive bool) {
+	if r == nil {
+		return false, false
+	}
+	return recentlyFailed(&r.failedStateLookups, failureCacheKey(roomID, eventID))
 }
 
-func (r *Inputer) recordFailedState(roomID, eventID string) {
+func (r *Inputer) recordFailedState(roomID, eventID string, definitive bool) {
 	if r != nil {
-		r.recordLookupFailure(&r.failedStateLookups, failureCacheKey(roomID, eventID))
+		r.recordLookupFailure(&r.failedStateLookups, failureCacheKey(roomID, eventID), definitive)
 	}
 }
 
