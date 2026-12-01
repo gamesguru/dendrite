@@ -353,7 +353,19 @@ func (d *Database) UpdateNotaryKeys(
 		if err != nil {
 			return err
 		}
-		// update the metadata for the keys
+		// Update the metadata for the keys. A key ID listed in both maps is
+		// retired (MSC4499), so process the active map first and let the
+		// retirement below win; otherwise the retention row would lose its
+		// expired_ts and the retired key would never be evicted.
+		for keyID := range serverKeys.VerifyKeys {
+			_, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
+			if err != nil {
+				return err
+			}
+			if err = d.NotaryServerKeysMetadata.UpsertKeyRetention(ctx, txn, serverName, keyID, 0, true); err != nil {
+				return err
+			}
+		}
 		for keyID, oldKey := range serverKeys.OldVerifyKeys {
 			_, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
 			if err != nil {
@@ -366,15 +378,6 @@ func (d *Database) UpdateNotaryKeys(
 				expiredTS = 1
 			}
 			if err = d.NotaryServerKeysMetadata.UpsertKeyRetention(ctx, txn, serverName, keyID, expiredTS, false); err != nil {
-				return err
-			}
-		}
-		for keyID := range serverKeys.VerifyKeys {
-			_, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
-			if err != nil {
-				return err
-			}
-			if err = d.NotaryServerKeysMetadata.UpsertKeyRetention(ctx, txn, serverName, keyID, 0, true); err != nil {
 				return err
 			}
 		}
