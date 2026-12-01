@@ -16,14 +16,16 @@ import (
 )
 
 type dummyPublisher struct {
-	lock  sync.Mutex
-	count int
+	lock      sync.Mutex
+	count     int
+	published []types.Presence
 }
 
 func (d *dummyPublisher) SendPresence(userID string, presence types.Presence, statusMsg *string) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	d.count++
+	d.published = append(d.published, presence)
 	return nil
 }
 
@@ -231,4 +233,7 @@ func TestRequestPool_cleanPresenceUsesEffectivePresence(t *testing.T) {
 		defer publisher.lock.Unlock()
 		return publisher.count == 1
 	}, time.Second, time.Millisecond*10)
+	publisher.lock.Lock()
+	defer publisher.lock.Unlock()
+	require.Equal(t, []types.Presence{types.PresenceUnavailable}, publisher.published)
 }
