@@ -1070,14 +1070,22 @@ func (r *Inputer) processStateBefore(
 	}
 	// Work out what the history visibility was at the time of the
 	// event.
+	historyVisibilityFound := false
 	for _, event := range stateBeforeEvent {
 		if event.Type() != spec.MRoomHistoryVisibility || !event.StateKeyEquals("") {
 			continue
 		}
 		if hisVis, err := event.HistoryVisibility(); err == nil {
 			historyVisibility = hisVis
+			historyVisibilityFound = true
 			break
 		}
+	}
+	if stateIncomplete && !historyVisibilityFound {
+		// An incomplete snapshot may omit the history visibility, so a missing
+		// entry cannot be treated as the spec default of "shared". Use the
+		// strictest visibility until the snapshot is repaired.
+		historyVisibility = gomatrixserverlib.HistoryVisibilityJoined
 	}
 	return
 }
