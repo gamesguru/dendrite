@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -721,8 +722,8 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 	// returns, so a gap left partly filled below them would be skipped for good;
 	// the fill therefore closes the gap before the page is served, and the page
 	// is read again to include the new events. Backfill is skipped when the
-	// client supplied a `to` bound, and for stream tokens, whose position is in
-	// stream order rather than topology order.
+	// client supplied a `to` bound. A forward page from a stream token is read
+	// by topology, so it is backfilled too.
 	if !r.backwardOrdering && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
 		// A sender/type filter can remove every stored event of a non-empty
 		// range, including the event that marks a gap. The raw range end then
@@ -1579,46 +1580,53 @@ func (r *messagesReq) forwardGapAdvanced(
 }
 
 // extremityAtCursor returns a synthetic backward extremity for the newest
-// stored event at or below the backward cursor, when that event names a parent
-// the sync timeline does not have. It lets pagination fill a gap whose marker
-// is missing instead of treating it as the beginning of the room.
-func (r *messagesReq) extremityAtCursor() map[string][]string {
+// stored event near the backward cursor that names a parent the sync timeline
+// does not have. It lets pagination fill a gap whose marker is missing instead
+// of treating it as the beginning of the room.
+func (r *messagesReq) extremityAtCursor() (map[string][]string, error) {
 	if r.from == nil {
-		return nil
+		return nil, nil
 	}
 	// The backward end token is decremented to sit before the last event on the
 	// previous page, and a late parent can lift that event above the token's
-	// depth. Scan a small window past the token for the newest event whose
-	// parents are incomplete.
+	// depth. So look at a small window on each side of the cursor.
 	const cursorWindow = 200
 	filter := &synctypes.RoomEventFilter{Limit: cursorWindow}
-	start := types.TopologyToken{Depth: types.StreamPosition(math.MaxInt64), PDUPosition: types.StreamPosition(math.MaxInt64)}
-	events, _, _, err := r.snapshot.GetEventsInTopologicalRange(
-		r.ctx, &start, &types.TopologyToken{}, r.roomID, filter, true,
-	)
-	if err != nil || len(events) == 0 {
-		return nil
+	end := types.TopologyToken{Depth: types.StreamPosition(math.MaxInt64), PDUPosition: types.StreamPosition(math.MaxInt64)}
+	above, _, _, err := r.snapshot.GetEventsInTopologicalRange(r.ctx, r.from, &end, r.roomID, filter, false)
+	if err != nil {
+		return nil, fmt.Errorf("read events above the cursor: %w", err)
+	}
+	below, _, _, err := r.snapshot.GetEventsInTopologicalRange(r.ctx, r.from, &types.TopologyToken{}, r.roomID, filter, true)
+	if err != nil {
+		return nil, fmt.Errorf("read events below the cursor: %w", err)
+	}
+	// Nearest the cursor first on each side: the window above is read in
+	// ascending order and the one below in descending order.
+	events := slices.Concat(above, below)
+	var parentIDs []string
+	for _, ev := range events {
+		parentIDs = append(parentIDs, ev.PrevEventIDs()...)
+	}
+	if len(parentIDs) == 0 {
+		return nil, nil
+	}
+	stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(parentIDs))
+	if err != nil {
+		return nil, fmt.Errorf("read parents of events at the cursor: %w", err)
+	}
+	have := make(map[string]struct{}, len(stored))
+	for _, storedEvent := range stored {
+		have[storedEvent.EventID()] = struct{}{}
 	}
 	for _, ev := range events {
-		prevs := ev.PrevEventIDs()
-		if len(prevs) == 0 {
-			continue
-		}
-		stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(prevs))
-		if err != nil {
-			return nil
-		}
-		have := make(map[string]struct{}, len(stored))
-		for _, storedEvent := range stored {
-			have[storedEvent.EventID()] = struct{}{}
-		}
-		for _, prevID := range prevs {
+		for _, prevID := range ev.PrevEventIDs() {
 			if _, ok := have[prevID]; !ok {
-				return map[string][]string{ev.EventID(): prevs}
+				return map[string][]string{ev.EventID(): ev.PrevEventIDs()}, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // handleEmptyEventsSlice handles the case where the initial request to the
@@ -1639,7 +1647,10 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// even though its backward-extremity row is absent (for example after a
 		// cleanup raced the write). Look at the event at the cursor and keep the
 		// gap open rather than reporting the start of the room over it.
-		backwardExtremities = r.extremityAtCursor()
+		backwardExtremities, err = r.extremityAtCursor()
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Set when the only gap to fill is the one the cursor has just passed.
 	justAbove := false

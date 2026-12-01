@@ -716,7 +716,8 @@ func (t *missingStateReq) lookupStateBeforeEvent(ctx context.Context, roomVersio
 
 	// Attempt to fetch the missing state using /state_ids and /events
 	resp, err := t.lookupMissingStateViaStateIDs(ctx, roomID, eventID, roomVersion)
-	if err != nil {
+	// A lookup our caller gave up on says nothing about whether it can succeed.
+	if err != nil && ctx.Err() == nil {
 		t.inputer.recordFailedState(roomID, eventID)
 	}
 	return resp, err
@@ -820,6 +821,10 @@ const maxMissingEventsPerRequest = 20
 // requests one event may make to walk past a capped answer.
 const maxMissingEventExtensions = 10
 
+// maxMissingEventExtensionTime bounds the time those further requests may take
+// together, as the live event waits for them.
+const maxMissingEventExtensionTime = 30 * time.Second
+
 // extendMissingEvents keeps asking /get_missing_events from the oldest event in
 // the previous answer until it reaches history whose state we know. A server
 // caps its answer, so a gap longer than the cap needs more than one request.
@@ -827,7 +832,9 @@ func (t *missingStateReq) extendMissingEvents(
 	ctx context.Context, _ gomatrixserverlib.PDU, roomVersion gomatrixserverlib.RoomVersion,
 	newEvents []gomatrixserverlib.PDU,
 ) ([]gomatrixserverlib.PDU, bool) {
-	for round := 0; round < maxMissingEventExtensions; round++ {
+	ctx, cancel := context.WithTimeout(ctx, maxMissingEventExtensionTime)
+	defer cancel()
+	for round := 0; round < maxMissingEventExtensions && ctx.Err() == nil; round++ {
 		if len(newEvents) == 0 {
 			return newEvents, false
 		}
@@ -888,7 +895,7 @@ func (t *missingStateReq) getMissingEvents(ctx context.Context, e gomatrixserver
 		for attempt := 0; attempt < 2; attempt++ {
 			var m fclient.RespMissingEvents
 			if m, err = t.federation.LookupMissingEvents(ctx, t.virtualHost, server, e.RoomID().String(), fclient.MissingEvents{
-				Limit: 20, //nolint:mnd
+				Limit: maxMissingEventsPerRequest,
 				// The latest event IDs that the sender already has. These are skipped when retrieving the previous events of latest_events.
 				EarliestEvents: latestEvents,
 				// The event IDs to retrieve the previous events for.
@@ -1362,10 +1369,12 @@ func (t *missingStateReq) lookupMissingStateViaStateIDs(ctx context.Context, roo
 		// Wait for the workers to finish.
 		fetchgroup.Wait()
 		if fetchErr != nil {
-			t.inputer.recordFailedState(roomID, eventID)
+			if ctx.Err() == nil {
+				t.inputer.recordFailedState(roomID, eventID)
+			}
 			return nil, fetchErr
 		}
-		if unverifiableState {
+		if unverifiableState && ctx.Err() == nil {
 			// The state response named an event whose copy cannot be verified.
 			// No later gap sharing this parent can complete it either until new
 			// key evidence arrives, so remember the failure.
@@ -1533,7 +1542,9 @@ serverLoop:
 			return t.cacheAndReturn(storedPrunedFallback), nil
 		}
 		t.log.WithError(err).Warnf("Couldn't validate signature of event %q from /event", missingEventID)
-		t.inputer.recordFailedEvent(missingEventID)
+		if ctx.Err() == nil {
+			t.inputer.recordFailedEvent(missingEventID)
+		}
 		return nil, err
 	}
 	return t.cacheAndReturn(event), validationError

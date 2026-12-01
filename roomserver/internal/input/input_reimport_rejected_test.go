@@ -60,7 +60,7 @@ func TestReimportRejectedMessages(t *testing.T) {
 		}
 		require.NoError(t, send(topic))
 		require.ErrorContains(t, send(m1), "stateBeforeEvent")
-		require.Error(t, send(m2))
+		require.ErrorContains(t, send(m2), "not in room")
 
 		roomID, err := spec.NewRoomID(room.ID)
 		require.NoError(t, err)

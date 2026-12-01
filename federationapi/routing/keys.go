@@ -217,6 +217,20 @@ func includesHistorical(criteria map[string]json.RawMessage) bool {
 	return false
 }
 
+// malformedHistoricalFlag reports whether either include_historical name is set
+// to something other than a boolean.
+func malformedHistoricalFlag(criteria map[string]json.RawMessage) bool {
+	for _, name := range []string{"include_historical", "tk.nutra.msc4499.include_historical"} {
+		if raw, ok := criteria[name]; ok {
+			var value *bool
+			if json.Unmarshal(raw, &value) != nil || value == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // conflictingHistoricalFlags reports whether a criteria object sets both the
 // stable and unstable include_historical names to different booleans.
 func conflictingHistoricalFlags(criteria map[string]json.RawMessage) bool {
@@ -312,6 +326,12 @@ func NotaryKeys(
 		_ = json.Unmarshal(body, &sent)
 		for serverName, criteria := range sent.ServerKeys {
 			for _, rawCriteria := range criteria {
+				if malformedHistoricalFlag(rawCriteria) {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam("include_historical must be a boolean"),
+					}
+				}
 				if conflictingHistoricalFlags(rawCriteria) {
 					return util.JSONResponse{
 						Code: http.StatusBadRequest,
