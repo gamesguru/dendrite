@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -777,7 +778,7 @@ func TestGetMembership(t *testing.T) {
 		request          func(t *testing.T, room *test.Room) *http.Request
 		wantOK           bool
 		wantMemberCount  int
-		useSleep         bool // :/
+		waitAs           string
 	}{
 		{
 			name: "/members - Alice joined",
@@ -813,7 +814,9 @@ func TestGetMembership(t *testing.T) {
 					"membership": "join",
 				}, test.WithStateKey(bob.ID))
 			},
-			useSleep:        true,
+			// Alice's initial sync after leaving does not contain the leave
+			// timeline. Bob remains joined and can observe the room events.
+			waitAs:          bobDev.AccessToken,
 			wantOK:          true,
 			wantMemberCount: 1,
 		},
@@ -832,7 +835,8 @@ func TestGetMembership(t *testing.T) {
 					"membership": "leave",
 				}, test.WithStateKey(alice.ID))
 			},
-			useSleep:        true,
+			// Wait as Bob, who remains joined after Alice leaves.
+			waitAs:          bobDev.AccessToken,
 			wantOK:          true,
 			wantMemberCount: 2,
 		},
@@ -851,7 +855,6 @@ func TestGetMembership(t *testing.T) {
 					"membership": "join",
 				}, test.WithStateKey(bob.ID))
 			},
-			useSleep:        true,
 			wantOK:          true,
 			wantMemberCount: 1,
 		},
@@ -938,16 +941,17 @@ func TestGetMembership(t *testing.T) {
 					t.Fatalf("failed to send events: %v", err)
 				}
 
-				// wait for the events to come down sync
-				if tc.useSleep {
-					time.Sleep(time.Millisecond * 100)
-				} else {
-					syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
-						// wait for the last sent eventID to come down sync
-						path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, room.Events()[len(room.Events())-1].EventID())
-						return gjson.Get(syncBody, path).Exists()
-					})
+				// Wait for sync to project the event that /members will use. For
+				// leave cases, use Bob because Alice's initial sync after leaving
+				// does not include the leave event.
+				waitAs := tc.waitAs
+				if waitAs == "" {
+					waitAs = aliceDev.AccessToken
 				}
+				eventID := room.Events()[len(room.Events())-1].EventID()
+				syncUntil(t, routers, waitAs, false, func(syncBody string) bool {
+					return strings.Contains(syncBody, eventID)
+				})
 
 				w := httptest.NewRecorder()
 				routers.Client.ServeHTTP(w, tc.request(t, room))
@@ -1496,19 +1500,27 @@ func syncUntil(t *testing.T,
 	if skip {
 		return
 	}
-	// loop on /sync until we receive the last send message or timeout after 5 seconds, since we don't know if the message made it
-	// to the syncAPI when hitting /sync
-	done := make(chan bool)
-	defer close(done)
+	// Loop on /sync until the event arrives or the overall timeout expires.
+	// Cancel an outstanding request on timeout so it cannot outlive the test
+	// and use the database after cleanup.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
 	go func() {
 		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			w := httptest.NewRecorder()
-			routers.Client.ServeHTTP(w, test.NewRequest(t, "GET", "/_matrix/client/v3/sync", test.WithQueryParams(map[string]string{
+			req := test.NewRequest(t, "GET", "/_matrix/client/v3/sync", test.WithQueryParams(map[string]string{
 				"access_token": accessToken,
 				"timeout":      "1000",
-			})))
+			})).WithContext(ctx)
+			routers.Client.ServeHTTP(w, req)
 			if checkFunc(w.Body.String()) {
-				done <- true
+				close(done)
 				return
 			}
 		}
@@ -1516,7 +1528,7 @@ func syncUntil(t *testing.T,
 
 	select {
 	case <-done:
-	case <-time.After(time.Second * 5):
+	case <-ctx.Done():
 		t.Fatalf("Timed out waiting for messages")
 	}
 }
