@@ -229,7 +229,9 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 	// Both sets are left out of the response: sync must not show an unauthorized
 	// event, or store a redaction that never redacted its target. Only the
 	// authorization failures are reported to sync, which stops requesting them.
-	// Unvalidated redactions keep their markers so a later backfill retries them.
+	// Unvalidated events keep their markers so a later backfill retries them;
+	// this includes redactions that failed signature verification and events
+	// whose authorization lookup failed.
 	authFailed := make(map[string]struct{})
 	unvalidated := make(map[string]struct{})
 	phaseStarted = time.Now()
@@ -390,7 +392,10 @@ func markUnvalidatedBackfillRedaction(ev gomatrixserverlib.PDU, unvalidated map[
 // recover before-state and apply redactions. An event that failed signature
 // verification stays in the response, unless it is a redaction, so the backfill
 // cursor can move past it; such a redaction is added to unvalidated. An event
-// that failed authorization is added to authFailed whatever its type.
+// that failed authorization is added to authFailed whatever its type. If the
+// authorization check could not run because a lookup failed, the event is added
+// to unvalidated instead, so it is withheld without being reported as failed
+// and the gap is retried later.
 func checkBackfillEvent(
 	ctx context.Context,
 	ev gomatrixserverlib.PDU,
@@ -413,12 +418,44 @@ func checkBackfillEvent(
 	// fails. Do not infer that authorization ran from cached before-state:
 	// resolving another event can populate this event's state entry too.
 	// Re-run both authorization checks before using any returned event.
-	if err := verifyBackfillEventAuthorization(ctx, ev, provideEvents, stateProvider, userIDForSender, onAuthFailure); err != nil {
+	lookupFailed := false
+	provideEventsWithStatus := func(version gomatrixserverlib.RoomVersion, eventIDs []string) ([]gomatrixserverlib.PDU, error) {
+		events, err := provideEvents(version, eventIDs)
+		lookupFailed = lookupFailed || err != nil
+		return events, err
+	}
+	stateProviderWithStatus := backfillStateProvider{StateProvider: stateProvider, lookupFailed: &lookupFailed}
+	if err := verifyBackfillEventAuthorization(ctx, ev, provideEventsWithStatus, stateProviderWithStatus, userIDForSender, onAuthFailure); err != nil {
+		if lookupFailed {
+			// A lookup failure says nothing about the event's authorization. Keep
+			// it out of the response, but do not report an authorization failure:
+			// that would let sync delete the gap marker and never retry the lookup.
+			unvalidated[ev.EventID()] = struct{}{}
+			logger.WithError(err).Warn("backfillViaFederation: could not verify event authorization; leaving it for a later retry")
+			return false
+		}
 		logger.WithError(err).Warn("backfillViaFederation: dropping event that failed authorization")
 		authFailed[ev.EventID()] = struct{}{}
 		return false
 	}
 	return true
+}
+
+type backfillStateProvider struct {
+	gomatrixserverlib.StateProvider
+	lookupFailed *bool
+}
+
+func (p backfillStateProvider) StateIDsBeforeEvent(ctx context.Context, ev gomatrixserverlib.PDU) ([]string, error) {
+	ids, err := p.StateProvider.StateIDsBeforeEvent(ctx, ev)
+	*p.lookupFailed = *p.lookupFailed || err != nil
+	return ids, err
+}
+
+func (p backfillStateProvider) StateBeforeEvent(ctx context.Context, version gomatrixserverlib.RoomVersion, ev gomatrixserverlib.PDU, ids []string) (map[string]gomatrixserverlib.PDU, error) {
+	state, err := p.StateProvider.StateBeforeEvent(ctx, version, ev, ids)
+	*p.lookupFailed = *p.lookupFailed || err != nil
+	return state, err
 }
 
 func verifyBackfillEventAuthorization(

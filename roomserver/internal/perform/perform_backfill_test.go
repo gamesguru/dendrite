@@ -976,3 +976,70 @@ func TestBackfillRechecksAuthorizationAfterSignatureRecheckPasses(t *testing.T) 
 	require.False(t, usable)
 	require.True(t, included)
 }
+
+type failingStateProvider struct{}
+
+func (failingStateProvider) StateIDsBeforeEvent(context.Context, gomatrixserverlib.PDU) ([]string, error) {
+	return nil, errors.New("state lookup failed")
+}
+
+func (failingStateProvider) StateBeforeEvent(
+	context.Context, gomatrixserverlib.RoomVersion, gomatrixserverlib.PDU, []string,
+) (map[string]gomatrixserverlib.PDU, error) {
+	return nil, errors.New("state lookup failed")
+}
+
+func TestBackfillLookupFailureDoesNotCloseGap(t *testing.T) {
+	verImpl := gomatrixserverlib.MustGetRoomVersion(gomatrixserverlib.RoomVersionV10)
+	newEvent := func(body string) gomatrixserverlib.PDU {
+		ev, err := verImpl.NewEventFromTrustedJSON([]byte(body), false)
+		require.NoError(t, err)
+		return ev
+	}
+	userIDForSender := func(_ spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+		return senderID.ToUserID(), nil
+	}
+
+	// The event needs an auth event, but reading the auth chain fails.
+	authLookupFailed := newEvent(`{"type":"m.room.message","room_id":"!r:test","sender":"@a:test",` +
+		`"content":{},"origin_server_ts":2,"depth":2,"prev_events":[],"auth_events":["$missing"]}`)
+	// The auth chain succeeds, but the before-state lookup fails.
+	stateLookupFailed := newEvent(`{"type":"m.room.create","room_id":"!r:test","sender":"@a:test",` +
+		`"state_key":"","content":{"creator":"@a:test","room_version":"10"},` +
+		`"origin_server_ts":1,"depth":1,"prev_events":[],"auth_events":[]}`)
+
+	cases := []struct {
+		name          string
+		ev            gomatrixserverlib.PDU
+		provideEvents gomatrixserverlib.EventProvider
+		stateProvider gomatrixserverlib.StateProvider
+	}{
+		{
+			name: "auth chain lookup",
+			ev:   authLookupFailed,
+			provideEvents: func(gomatrixserverlib.RoomVersion, []string) ([]gomatrixserverlib.PDU, error) {
+				return nil, errors.New("database unavailable")
+			},
+			stateProvider: staticStateProvider{},
+		},
+		{
+			name: "before-state lookup",
+			ev:   stateLookupFailed,
+			provideEvents: func(gomatrixserverlib.RoomVersion, []string) ([]gomatrixserverlib.PDU, error) {
+				return nil, nil
+			},
+			stateProvider: failingStateProvider{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			authFailed := make(map[string]struct{})
+			unvalidated := make(map[string]struct{})
+			usable := checkBackfillEvent(t.Context(), tc.ev, map[string]struct{}{}, authFailed, unvalidated,
+				tc.provideEvents, tc.stateProvider, userIDForSender, func() {})
+			require.False(t, usable)
+			require.Empty(t, authFailed, "a lookup failure must not be reported as an authorization failure")
+			require.False(t, includeBackfillEventInResponse(tc.ev, authFailed, unvalidated))
+		})
+	}
+}

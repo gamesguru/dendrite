@@ -92,9 +92,12 @@ type Database interface {
 	// GetNotaryKeyHistory returns one page of retained responses for the server
 	// that contain one of optKeyIDs, including payloads superseded in metadata.
 	// An empty optKeyIDs matches every retained response, and limit <= 0 returns
-	// all remaining payloads. from is the canonical payload digest after which to
-	// resume; the returned cursor is empty when no further payloads remain.
-	// Returns api.ErrUnknownHistoricalCursor when from is not a retained payload.
+	// all remaining payloads. from is an opaque cursor returned by an earlier
+	// page; it remains valid when a payload is re-signed with a later
+	// valid_until_ts, and a plain canonical payload digest is accepted as a
+	// legacy cursor. The returned cursor is empty when no further payloads
+	// remain.
+	// Returns api.ErrUnknownHistoricalCursor when from is not a usable cursor.
 	GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string) ([]gomatrixserverlib.ServerKeys, string, error)
 	// DeleteExpiredEDUs cleans up expired EDUs
 	DeleteExpiredEDUs(ctx context.Context) error

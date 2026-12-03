@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -496,8 +497,11 @@ func (d *Database) GetNotaryKeysIncludingExpired(
 // GetNotaryKeyHistory returns one deterministic page of retained responses for
 // the server that contain one of optKeyIDs. It does not use the ordinary
 // metadata selection. The page is ordered by descending valid_until_ts, then
-// ascending canonical payload digest. The from argument resumes after that
-// digest; the returned cursor is empty when no further payloads remain.
+// ascending canonical payload digest. The from argument resumes after the
+// position encoded in a previously returned cursor, even if the payload at that
+// position has since been re-signed or pruned; the returned cursor is empty when
+// no further payloads remain. A plain canonical payload digest is still accepted
+// as a legacy cursor.
 func (d *Database) GetNotaryKeyHistory(
 	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string,
 ) (sks []gomatrixserverlib.ServerKeys, next string, err error) {
@@ -583,10 +587,30 @@ func (d *Database) GetNotaryKeyHistory(
 		start := 0
 		if from != "" {
 			start = -1
-			for i := range items {
-				if items[i].digest == from {
-					start = i + 1
-					break
+			cursor, decodeErr := base64.RawURLEncoding.DecodeString(from)
+			if decodeErr == nil {
+				switch {
+				case len(cursor) == sha256.Size:
+					// Cursors issued before the timestamp encoding was added were
+					// the canonical payload digest itself.
+					for i := range items {
+						if items[i].digest == from {
+							start = i + 1
+							break
+						}
+					}
+				case len(cursor) >= 8:
+					// Resume after the encoded sort position rather than looking
+					// for the payload. The payload may have been replaced by a
+					// newer valid_until_ts for the same body, or pruned.
+					cursorTS := spec.Timestamp(binary.BigEndian.Uint64(cursor[:8]))
+					cursorDigest := string(cursor[8:])
+					start = sort.Search(len(items), func(i int) bool {
+						if items[i].keys.ValidUntilTS != cursorTS {
+							return items[i].keys.ValidUntilTS < cursorTS
+						}
+						return items[i].digest > cursorDigest
+					})
 				}
 			}
 			if start < 0 {
@@ -604,7 +628,12 @@ func (d *Database) GetNotaryKeyHistory(
 			sks = append(sks, items[i].keys)
 		}
 		if end < len(items) && end > start {
-			next = items[end-1].digest
+			// Encode the sort position (valid_until_ts and digest), not a row
+			// identity, so refreshing the same body does not invalidate it.
+			cursor := make([]byte, 8+len(items[end-1].digest))
+			binary.BigEndian.PutUint64(cursor[:8], uint64(items[end-1].keys.ValidUntilTS))
+			copy(cursor[8:], items[end-1].digest)
+			next = base64.RawURLEncoding.EncodeToString(cursor)
 		}
 		return nil
 	})
