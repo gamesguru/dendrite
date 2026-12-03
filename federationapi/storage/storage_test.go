@@ -522,7 +522,7 @@ func TestNotaryHistoryCursorSurvivesBodyRefresh(t *testing.T) {
 	}
 
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
-		db, closeDB := mustCreateFederationDatabase(t, dbType)
+		db, closeDB := mustCreateFederationDatabase(t, dbType) //nolint:contextcheck // helper does not accept a context
 		defer closeDB()
 
 		now := time.Now()

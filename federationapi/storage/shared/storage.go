@@ -28,7 +28,10 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 )
 
-const maxRetainedRetiredServerKeys = 3000
+const (
+	maxRetainedRetiredServerKeys = 3000
+	notaryCursorTimestampSize    = 8
+)
 
 type Database struct {
 	DB                       *sql.DB
@@ -599,12 +602,12 @@ func (d *Database) GetNotaryKeyHistory(
 							break
 						}
 					}
-				case len(cursor) >= 8:
+				case len(cursor) >= notaryCursorTimestampSize:
 					// Resume after the encoded sort position rather than looking
 					// for the payload. The payload may have been replaced by a
 					// newer valid_until_ts for the same body, or pruned.
-					cursorTS := spec.Timestamp(binary.BigEndian.Uint64(cursor[:8]))
-					cursorDigest := string(cursor[8:])
+					cursorTS := spec.Timestamp(binary.BigEndian.Uint64(cursor[:notaryCursorTimestampSize]))
+					cursorDigest := string(cursor[notaryCursorTimestampSize:])
 					start = sort.Search(len(items), func(i int) bool {
 						if items[i].keys.ValidUntilTS != cursorTS {
 							return items[i].keys.ValidUntilTS < cursorTS
@@ -630,9 +633,9 @@ func (d *Database) GetNotaryKeyHistory(
 		if end < len(items) && end > start {
 			// Encode the sort position (valid_until_ts and digest), not a row
 			// identity, so refreshing the same body does not invalidate it.
-			cursor := make([]byte, 8+len(items[end-1].digest))
-			binary.BigEndian.PutUint64(cursor[:8], uint64(items[end-1].keys.ValidUntilTS))
-			copy(cursor[8:], items[end-1].digest)
+			cursor := make([]byte, notaryCursorTimestampSize+len(items[end-1].digest))
+			binary.BigEndian.PutUint64(cursor[:notaryCursorTimestampSize], uint64(items[end-1].keys.ValidUntilTS))
+			copy(cursor[notaryCursorTimestampSize:], items[end-1].digest)
 			next = base64.RawURLEncoding.EncodeToString(cursor)
 		}
 		return nil
