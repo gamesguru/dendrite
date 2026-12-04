@@ -147,18 +147,21 @@ func (d *Database) StreamEventsToEvents(ctx context.Context, device *userapi.Dev
 			if *deviceSenderID != in[i].SenderID() {
 				continue
 			}
-			// Delayed events (MSC4140) carry their delay ID, which every
-			// device of the sender may see, instead of a transaction ID.
-			field := "transaction_id"
+			// Delayed events (MSC4140) carry their delay ID, under its stable
+			// and unstable keys, which every device of the sender may see,
+			// instead of a transaction ID.
+			fields := []string{"transaction_id"}
 			if in[i].TransactionID.SessionID == api.DelayedEventSessionID {
-				field = `org\.matrix\.msc4140\.delay_id` // an sjson path
+				fields = []string{"delay_id", `org\.matrix\.msc4140\.delay_id`} // sjson paths
 			} else if device.SessionID != in[i].TransactionID.SessionID {
 				continue
 			}
-			if err = out[i].SetUnsignedField(field, in[i].TransactionID.TransactionID); err != nil {
-				logrus.WithFields(logrus.Fields{
-					"event_id": out[i].EventID(),
-				}).WithError(err).Warnf("Failed to add transaction ID to event")
+			for _, field := range fields {
+				if err = out[i].SetUnsignedField(field, in[i].TransactionID.TransactionID); err != nil {
+					logrus.WithFields(logrus.Fields{
+						"event_id": out[i].EventID(),
+					}).WithError(err).Warnf("Failed to add transaction ID to event")
+				}
 			}
 		}
 	}

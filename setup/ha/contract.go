@@ -101,8 +101,10 @@ var release = Contract{
 // Level 32 marks unfinished sliding-sync positions so cleanup can remove only
 // those. Older builds ignore both changes. Level 33 indexes notary payloads by
 // server and records the server-key migrations; older builds ignore both.
+// Level 34 adds the roomserver_rooms.resync_repair_pending marker and the
+// roomserver_reported_users table; older builds ignore both.
 const (
-	releaseLevel           = 33
+	releaseLevel           = 34
 	rollbackToLevel        = 27
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

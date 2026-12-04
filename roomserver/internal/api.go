@@ -264,6 +264,12 @@ func (r *RoomserverInternalAPI) SetFederationAPI(fsAPI fsAPI.RoomserverFederatio
 		})
 	}
 
+	// Repair rooms whose partial state resync finished before resyncs
+	// repaired the forward extremities themselves.
+	r.ProcessContext.Go(func() {
+		r.RepairResyncedRooms(r.ProcessContext.Context())
+	})
+
 	// When auto-purge is enabled, sweep any rooms that are already eligible
 	// at startup (e.g. left over from a previous run, or from a crash
 	// mid-purge during the previous shutdown).
@@ -495,6 +501,18 @@ func (r *RoomserverInternalAPI) QueryAdminRoomReports(
 	ctx context.Context, from, limit uint64, backwards bool, userID, roomID string,
 ) ([]api.QueryAdminRoomReportsResponse, int64, error) {
 	return r.DB.QueryAdminRoomReports(ctx, from, limit, backwards, userID, roomID)
+}
+
+// InsertReportedUser stores a user report (MSC4260).
+func (r *RoomserverInternalAPI) InsertReportedUser(ctx context.Context, targetUserID, reportingUserID, reason string) (int64, error) {
+	return r.DB.InsertReportedUser(ctx, targetUserID, reportingUserID, reason)
+}
+
+// QueryAdminUserReports lists user reports for the admin API (MSC4260).
+func (r *RoomserverInternalAPI) QueryAdminUserReports(
+	ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string,
+) ([]api.QueryAdminUserReportsResponse, int64, error) {
+	return r.DB.QueryAdminUserReports(ctx, from, limit, backwards, userID, targetUserID)
 }
 
 // MSC3706 Partial State Join methods.

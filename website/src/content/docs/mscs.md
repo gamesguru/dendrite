@@ -95,8 +95,8 @@ State events, and aggregations that arrive with events over federation, are neve
 | [MSC2403](https://github.com/matrix-org/matrix-spec-proposals/pull/2403) | Knocking | 1.1 | Implemented: `/knock`, `make_knock` and `send_knock`, `rooms.knock` in `/sync` and knocked rooms in sliding sync. A knock is rescinded with `/leave`. Kicks and bans that end an invite or knock are also sent to the target's server when it is not in the room |
 | [MSC2367](https://github.com/matrix-org/matrix-spec-proposals/pull/2367) | Reasons in all membership events | 1.1 | Implemented: `/join`, `/leave`, `/invite`, `/kick`, `/ban`, `/unban` and `/knock` accept `reason`. A leave through another server adds the reason to the `make_leave` template |
 | [MSC3820](https://github.com/matrix-org/matrix-spec-proposals/pull/3820) | Room version 11 | 1.8 | Implemented: includes the redaction changes of MSC2174 and MSC3821 |
-| [MSC3266](https://github.com/matrix-org/matrix-spec-proposals/pull/3266) | Room summary API | 1.15 | Implemented |
-| [MSC3765](https://github.com/matrix-org/matrix-spec-proposals/pull/3765) | Rich text in room topics | 1.15 | Not implemented |
+| [MSC3266](https://github.com/matrix-org/matrix-spec-proposals/pull/3266) | Room summary API | 1.15 | Implemented: `GET /_matrix/client/v1/room_summary/{roomIdOrAlias}`, and client and federation `/hierarchy` rooms carry `room_version` and, for encrypted rooms, `encryption`. Summaries of remote rooms keep both fields when the remote server sends them |
+| [MSC3765](https://github.com/matrix-org/matrix-spec-proposals/pull/3765) | Rich text in room topics | 1.15 | Implemented: `createRoom` with `topic` adds a `text/plain` representation in `m.topic`. `/publicRooms`, `/hierarchy`, room summaries and `/search` use the first `text/plain` representation in `m.topic` (a missing `mimetype` counts as `text/plain`) and fall back to the `topic` key |
 | [MSC4267](https://github.com/matrix-org/matrix-spec-proposals/pull/4267) | Forget room on leave ([`m.forget_forced_upon_leave` capability](https://spec.matrix.org/v1.18/client-server-api/#mforget_forced_upon_leave-capability)) | 1.18 | Implemented (opt-in via [`auto_forget_on_leave`](/administration/auto-forget-on-leave/)) |
 
 ## Registration
@@ -116,6 +116,7 @@ State events, and aggregations that arrive with events over federation, are neve
 | [MSC3939](https://github.com/matrix-org/matrix-spec-proposals/pull/3939) | Account locking | 1.12 | Implemented: see [account locking](#account-locking) |
 | [MSC3823](https://github.com/matrix-org/matrix-spec-proposals/pull/3823) | Account suspension | 1.13 | Implemented: see [account suspension](#account-suspension) |
 | [MSC4151](https://github.com/matrix-org/matrix-spec-proposals/pull/4151) | Reporting rooms | 1.13 | Implemented: `POST /_matrix/client/v3/rooms/{roomId}/report` stores a report with a `reason`, which may be empty, for rooms this server knows, whether or not the reporter is in them; unknown rooms return 404 `M_NOT_FOUND`. Administrators list reports with `GET /_synapse/admin/v1/room_reports` (see the [admin API](/administration/adminapi/)) |
+| [MSC4260](https://github.com/matrix-org/matrix-spec-proposals/pull/4260) | Reporting users | 1.14 | Implemented: `POST /_matrix/client/v3/users/{userId}/report` stores a report with a `reason`, which may be empty, whether or not the reporter shares a room with the user. Local users without an account return 404 `M_NOT_FOUND`; remote users cannot be checked, so any valid remote user ID is accepted. Administrators list reports with `GET /_synapse/admin/v1/user_reports` (see the [admin API](/administration/adminapi/)) |
 | [MSC4323](https://github.com/matrix-org/matrix-spec-proposals/pull/4323) | User suspension and locking endpoints | 1.18 | Implemented: `GET` and `PUT /_matrix/client/v1/admin/lock/{userId}` and `/admin/suspend/{userId}`, and `/capabilities` reports `m.account_moderation` to administrators. With [MSC3861](#msc3861-oidc-delegated-authentication), only suspension is available (`lock: false`) |
 
 ### Erasure
@@ -269,14 +270,24 @@ Ephemeral data from before the application service enabled the option, or from w
 
 | MSC | Title | Spec | Status |
 | --- | --- | --- | --- |
-| [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140) | Cancellable delayed events | N/A | Implemented, disabled by default: see [delayed events](#delayed-events) |
+| [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140) | Cancellable delayed events | N/A (accepted) | Implemented with stable and unstable endpoints, disabled by default: see [delayed events](#delayed-events) |
 | [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143) | MatrixRTC transport discovery | N/A | Implemented (configure via [`rtc_foci`](/administration/matrixrtc/)) |
 
 ### Delayed events
 
 [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140) lets a client schedule an event for the server to send later, unless the client restarts or cancels the schedule first.
 Element Call uses it to end the call membership of a client that crashes or loses its connection; see [MatrixRTC](/administration/matrixrtc/#delayed-events).
-Zendrite implements the unstable API that matrix-js-sdk and Synapse use:
+The MSC has been accepted but is not part of a spec release yet.
+Zendrite implements its stable endpoints, which `org.matrix.msc4140.stable` in `/versions` announces:
+
+- `PUT /_matrix/client/v3/rooms/{roomId}/delayed_event/{eventType}/{txnId}` schedules an event from a body of `delay_ms`, `content` and an optional `state_key`, and returns `{"delay_id": ...}`.
+- `POST /_matrix/client/v1/delayed_events/{delayId}/{cancel|restart|send}` manages one of the user's scheduled events.
+- `GET /_matrix/client/v1/delayed_events/{delayId}` returns one of the user's delayed events, including a `finalised` object once it was sent, canceled or failed.
+
+All three need an access token and are open to guests.
+There is no stable list endpoint, which the MSC leaves to [MSC4486](https://github.com/matrix-org/matrix-spec-proposals/pull/4486).
+
+Zendrite also keeps the unstable API that matrix-js-sdk and Synapse use:
 
 - The `org.matrix.msc4140.delay` query parameter, in milliseconds, on `PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}` and `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}` schedules the event and returns `{"delay_id": ...}` instead of an event ID.
 - `PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{roomId}/delayed_event/{eventType}/{txnId}` schedules an event from a body of `delay_ms`, `content` and an optional `state_key`.
@@ -287,18 +298,19 @@ Zendrite implements the unstable API that matrix-js-sdk and Synapse use:
   The list is not paginated, so `from` is ignored.
 
 When scheduling, the event is built against the room's current state, so a malformed event, or one the user may not send, is refused at once.
-A delay must be a positive integer; one above the maximum fails with 400 `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE`, and a user with as many events scheduled as allowed gets 429 `M_LIMIT_EXCEEDED` with `Retry-After` set to when their next event is due.
+A delay must be a positive integer; one above the maximum fails with 400 `M_DELAY_TOO_LARGE` on the stable endpoint and `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` on the unstable ones, and a user with as many events scheduled as allowed gets 429 `M_LIMIT_EXCEEDED` with `Retry-After` set to when their next event is due.
 When delayed events are disabled, scheduling fails with 403 `M_FORBIDDEN`.
 
 At its send time, the event is built from the room state at that moment and sent through the same path as a client's send, including the authorization checks.
 A failure is recorded as the event's `finalised.error` and is not retried.
 The `send` action differs: if sending fails, it returns the error and keeps the event scheduled.
-The sent event carries `org.matrix.msc4140.delay_id` in its `unsigned` data in the sender's `/sync`, and no `transaction_id`.
+The sent event carries its delay ID as both `delay_id` and `org.matrix.msc4140.delay_id` in its `unsigned` data in the sender's `/sync`, and no `transaction_id`.
 A message event scheduled with `org.matrix.msc4354.sticky_duration_ms`, through either scheduling endpoint, is sent as a [sticky event](#sticky-events), whose sticky period starts when it is sent.
 As for a direct send, the parameter is ignored for state events.
 
 Retrying an action is safe: `send` succeeds for an event that was already sent, and `cancel` for one that was already canceled or failed.
-Other actions on a finalized event return 404 `M_NOT_FOUND` as in Synapse, rather than the 409 of the current MSC text, because matrix-js-sdk schedules a new delayed leave event when a restart finds none.
+On the stable endpoints, an action that conflicts with how the event was finalized, such as restarting one that was sent, returns 409, and another user's delay ID returns 404 `M_NOT_FOUND`.
+The unstable endpoints return 404 `M_NOT_FOUND` for a conflict, as Synapse does, because older matrix-js-sdk versions schedule a new delayed leave event only when a restart finds none.
 
 A user's scheduled state event is canceled when another user changes the same state, and all of a user's delayed events are deleted when the account is deactivated.
 Finalized events are kept for seven days, and at most 1000 per user.
@@ -307,7 +319,7 @@ Delayed events are stored in the user API database and sent by the process that 
 In HA deployments, that is the active process: a successor picks up the schedule from the database, and resends any event its predecessor was sending when it stopped.
 The resend uses the same roomserver transaction, keyed by the delay ID, so an event that did reach the room is not sent twice.
 
-`/versions` advertises `org.matrix.msc4140` while delayed events are enabled, and `/capabilities` reports the limits as `org.matrix.msc4140.delayed_events`, where a `max_delay_ms` of 0 means disabled.
+`/versions` advertises `org.matrix.msc4140` and `org.matrix.msc4140.stable` while delayed events are enabled, and `/capabilities` reports the limits as both `m.delayed_events` and `org.matrix.msc4140.delayed_events`, where a `max_delay_ms` of 0 means disabled.
 
 ## Opt-in MSCs
 
