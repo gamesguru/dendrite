@@ -253,9 +253,8 @@ func (u *latestEventsUpdater) applyOwnKeyChange(
 		return u.oldStateNID, nil
 	}
 
-	// A later state block overrides earlier ones for the same key, so when
-	// every removed key is replaced by an added entry the change is a single
-	// block appended to the current snapshot's blocks.
+	// HAMT deltas replace entries by key, so when every removed key is replaced
+	// by an added entry the change can be stored as one delta.
 	replaced := make(map[types.StateKeyTuple]struct{}, len(added))
 	for _, e := range added {
 		replaced[e.StateKeyTuple] = struct{}{}
@@ -267,7 +266,7 @@ func (u *latestEventsUpdater) applyOwnKeyChange(
 			break
 		}
 	}
-	// AddState may filter its state argument in place, so hand it a copy.
+	// AddStateDelta may filter its changed entries in place, so hand it a copy.
 	delta := append([]types.StateEntry(nil), added...)
 
 	if appendOnly {
@@ -282,8 +281,7 @@ func (u *latestEventsUpdater) applyOwnKeyChange(
 		// rebuilding the full state below.
 	}
 
-	// Otherwise a key is dropped outright, which blocks cannot express, so
-	// store the full resulting state.
+	// A delta cannot drop a key outright, so rebuild the full resulting state.
 	current, err := roomState.LoadStateAtSnapshot(ctx, u.oldStateNID)
 	if err != nil {
 		return 0, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)

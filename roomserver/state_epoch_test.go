@@ -231,7 +231,7 @@ func TestRepairResyncedRooms(t *testing.T) {
 
 		internalAPI, ok := rsAPI.(*rsinternal.RoomserverInternalAPI)
 		require.True(t, ok)
-		internalAPI.RepairResyncedRooms(ctx)
+		require.NoError(t, internalAPI.RepairResyncedRooms(ctx))
 
 		pending, err = db.ResyncRepairPendingRooms(ctx)
 		require.NoError(t, err)

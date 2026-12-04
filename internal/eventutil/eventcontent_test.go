@@ -22,6 +22,7 @@ func TestPlainTextTopic(t *testing.T) {
 		"null topic":        {`{"topic":null}`, ""},
 		"non-string topic":  {`{"topic":42}`, ""},
 		"implicit mimetype": {`{"topic":"old","m.topic":{"m.text":[{"body":"new"}]}}`, "new"},
+		"empty mimetype":    {`{"topic":"old","m.topic":{"m.text":[{"body":"new","mimetype":""}]}}`, "new"},
 		"plain after html":  {`{"topic":"old","m.topic":{"m.text":[{"body":"<b>x</b>","mimetype":"text/html"},{"body":"x","mimetype":"text/plain"}]}}`, "x"},
 		"html only":         {`{"topic":"old","m.topic":{"m.text":[{"body":"<b>x</b>","mimetype":"text/html"}]}}`, "old"},
 		"empty block":       {`{"topic":"old","m.topic":{"m.text":[]}}`, "old"},
@@ -40,4 +41,16 @@ func TestNewTopicContent(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"topic":"hello","m.topic":{"m.text":[{"body":"hello","mimetype":"text/plain"}]}}`, string(content))
 	require.Equal(t, "hello", PlainTextTopic(content))
+}
+
+func TestTopicContentPreservesRepresentations(t *testing.T) {
+	content, err := json.Marshal(TopicContent{
+		Topic: "legacy",
+		MTopic: &TopicContentBlock{Text: []TextRepresentation{
+			{Body: "plain", Mimetype: "text/plain"},
+			{Body: "html", Mimetype: "text/html"},
+		}},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"topic":"legacy","m.topic":{"m.text":[{"body":"plain","mimetype":"text/plain"},{"body":"html","mimetype":"text/html"}]}}`, string(content))
 }

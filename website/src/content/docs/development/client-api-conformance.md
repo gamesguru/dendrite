@@ -168,7 +168,7 @@ The [v1.14 changes](https://spec.matrix.org/v1.14/changelog/) add user reports, 
 | --- | --- | --- |
 | Reporting users (MSC4260) | `clientapi/routing/report_event.go` serves `POST /v3/users/{userId}/report` and stores reports in `roomserver_reported_users`; `clientapi/user_report_test.go` covers local and remote users, errors and the admin listing. | Implemented; reports of remote users are accepted without a check. |
 | `server_name` removed from `/join` and `/knock` (MSC4213) | `clientapi/routing/joinroom.go` and `knock.go` read `via` and only fall back to `server_name` when `via` is absent. | Compliant; the fallback keeps older clients working. |
-| Default room version 11 (MSC4239) | `room_server.default_room_version` defaults to room version 12, which `/capabilities` reports as `default`. | Compliant; the default is the server's choice, and the spec recommends a stable version, which 12 is. |
+| Default room version 11 (MSC4239) | `room_server.default_room_version` defaults to room version 12, which `/capabilities` reports as `default`. | Deviation: v1.14 changed the default to room version 11; Zendrite currently chooses version 12. See the [v1.14 room version specification](https://spec.matrix.org/v1.14/rooms/). |
 
 ### v1.15
 

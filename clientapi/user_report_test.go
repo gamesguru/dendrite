@@ -112,6 +112,7 @@ func TestReportUser(t *testing.T) {
 		require.Equal(t, http.StatusOK, code, res.Raw)
 		require.EqualValues(t, 1, res.Get("total").Int(), res.Raw)
 		require.Equal(t, alice.ID, res.Get("user_reports.0.user_id").Str)
+		require.True(t, res.Get("user_reports.0.reason").Exists(), res.Raw)
 		require.Empty(t, res.Get("user_reports.0.reason").Str)
 
 		code, res = do(http.MethodGet, "/_synapse/admin/v1/user_reports?limit=1", admin, nil)

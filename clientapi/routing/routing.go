@@ -194,9 +194,9 @@ func Setup(
 		})).Methods(http.MethodGet, http.MethodHead, http.MethodOptions)
 	}
 
-	// Retain the existing ceiling: newer routes do not establish version
-	// conformance. See development/client-api-conformance in the documentation
-	// for the audit and remaining blockers.
+	// Advertise versions through v1.15 based on the conformance audit. See
+	// development/client-api-conformance for the implementation evidence and
+	// remaining blockers for newer versions.
 	publicAPIMux.Handle("/versions",
 		httputil.MakeExternalAPI("versions", func(req *http.Request) util.JSONResponse {
 			return util.JSONResponse{

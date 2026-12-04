@@ -23,5 +23,23 @@ func UpResyncRepairPending(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE roomserver_rooms SET resync_repair_pending = TRUE WHERE resync_state_nid > 0;`); err != nil {
 		return fmt.Errorf("failed to flag resynced rooms: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `CREATE OR REPLACE FUNCTION roomserver_mark_resync_repair_pending() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.resync_state_nid IS DISTINCT FROM OLD.resync_state_nid AND NEW.resync_state_nid > 0 THEN
+				NEW.resync_repair_pending := TRUE;
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;`); err != nil {
+		return fmt.Errorf("failed to create resync repair trigger function: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS roomserver_resync_repair_pending ON roomserver_rooms;`); err != nil {
+		return fmt.Errorf("failed to replace resync repair trigger: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TRIGGER roomserver_resync_repair_pending
+		BEFORE UPDATE OF resync_state_nid ON roomserver_rooms
+		FOR EACH ROW EXECUTE FUNCTION roomserver_mark_resync_repair_pending();`); err != nil {
+		return fmt.Errorf("failed to create resync repair trigger: %w", err)
+	}
 	return nil
 }

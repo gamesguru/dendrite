@@ -15,6 +15,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/matrix-org/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	capi "codefloe.com/pat-s/zendrite/clientapi/api"
@@ -177,8 +178,10 @@ func TestAdminCreateToken(t *testing.T) {
 				rec := httptest.NewRecorder()
 				routers.ZendriteAdmin.ServeHTTP(rec, req)
 				t.Logf("%s", rec.Body.String())
-				if tc.wantOK && rec.Code != http.StatusOK {
-					t.Fatalf("expected http status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+				if tc.wantOK {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				} else if rec.Code == http.StatusOK {
+					t.Fatalf("expected request to fail, got 200: %s", rec.Body.String())
 				}
 			})
 		}
@@ -298,8 +301,10 @@ func TestAdminListRegistrationTokens(t *testing.T) {
 				rec := httptest.NewRecorder()
 				routers.ZendriteAdmin.ServeHTTP(rec, req)
 				t.Logf("%s", rec.Body.String())
-				if tc.wantOK && rec.Code != http.StatusOK {
-					t.Fatalf("expected http status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+				if tc.wantOK {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				} else if rec.Code == http.StatusOK {
+					t.Fatalf("expected request to fail, got 200: %s", rec.Body.String())
 				}
 			})
 		}
@@ -402,8 +407,10 @@ func TestAdminGetRegistrationToken(t *testing.T) {
 				rec := httptest.NewRecorder()
 				routers.ZendriteAdmin.ServeHTTP(rec, req)
 				t.Logf("%s", rec.Body.String())
-				if tc.wantOK && rec.Code != http.StatusOK {
-					t.Fatalf("expected http status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+				if tc.wantOK {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				} else if rec.Code == http.StatusOK {
+					t.Fatalf("expected request to fail, got 200: %s", rec.Body.String())
 				}
 			})
 		}
@@ -551,6 +558,10 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 				t.Fatalf("failed to create registration token: %s", err)
 			}
 		}
+		usesAllowed15 := int32(15)
+		usesAllowed20 := int32(20)
+		newExpiry := time.Now().Add(5 * 24 * time.Hour).UnixMilli()
+		combinedExpiry := time.Now().Add(10 * 24 * time.Hour).UnixMilli()
 		testCases := []struct {
 			name           string
 			requestingUser *test.User
@@ -559,6 +570,10 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 			requestOpt     test.HTTPRequestOpt
 			wantOK         bool
 			withHeader     bool
+			checkUses      bool
+			wantUses       *int32
+			checkExpiry    bool
+			wantExpiry     *int64
 		}{
 			{
 				name:           "Missing auth",
@@ -588,8 +603,10 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 				withHeader:     true,
 				token:          "alice_token1",
 				requestOpt: test.WithJSONBody(t, map[string]any{
-					"uses_allowed": 10,
+					"uses_allowed": 15,
 				}),
+				checkUses: true,
+				wantUses:  &usesAllowed15,
 			},
 			{
 				name:           "Alice can UPDATE a token's expiry_time property",
@@ -598,9 +615,11 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 				withHeader:     true,
 				token:          "alice_token2",
 				requestOpt: test.WithJSONBody(t, map[string]any{
-					"expiry_time": time.Now().Add(5*24*time.Hour).UnixNano() / int64(time.Millisecond),
+					"expiry_time": newExpiry,
 				},
 				),
+				checkExpiry: true,
+				wantExpiry:  &newExpiry,
 			},
 			{
 				name:           "Alice can UPDATE a token's uses_allowed and expiry_time property",
@@ -610,9 +629,13 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 				token:          "alice_token1",
 				requestOpt: test.WithJSONBody(t, map[string]any{
 					"uses_allowed": 20,
-					"expiry_time":  time.Now().Add(10*24*time.Hour).UnixNano() / int64(time.Millisecond),
+					"expiry_time":  combinedExpiry,
 				},
 				),
+				checkUses:   true,
+				wantUses:    &usesAllowed20,
+				checkExpiry: true,
+				wantExpiry:  &combinedExpiry,
 			},
 			{
 				name:           "Alice CANNOT update a token with invalid properties",
@@ -647,6 +670,7 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 					"uses_allowed": nil,
 				},
 				),
+				checkUses: true,
 			},
 			{
 				name:           "Alice can UPDATE token specifying expiry_time AS null - Valid for infinite time",
@@ -658,6 +682,7 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 					"expiry_time": nil,
 				},
 				),
+				checkExpiry: true,
 			},
 		}
 
@@ -675,8 +700,28 @@ func TestAdminUpdateRegistrationToken(t *testing.T) {
 				rec := httptest.NewRecorder()
 				routers.ZendriteAdmin.ServeHTTP(rec, req)
 				t.Logf("%s", rec.Body.String())
-				if tc.wantOK && rec.Code != http.StatusOK {
-					t.Fatalf("expected http status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+				if tc.wantOK {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					updated, err := userAPI.PerformAdminGetRegistrationToken(ctx, tc.token)
+					require.NoError(t, err)
+					if tc.checkUses {
+						if tc.wantUses == nil {
+							require.Nil(t, updated.UsesAllowed)
+						} else {
+							require.NotNil(t, updated.UsesAllowed)
+							require.Equal(t, *tc.wantUses, *updated.UsesAllowed)
+						}
+					}
+					if tc.checkExpiry {
+						if tc.wantExpiry == nil {
+							require.Nil(t, updated.ExpiryTime)
+						} else {
+							require.NotNil(t, updated.ExpiryTime)
+							require.Equal(t, *tc.wantExpiry, *updated.ExpiryTime)
+						}
+					}
+				} else if rec.Code == http.StatusOK {
+					t.Fatalf("expected request to fail, got 200: %s", rec.Body.String())
 				}
 			})
 		}

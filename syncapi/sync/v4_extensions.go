@@ -955,7 +955,9 @@ func (rp *RequestPool) processReceiptsExtension(
 		// response would carry all of them instead.
 		if window, reset := resetWindows[receipt.RoomID]; reset && receipt.UserID != userID {
 			if _, inWindow := window[receipt.EventID]; !inWindow {
-				deliveredReceipts = append(deliveredReceipts, receipt)
+				// Keep it eligible for a later response whose timeline includes
+				// the referenced event. Suppressing it here would permanently
+				// acknowledge a receipt the client could not yet apply.
 				withheld++
 				continue
 			}

@@ -419,6 +419,9 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	if err = updater.UpdateResyncStateNID(roomInfo.RoomNID, newStateNID); err != nil {
 		return false, nil, fmt.Errorf("updater.UpdateResyncStateNID: %w", err)
 	}
+	if err = updater.ClearResyncRepairPending(roomInfo.RoomNID); err != nil {
+		return false, nil, fmt.Errorf("updater.ClearResyncRepairPending: %w", err)
+	}
 
 	logger.WithField("resync_state_nid", newStateNID).Debug("Recorded resync state NID to prevent state regressions")
 
@@ -597,24 +600,22 @@ func overlappingOldMembers(remoteState, oldState []types.StateEntry) []types.Sta
 // itself. The guard against state regressions kept their current state
 // correct, so it is what the extremities are filled in from. Each room is
 // repaired once; a failure leaves it flagged for the next start.
-func (r *Inputer) RepairResyncedRooms(ctx context.Context) {
+func (r *Inputer) RepairResyncedRooms(ctx context.Context) error {
 	roomNIDs, err := r.DB.ResyncRepairPendingRooms(ctx)
 	if err != nil {
-		logrus.WithError(err).Warn("Failed to list rooms awaiting resync repair")
-		return
+		return fmt.Errorf("list rooms awaiting resync repair: %w", err)
 	}
 	if len(roomNIDs) == 0 {
-		return
+		return nil
 	}
 	repairedRooms := 0
 	for _, roomNID := range roomNIDs {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		repaired, rerr := r.repairResyncedRoom(ctx, roomNID)
 		if rerr != nil {
-			logrus.WithError(rerr).WithField("room_nid", roomNID).Warn("Failed to repair forward extremities of resynced room")
-			continue
+			return fmt.Errorf("repair forward extremities for room %d: %w", roomNID, rerr)
 		}
 		if repaired > 0 {
 			repairedRooms++
@@ -624,6 +625,7 @@ func (r *Inputer) RepairResyncedRooms(ctx context.Context) {
 		"rooms":          len(roomNIDs),
 		"repaired_rooms": repairedRooms,
 	}).Info("Repaired forward extremities of previously resynced rooms")
+	return nil
 }
 
 // repairResyncedRoom fills in the state before the room's forward extremities
@@ -652,17 +654,25 @@ func (r *Inputer) repairResyncedRoom(ctx context.Context, roomNID types.RoomNID)
 	}
 	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
 
-	if !partial {
-		roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
-		var current []types.StateEntry
-		current, err = roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
-		if err != nil {
-			return 0, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
-		}
-		repaired, err = repairExtremityState(ctx, updater, &roomState, roomNID, updater.LatestEvents(), current)
-		if err != nil {
-			return 0, fmt.Errorf("repairExtremityState: %w", err)
-		}
+	if partial {
+		// A new resync will repair this room from its fetched state. Leave the
+		// marker set until that resync commits.
+		succeeded = true
+		return 0, nil
+	}
+	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
+	resyncStateNID, err := updater.SelectResyncStateNID(roomNID)
+	if err != nil {
+		return 0, fmt.Errorf("updater.SelectResyncStateNID: %w", err)
+	}
+	var resyncState []types.StateEntry
+	resyncState, err = roomState.LoadStateAtSnapshot(ctx, resyncStateNID)
+	if err != nil {
+		return 0, fmt.Errorf("roomState.LoadStateAtSnapshot (resync state): %w", err)
+	}
+	repaired, err = repairExtremityState(ctx, updater, &roomState, roomNID, updater.LatestEvents(), resyncState)
+	if err != nil {
+		return 0, fmt.Errorf("repairExtremityState: %w", err)
 	}
 	if err = updater.ClearResyncRepairPending(roomNID); err != nil {
 		return 0, fmt.Errorf("updater.ClearResyncRepairPending: %w", err)
@@ -704,14 +714,20 @@ func repairExtremityState(
 ) (int, error) {
 	repaired := 0
 	for _, latest := range latestEvents {
-		if latest.BeforeStateSnapshotNID == 0 {
-			continue
-		}
-		have, err := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
-		if err != nil {
-			return repaired, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
+		var have []types.StateEntry
+		if latest.BeforeStateSnapshotNID != 0 {
+			var err error
+			have, err = roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
+			if err != nil {
+				return repaired, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
+			}
 		}
 		missing := missingStateEntries(have, resyncState)
+		if latest.IsStateEvent() {
+			// A source snapshot may contain the extremity's post-event value.
+			// Never add that value to its before-state.
+			missing = withoutStateTuple(missing, latest.StateKeyTuple)
+		}
 		if len(missing) == 0 {
 			continue
 		}
@@ -729,6 +745,16 @@ func repairExtremityState(
 		repaired++
 	}
 	return repaired, nil
+}
+
+func withoutStateTuple(entries []types.StateEntry, excluded types.StateKeyTuple) []types.StateEntry {
+	out := entries[:0]
+	for _, entry := range entries {
+		if entry.StateKeyTuple != excluded {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // missingStateEntries returns the entries of resyncState whose state keys do

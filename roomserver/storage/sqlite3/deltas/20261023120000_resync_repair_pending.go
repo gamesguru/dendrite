@@ -30,5 +30,13 @@ func UpResyncRepairPending(ctx context.Context, tx *sql.Tx) error {
 	if _, err = tx.ExecContext(ctx, `UPDATE roomserver_rooms SET resync_repair_pending = TRUE WHERE resync_state_nid > 0;`); err != nil {
 		return fmt.Errorf("failed to flag resynced rooms: %w", err)
 	}
+	if _, err = tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS roomserver_resync_repair_pending
+		AFTER UPDATE OF resync_state_nid ON roomserver_rooms
+		WHEN NEW.resync_state_nid != OLD.resync_state_nid AND NEW.resync_state_nid > 0
+		BEGIN
+			UPDATE roomserver_rooms SET resync_repair_pending = TRUE WHERE room_nid = NEW.room_nid;
+		END;`); err != nil {
+		return fmt.Errorf("failed to create resync repair trigger: %w", err)
+	}
 	return nil
 }

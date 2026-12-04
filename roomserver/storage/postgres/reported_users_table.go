@@ -33,22 +33,20 @@ CREATE TABLE IF NOT EXISTS roomserver_reported_users
 const insertReportedUserSQL = "" +
 	"INSERT INTO roomserver_reported_users (target_user_id, user_id, reason, received_ts) VALUES ($1, $2, $3, $4) RETURNING id"
 
-const countReportedUsersSQL = "" +
-	"SELECT COUNT(*) FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2)"
-
 const selectReportedUsersDescSQL = "" +
-	"SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users" +
-	" WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2)" +
-	" ORDER BY received_ts DESC, id DESC LIMIT $3 OFFSET $4"
+	"WITH filtered AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
+	" page AS (SELECT * FROM filtered ORDER BY received_ts DESC, id DESC LIMIT $3 OFFSET $4)" +
+	" SELECT (SELECT COUNT(*) FROM filtered), page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
+	" FROM (SELECT 1) AS anchor LEFT JOIN page ON TRUE"
 
 const selectReportedUsersAscSQL = "" +
-	"SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users" +
-	" WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2)" +
-	" ORDER BY received_ts ASC, id ASC LIMIT $3 OFFSET $4"
+	"WITH filtered AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
+	" page AS (SELECT * FROM filtered ORDER BY received_ts ASC, id ASC LIMIT $3 OFFSET $4)" +
+	" SELECT (SELECT COUNT(*) FROM filtered), page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
+	" FROM (SELECT 1) AS anchor LEFT JOIN page ON TRUE"
 
 type reportedUsersStatements struct {
 	insertReportedUserStmt      *sql.Stmt
-	countReportedUsersStmt      *sql.Stmt
 	selectReportedUsersDescStmt *sql.Stmt
 	selectReportedUsersAscStmt  *sql.Stmt
 }
@@ -62,7 +60,6 @@ func PrepareReportedUsersTable(db *sql.DB) (tables.ReportedUsers, error) {
 	s := &reportedUsersStatements{}
 	return s, sqlutil.StatementList{
 		{&s.insertReportedUserStmt, insertReportedUserSQL},
-		{&s.countReportedUsersStmt, countReportedUsersSQL},
 		{&s.selectReportedUsersDescStmt, selectReportedUsersDescSQL},
 		{&s.selectReportedUsersAscStmt, selectReportedUsersAscSQL},
 	}.Prepare(db)
@@ -81,9 +78,6 @@ func (s *reportedUsersStatements) SelectReportedUsers(
 	ctx context.Context, txn *sql.Tx, from, limit uint64, backwards bool, userID, targetUserID string,
 ) ([]api.QueryAdminUserReportsResponse, int64, error) {
 	var count int64
-	if err := sqlutil.TxStmt(txn, s.countReportedUsersStmt).QueryRowContext(ctx, targetUserID, userID).Scan(&count); err != nil {
-		return nil, 0, err
-	}
 	stmt := s.selectReportedUsersAscStmt
 	if backwards {
 		stmt = s.selectReportedUsersDescStmt
@@ -95,9 +89,18 @@ func (s *reportedUsersStatements) SelectReportedUsers(
 	defer internal.CloseAndLogIfError(ctx, rows, "SelectReportedUsers: failed to close rows")
 	reports := []api.QueryAdminUserReportsResponse{}
 	for rows.Next() {
-		var report api.QueryAdminUserReportsResponse
-		if err = rows.Scan(&report.ID, &report.TargetUserID, &report.UserID, &report.Reason, &report.ReceivedTS); err != nil {
+		var id sql.NullInt64
+		var target, reporter, reason sql.NullString
+		var receivedTS sql.NullInt64
+		if err = rows.Scan(&count, &id, &target, &reporter, &reason, &receivedTS); err != nil {
 			return nil, 0, err
+		}
+		if !id.Valid {
+			continue
+		}
+		report := api.QueryAdminUserReportsResponse{
+			ID: id.Int64, TargetUserID: target.String, UserID: reporter.String,
+			Reason: reason.String, ReceivedTS: spec.Timestamp(receivedTS.Int64),
 		}
 		reports = append(reports, report)
 	}
