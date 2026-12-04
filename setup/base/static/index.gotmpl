@@ -1,63 +1,1247 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
-   <title>Zendrite is running</title>
-   <style>
-       body {
-         font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Oxygen-Sans,Ubuntu,Cantarell,"Helvetica Neue",sans-serif;
-         max-width: 40em;
-         margin: auto;
-         text-align: center;
-       }
-       h1, p {
-         margin: 1.5em;
-       }
-       hr {
-        border: none;
-        background-color: #ccc;
-        color: #ccc;
-        height: 1px;
-        width: 7em;
-        margin-top: 4em;
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="A quiet oasis at the edge of the Matrix, with offerings from eastern and western traditions."
+    />
+    <title>The Oasis · Zendrite {{ .Version }}</title>
+    <style>
+      :root {
+        --cream: #f7ecd9;
+        --muted: #cbbd9f;
+        --gold: #e7c07d;
+        --gold-dim: rgba(231, 192, 125, 0.42);
+        --night: #070b15;
+        --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino,
+          "Book Antiqua", Georgia, serif;
+        --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue",
+          sans-serif;
       }
-       .logo {
-         display: block;
-         width: 12em;
-         margin: 4em auto;
-       }
-   </style>
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        min-height: 100%;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100svh;
+        overflow-x: hidden;
+        background: var(--night);
+        color: var(--cream);
+        font-family: var(--sans);
+      }
+
+      .scene {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+
+      .landscape {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+
+      .scene::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(
+            ellipse 80% 60% at 50% 44%,
+            transparent 0%,
+            rgba(3, 6, 13, 0.16) 58%,
+            rgba(3, 6, 13, 0.66) 100%
+          ),
+          linear-gradient(
+            180deg,
+            rgba(4, 8, 16, 0.18),
+            transparent 28%,
+            transparent 72%,
+            rgba(4, 7, 12, 0.52)
+          );
+      }
+
+      .fireflies {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+      }
+
+      .fireflies span {
+        position: absolute;
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: #ffdfa0;
+        box-shadow: 0 0 10px 3px rgba(255, 207, 120, 0.5);
+        opacity: 0;
+        animation: drift 11s ease-in-out infinite;
+      }
+
+      .page {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        flex-direction: column;
+        min-height: 100svh;
+        padding-bottom: clamp(9rem, 16vw, 12rem);
+      }
+
+      .site-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: clamp(1rem, 2.6vw, 2rem) clamp(1.25rem, 4vw, 3.5rem);
+        font-size: 0.68rem;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.65rem;
+        color: rgba(247, 236, 217, 0.86);
+      }
+
+      .brand svg {
+        width: 1.05rem;
+        height: 1.05rem;
+        color: var(--gold);
+      }
+
+      .brand-sub {
+        color: rgba(247, 236, 217, 0.4);
+      }
+
+      .site-head-right {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: clamp(0.8rem, 2vw, 1.4rem);
+      }
+
+      .head-link {
+        color: var(--gold);
+        padding-bottom: 0.15rem;
+        border-bottom: 1px solid var(--gold-dim);
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .head-link:hover {
+        color: var(--cream);
+        border-color: rgba(247, 236, 217, 0.5);
+      }
+
+      .head-link:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
+      }
+
+      .version {
+        color: rgba(247, 236, 217, 0.46);
+        letter-spacing: 0.12em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .garden {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        width: min(72rem, 100%);
+        margin: 0 auto;
+        padding: clamp(1rem, 3vw, 2rem) clamp(1.25rem, 4vw, 3rem)
+          clamp(3rem, 6vw, 5rem);
+        text-align: center;
+      }
+
+      .hero {
+        max-width: 56rem;
+      }
+
+      .kicker {
+        margin: 0 0 1.1rem;
+        color: var(--gold);
+        font-size: 0.68rem;
+        letter-spacing: 0.3em;
+        text-transform: uppercase;
+      }
+
+      h1 {
+        margin: 0;
+        font-family: var(--serif);
+        font-size: clamp(2.6rem, 7.4vw, 6rem);
+        font-weight: 400;
+        line-height: 0.98;
+        letter-spacing: -0.03em;
+        text-wrap: balance;
+        text-shadow: 0 4px 40px rgba(0, 0, 0, 0.35);
+      }
+
+      h1 em {
+        color: var(--gold);
+        font-style: italic;
+      }
+
+      .lede {
+        max-width: 34rem;
+        margin: clamp(1rem, 2.5vw, 1.5rem) auto 0;
+        color: var(--muted);
+        font-size: clamp(1rem, 1.5vw, 1.15rem);
+        line-height: 1.65;
+        text-wrap: balance;
+      }
+
+      .scroll-cue {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.7rem;
+        margin: clamp(1.4rem, 3vw, 2rem) auto 0;
+        color: rgba(247, 236, 217, 0.42);
+        font-size: 0.62rem;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+      }
+
+      .scroll-line {
+        width: 1px;
+        height: 2.6rem;
+        background: linear-gradient(180deg, var(--gold-dim), transparent);
+        transform-origin: top;
+        animation: descend 2.6s ease-in-out infinite;
+      }
+
+      .garden-path {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: clamp(1.25rem, 3vw, 2rem);
+        width: min(68rem, 100%);
+        margin-top: clamp(2rem, 5vw, 4rem);
+      }
+
+      .offering {
+        width: min(50rem, 100%);
+        padding: clamp(1.4rem, 3.5vw, 2.6rem) clamp(1.35rem, 4vw, 3.2rem);
+        border: 1px solid var(--gold-dim);
+        border-radius: 1.4rem;
+        background: linear-gradient(
+          155deg,
+          rgba(13, 21, 37, 0.72),
+          rgba(8, 14, 25, 0.48)
+        );
+        box-shadow:
+          0 24px 70px rgba(0, 0, 0, 0.3),
+          inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        backdrop-filter: blur(16px) saturate(1.1);
+        -webkit-backdrop-filter: blur(16px) saturate(1.1);
+        text-align: left;
+      }
+
+      .js .offering {
+        opacity: 0;
+        transform: translateY(1.5rem);
+        transition:
+          opacity 0.75s ease,
+          transform 0.75s ease;
+      }
+
+      .js .offering.is-visible {
+        opacity: 1;
+        transform: none;
+      }
+
+      @media (min-width: 1000px) {
+        .garden-path .offering:nth-child(3n + 1) {
+          align-self: flex-start;
+        }
+
+        .garden-path .offering:nth-child(3n + 2) {
+          align-self: flex-end;
+        }
+      }
+
+      .offering-label {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 0.8rem;
+        margin: 0 0 1rem;
+        color: var(--gold);
+        font-size: 0.6rem;
+        letter-spacing: 0.26em;
+        text-transform: uppercase;
+      }
+
+      .ornament {
+        color: var(--gold-dim);
+        font-size: 0.95rem;
+        letter-spacing: 0;
+      }
+
+      blockquote {
+        margin: 0;
+      }
+
+      .quote-text {
+        margin: 0;
+        font-family: var(--serif);
+        font-size: clamp(1.3rem, 2.8vw, 2rem);
+        line-height: 1.45;
+        letter-spacing: -0.012em;
+        text-wrap: pretty;
+      }
+
+      .quote-text::before {
+        content: "“";
+        color: var(--gold);
+      }
+
+      .quote-text::after {
+        content: "”";
+        color: var(--gold);
+      }
+
+      .quote-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: flex-start;
+        gap: 0.55rem 0.8rem;
+        margin: 1.2rem 0 0;
+        color: rgba(247, 236, 217, 0.72);
+        font-size: 0.66rem;
+        letter-spacing: 0.13em;
+        text-transform: uppercase;
+      }
+
+      .quote-meta cite {
+        color: var(--gold);
+        font-style: normal;
+      }
+
+      .quote-meta .dot {
+        color: var(--gold-dim);
+      }
+
+      .quote-meta .tradition {
+        color: rgba(247, 236, 217, 0.44);
+      }
+
+      .progress-rail {
+        position: fixed;
+        top: 50%;
+        right: clamp(0.75rem, 2vw, 1.75rem);
+        z-index: 2;
+        width: 2px;
+        height: min(36vh, 20rem);
+        transform: translateY(-50%);
+        background: rgba(247, 236, 217, 0.12);
+        border-radius: 999px;
+      }
+
+      .progress-fill {
+        display: block;
+        width: 100%;
+        height: 0;
+        background: linear-gradient(
+          180deg,
+          var(--gold),
+          rgba(231, 192, 125, 0.2)
+        );
+        border-radius: 999px;
+        box-shadow: 0 0 12px rgba(231, 192, 125, 0.45);
+      }
+
+      .threshold {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem 0.9rem;
+        color: rgba(247, 236, 217, 0.52);
+        font-size: 0.7rem;
+        letter-spacing: 0.08em;
+      }
+
+      .threshold a {
+        color: rgba(247, 236, 217, 0.8);
+        text-decoration: none;
+        border-bottom: 1px solid transparent;
+        transition:
+          color 0.2s ease,
+          border-color 0.2s ease;
+      }
+
+      .threshold a:hover {
+        color: var(--cream);
+        border-color: var(--gold-dim);
+      }
+
+      .threshold a:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
+        border-radius: 2px;
+      }
+
+      .threshold .sep {
+        color: rgba(231, 192, 125, 0.36);
+      }
+
+      .reading-dock {
+        position: fixed;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        z-index: 3;
+        padding: 0.9rem clamp(1rem, 4vw, 3rem)
+          calc(0.9rem + env(safe-area-inset-bottom));
+        border-top: 1px solid rgba(231, 192, 125, 0.24);
+        background: linear-gradient(
+          180deg,
+          rgba(7, 11, 21, 0.52),
+          rgba(7, 11, 21, 0.94)
+        );
+        box-shadow: 0 -20px 60px rgba(0, 0, 0, 0.24);
+        backdrop-filter: blur(18px) saturate(1.1);
+        -webkit-backdrop-filter: blur(18px) saturate(1.1);
+      }
+
+      .reading-dock-inner {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+        align-items: center;
+        gap: clamp(1rem, 3vw, 2.5rem);
+        width: min(72rem, 100%);
+        margin: 0 auto;
+        text-align: left;
+      }
+
+      .reading-title {
+        margin: 0;
+        color: var(--gold);
+        font-family: var(--serif);
+        font-size: clamp(1rem, 1.5vw, 1.15rem);
+        font-weight: 400;
+        white-space: nowrap;
+      }
+
+      .reading-title span {
+        display: block;
+        margin-top: 0.35rem;
+        color: rgba(247, 236, 217, 0.42);
+        font-family: var(--sans);
+        font-size: 0.55rem;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      .reading-path {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.35rem 0.9rem;
+        padding-left: clamp(0.75rem, 2vw, 1.5rem);
+        border-left: 1px solid rgba(231, 192, 125, 0.18);
+      }
+
+      .reading-path h3 {
+        flex-basis: 100%;
+        margin: 0 0 0.2rem;
+        color: rgba(247, 236, 217, 0.52);
+        font-size: 0.56rem;
+        font-weight: 500;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+      }
+
+      .reading-path a {
+        color: rgba(247, 236, 217, 0.86);
+        font-size: 0.72rem;
+        text-decoration-color: var(--gold-dim);
+        text-underline-offset: 0.2em;
+      }
+
+      .reading-path a:hover {
+        color: var(--gold);
+      }
+
+      .site-foot {
+        padding: 0 1.25rem clamp(1.5rem, 3vw, 2.5rem);
+        color: rgba(247, 236, 217, 0.36);
+        font-size: 0.66rem;
+        letter-spacing: 0.12em;
+        text-align: center;
+      }
+
+      .site-foot p {
+        margin: 0;
+      }
+
+      .site-foot-links {
+        margin-top: 0.55rem !important;
+      }
+
+      .site-foot a {
+        color: rgba(247, 236, 217, 0.7);
+        text-decoration-color: var(--gold-dim);
+        text-underline-offset: 0.2em;
+      }
+
+      .site-foot a:hover {
+        color: var(--gold);
+      }
+
+      @keyframes drift {
+        0%,
+        100% {
+          opacity: 0;
+          transform: translate3d(0, 0, 0) scale(0.7);
+        }
+        25% {
+          opacity: 0.8;
+        }
+        50% {
+          opacity: 0.5;
+          transform: translate3d(18px, -26px, 0) scale(1);
+        }
+        75% {
+          opacity: 0.15;
+        }
+      }
+
+      @keyframes descend {
+        0%,
+        100% {
+          opacity: 0.3;
+          transform: scaleY(0.3);
+        }
+        50% {
+          opacity: 0.9;
+          transform: scaleY(1);
+        }
+      }
+
+      @media (max-width: 900px) {
+        .page {
+          padding-bottom: 16rem;
+        }
+
+        .progress-rail {
+          display: none;
+        }
+
+        .reading-dock-inner {
+          grid-template-columns: 1fr;
+          gap: 0.7rem;
+        }
+
+        .reading-title {
+          white-space: normal;
+        }
+
+        .reading-path {
+          padding-top: 0.6rem;
+          padding-left: 0;
+          border-top: 1px solid rgba(231, 192, 125, 0.14);
+          border-left: 0;
+        }
+
+        .reading-path h3 {
+          flex-basis: auto;
+          margin: 0;
+        }
+      }
+
+      @media (max-width: 600px) {
+        .brand-sub {
+          display: none;
+        }
+
+        .offering {
+          border-radius: 1.1rem;
+        }
+
+        .quote-meta {
+          font-size: 0.62rem;
+        }
+
+        .threshold {
+          font-size: 0.65rem;
+        }
+
+        .reading-dock {
+          padding-top: 0.75rem;
+        }
+
+        .reading-path a {
+          font-size: 0.68rem;
+        }
+
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.001ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.001ms !important;
+        }
+
+        .fireflies {
+          display: none;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div class="logo">
-       <svg role="img" aria-label="[Matrix logo]" viewBox="0 0 200 85" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
-          <g id="parent" stroke="none" stroke-width="1" fill="none" fill-rule="evenodd">
-              <g id="child" transform="translate(-122.000000, -6.000000)" fill="#000000" fill-rule="nonzero">
-                  <g id="matrix-logo" transform="translate(122.000000, 6.000000)">
-                      <polygon id="left-bracket" points="2.24708861 1.93811009 2.24708861 82.7268844 8.10278481 82.7268844 8.10278481 84.6652459 0 84.6652459 0 0 8.10278481 0 8.10278481 1.93811009"></polygon>
-                      <path d="M24.8073418,27.5493174 L24.8073418,31.6376991 L24.924557,31.6376991 C26.0227848,30.0814294 27.3455696,28.8730642 28.8951899,28.0163743 C30.4437975,27.1611927 32.2189873,26.7318422 34.218481,26.7318422 C36.1394937,26.7318422 37.8946835,27.102622 39.4825316,27.8416679 C41.0708861,28.5819706 42.276962,29.8856073 43.1005063,31.7548404 C44.0017722,30.431345 45.2270886,29.2629486 46.7767089,28.2506569 C48.3253165,27.2388679 50.158481,26.7318422 52.2764557,26.7318422 C53.8843038,26.7318422 55.3736709,26.9269101 56.7473418,27.3162917 C58.1189873,27.7056734 59.295443,28.3285835 60.2759494,29.185022 C61.255443,30.0422147 62.02,31.1615927 62.5701266,32.5426532 C63.1187342,33.9262275 63.3936709,35.5898349 63.3936709,37.5372459 L63.3936709,57.7443688 L55.0410127,57.7441174 L55.0410127,40.6319376 C55.0410127,39.6201486 55.0020253,38.6661761 54.9232911,37.7700202 C54.8440506,36.8751211 54.6293671,36.0968606 54.2764557,35.4339817 C53.9232911,34.772611 53.403038,34.2464807 52.7177215,33.8568477 C52.0313924,33.4689743 51.0997468,33.2731523 49.9235443,33.2731523 C48.7473418,33.2731523 47.7962025,33.4983853 47.0706329,33.944578 C46.344557,34.393033 45.7764557,34.9774826 45.3650633,35.6969211 C44.9534177,36.4181193 44.6787342,37.2353431 44.5417722,38.150855 C44.4037975,39.0653615 44.3356962,39.9904257 44.3356962,40.9247908 L44.3356962,57.7443688 L35.9835443,57.7443688 L35.9835443,40.8079009 C35.9835443,39.9124991 35.963038,39.0263982 35.9253165,38.150855 C35.8853165,37.2743064 35.7192405,36.4666349 35.424557,35.7263321 C35.1303797,34.9872862 34.64,34.393033 33.9539241,33.944578 C33.2675949,33.4983853 32.2579747,33.2731523 30.9248101,33.2731523 C30.5321519,33.2731523 30.0126582,33.3608826 29.3663291,33.5365945 C28.7192405,33.7118037 28.0913924,34.0433688 27.4840506,34.5292789 C26.875443,35.0164459 26.3564557,35.7172826 25.9250633,36.6315376 C25.4934177,37.5470495 25.2779747,38.7436 25.2779747,40.2229486 L25.2779747,57.7441174 L16.9260759,57.7443688 L16.9260759,27.5493174 L24.8073418,27.5493174 Z" id="m"></path>
-                      <path d="M68.7455696,31.9886202 C69.6075949,30.7033339 70.7060759,29.672189 72.0397468,28.8926716 C73.3724051,28.1141596 74.8716456,27.5596239 76.5387342,27.2283101 C78.2050633,26.8977505 79.8817722,26.7315908 81.5678481,26.7315908 C83.0974684,26.7315908 84.6458228,26.8391798 86.2144304,27.0525982 C87.7827848,27.2675248 89.2144304,27.6865688 90.5086076,28.3087248 C91.8025316,28.9313835 92.8610127,29.7983798 93.6848101,30.9074514 C94.5083544,32.0170257 94.92,33.4870734 94.92,35.3173431 L94.92,51.026844 C94.92,52.3913138 94.998481,53.6941963 95.1556962,54.9400165 C95.3113924,56.1865908 95.5863291,57.120956 95.9787342,57.7436147 L87.5091139,57.7436147 C87.3518987,57.276055 87.2240506,56.7996972 87.1265823,56.3125303 C87.0278481,55.8266202 86.9592405,55.3301523 86.9207595,54.8236294 C85.5873418,56.1865908 84.0182278,57.1405633 82.2156962,57.6857982 C80.4113924,58.2295248 78.5683544,58.503022 76.6860759,58.503022 C75.2346835,58.503022 73.8817722,58.3275615 72.6270886,57.9776459 C71.3718987,57.6269761 70.2744304,57.082244 69.3334177,56.3411872 C68.3921519,55.602644 67.656962,54.6680275 67.1275949,53.5390972 C66.5982278,52.410167 66.3331646,51.065556 66.3331646,49.5087835 C66.3331646,47.7961578 66.6367089,46.384178 67.2455696,45.2756092 C67.8529114,44.1652807 68.6367089,43.2799339 69.5987342,42.6173064 C70.5589873,41.9556844 71.6567089,41.4592165 72.8924051,41.1284055 C74.1273418,40.7978459 75.3721519,40.5356606 76.6270886,40.3398385 C77.8820253,40.1457761 79.116962,39.9896716 80.3329114,39.873033 C81.5483544,39.7558917 82.6270886,39.5804312 83.5681013,39.3469028 C84.5093671,39.1133743 85.2536709,38.7732624 85.8032911,38.3250587 C86.3513924,37.8773578 86.6063291,37.2252881 86.5678481,36.3680954 C86.5678481,35.4731963 86.4210127,34.7620532 86.1268354,34.2366771 C85.8329114,33.7113009 85.4405063,33.3018092 84.9506329,33.0099615 C84.4602532,32.7181138 83.8916456,32.5232972 83.2450633,32.4255119 C82.5977215,32.3294862 81.9010127,32.2797138 81.156962,32.2797138 C79.5098734,32.2797138 78.2159494,32.6303835 77.2746835,33.3312202 C76.3339241,34.0320569 75.7837975,35.2007046 75.6275949,36.8354037 L67.275443,36.8354037 C67.3924051,34.8892495 67.8817722,33.2726495 68.7455696,31.9886202 Z M85.2440506,43.6984752 C84.7149367,43.873433 84.1460759,44.0189798 83.5387342,44.1361211 C82.9306329,44.253011 82.2936709,44.350545 81.6270886,44.4279688 C80.96,44.5066495 80.2934177,44.6034294 79.6273418,44.7203193 C78.9994937,44.8362037 78.3820253,44.9933138 77.7749367,45.1871248 C77.1663291,45.3829468 76.636962,45.6451321 76.1865823,45.9759431 C75.7349367,46.3070055 75.3724051,46.7263009 75.0979747,47.2313156 C74.8232911,47.7375872 74.6863291,48.380356 74.6863291,49.1588679 C74.6863291,49.8979138 74.8232911,50.5218294 75.0979747,51.026844 C75.3724051,51.5338697 75.7455696,51.9328037 76.2159494,52.2246514 C76.6863291,52.5164991 77.2349367,52.7213706 77.8632911,52.8375064 C78.4898734,52.9546477 79.136962,53.012967 79.8037975,53.012967 C81.4506329,53.012967 82.724557,52.740978 83.6273418,52.1952404 C84.5288608,51.6507596 85.1949367,50.9981872 85.6270886,50.2382771 C86.0579747,49.4793725 86.323038,48.7119211 86.4212658,47.9321523 C86.518481,47.1536404 86.5681013,46.5304789 86.5681013,46.063422 L86.5681013,42.9677248 C86.2146835,43.2799339 85.7736709,43.5230147 85.2440506,43.6984752 Z" id="a"></path>
-                      <path d="M116.917975,27.5493174 L116.917975,33.0976917 L110.801266,33.0976917 L110.801266,48.0492936 C110.801266,49.4502128 111.036203,50.3850807 111.507089,50.8518862 C111.976962,51.3191945 112.918734,51.5527229 114.33038,51.5527229 C114.801013,51.5527229 115.251392,51.5336183 115.683038,51.4944037 C116.114177,51.4561945 116.526076,51.3968697 116.917975,51.3194459 L116.917975,57.7438661 C116.212152,57.860756 115.427595,57.9381798 114.565316,57.9778972 C113.702785,58.0153523 112.859747,58.0357138 112.036203,58.0357138 C110.742278,58.0357138 109.516456,57.9477321 108.36,57.7722716 C107.202785,57.5975651 106.183544,57.2577046 105.301519,56.7509303 C104.418987,56.2454128 103.722785,55.5242147 103.213418,54.5898495 C102.703038,53.6562385 102.448608,52.4292716 102.448608,50.9099541 L102.448608,33.0976917 L97.3903797,33.0976917 L97.3903797,27.5493174 L102.448608,27.5493174 L102.448608,18.4967596 L110.801013,18.4967596 L110.801013,27.5493174 L116.917975,27.5493174 Z" id="t"></path>
-                      <path d="M128.857975,27.5493174 L128.857975,33.1565138 L128.975696,33.1565138 C129.367089,32.2213945 129.896203,31.3559064 130.563544,30.557033 C131.23038,29.7596679 131.99443,29.0776844 132.857215,28.5130936 C133.719241,27.9495083 134.641266,27.5113596 135.622532,27.1988991 C136.601772,26.8879468 137.622025,26.7315908 138.681013,26.7315908 C139.229873,26.7315908 139.836962,26.8296275 140.504304,27.0239413 L140.504304,34.7336477 C140.111646,34.6552183 139.641013,34.586844 139.092658,34.5290275 C138.543291,34.4704569 138.014177,34.4410459 137.504304,34.4410459 C135.974937,34.4410459 134.681013,34.6949358 133.622785,35.2004532 C132.564051,35.7067248 131.711392,36.397255 131.064051,37.2735523 C130.417215,38.1501009 129.955443,39.1714422 129.681266,40.3398385 C129.407089,41.5074807 129.269873,42.7736624 129.269873,44.1361211 L129.269873,57.7438661 L120.917722,57.7438661 L120.917722,27.5493174 L128.857975,27.5493174 Z" id="r"></path>
-                      <path d="M144.033165,22.8767376 L144.033165,16.0435798 L152.386076,16.0435798 L152.386076,22.8767376 L144.033165,22.8767376 Z M152.386076,27.5493174 L152.386076,57.7438661 L144.033165,57.7438661 L144.033165,27.5493174 L152.386076,27.5493174 Z" id="i"></path>
-                      <polygon id="x" points="156.738228 27.5493174 166.266582 27.5493174 171.619494 35.4337303 176.913418 27.5493174 186.147848 27.5493174 176.148861 41.6831927 187.383544 57.7441174 177.85443 57.7441174 171.501772 48.2245028 165.148861 57.7441174 155.797468 57.7441174 166.737468 41.8589046"></polygon>
-                      <polygon id="right-bracket" points="197.580759 82.7268844 197.580759 1.93811009 191.725063 1.93811009 191.725063 0 199.828354 0 199.828354 84.6652459 191.725063 84.6652459 191.725063 82.7268844"></polygon>
-                  </g>
-              </g>
-          </g>
+    <div class="scene" aria-hidden="true">
+      <svg
+        class="landscape"
+        viewBox="0 0 1600 900"
+        preserveAspectRatio="xMidYMid slice"
+        focusable="false"
+      >
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#040817" />
+            <stop offset="0.28" stop-color="#0a1433" />
+            <stop offset="0.5" stop-color="#2b2c50" />
+            <stop offset="0.66" stop-color="#6e4a5d" />
+            <stop offset="0.76" stop-color="#bd6f60" />
+            <stop offset="0.84" stop-color="#e6a06d" />
+            <stop offset="0.9" stop-color="#f3c88d" />
+          </linearGradient>
+          <radialGradient id="sun-glow" cx="50%" cy="50%" r="50%">
+            <stop offset="0" stop-color="#ffe7b0" stop-opacity="0.95" />
+            <stop offset="0.28" stop-color="#f6c982" stop-opacity="0.55" />
+            <stop offset="0.65" stop-color="#e79a62" stop-opacity="0.16" />
+            <stop offset="1" stop-color="#e79a62" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#e8b274" />
+            <stop offset="0.07" stop-color="#b17466" />
+            <stop offset="0.22" stop-color="#5c465a" />
+            <stop offset="0.55" stop-color="#1d2541" />
+            <stop offset="1" stop-color="#060a15" />
+          </linearGradient>
+          <linearGradient id="haze" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#f5c78d" stop-opacity="0" />
+            <stop offset="0.6" stop-color="#f5c78d" stop-opacity="0.26" />
+            <stop offset="1" stop-color="#f5c78d" stop-opacity="0" />
+          </linearGradient>
+          <linearGradient id="dune-far" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#4a3244" />
+            <stop offset="1" stop-color="#211a2b" />
+          </linearGradient>
+          <linearGradient id="dune-mid" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#2b2032" />
+            <stop offset="1" stop-color="#15121e" />
+          </linearGradient>
+          <linearGradient id="dune-near" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#12101a" />
+            <stop offset="1" stop-color="#07070d" />
+          </linearGradient>
+        </defs>
+
+        <rect width="1600" height="900" fill="url(#sky)" />
+
+        <g fill="#fff7e6">
+          <circle cx="110" cy="96" r="1.5" opacity="0.6" />
+          <circle cx="214" cy="52" r="1" opacity="0.4" />
+          <circle cx="304" cy="142" r="1.2" opacity="0.5" />
+          <circle cx="392" cy="74" r="1.6" opacity="0.7" />
+          <circle cx="508" cy="168" r="1" opacity="0.35" />
+          <circle cx="604" cy="60" r="1.3" opacity="0.55" />
+          <circle cx="710" cy="118" r="1" opacity="0.4" />
+          <circle cx="826" cy="44" r="1.4" opacity="0.6" />
+          <circle cx="918" cy="158" r="1.1" opacity="0.4" />
+          <circle cx="1018" cy="78" r="1.5" opacity="0.5" />
+          <circle cx="1178" cy="120" r="1" opacity="0.35" />
+          <circle cx="1284" cy="58" r="1.3" opacity="0.55" />
+          <circle cx="1376" cy="152" r="1.1" opacity="0.4" />
+          <circle cx="1490" cy="88" r="1.5" opacity="0.6" />
+          <circle cx="1560" cy="184" r="1" opacity="0.35" />
+          <circle cx="68" cy="238" r="1.1" opacity="0.3" />
+          <circle cx="242" cy="304" r="1.4" opacity="0.3" />
+          <circle cx="448" cy="262" r="1" opacity="0.28" />
+          <circle cx="684" cy="330" r="1.2" opacity="0.26" />
+          <circle cx="884" cy="268" r="1" opacity="0.3" />
+          <circle cx="1084" cy="330" r="1.3" opacity="0.25" />
+          <circle cx="1320" cy="280" r="1" opacity="0.28" />
+          <circle cx="1540" cy="332" r="1.2" opacity="0.3" />
+        </g>
+
+        <ellipse cx="420" cy="438" rx="310" ry="10" fill="#f0b985" opacity="0.06" />
+        <ellipse cx="980" cy="390" rx="250" ry="8" fill="#f0b985" opacity="0.05" />
+
+        <circle cx="1120" cy="470" r="300" fill="url(#sun-glow)" />
+        <circle cx="1120" cy="470" r="74" fill="#ffedc2" opacity="0.96" />
+        <circle
+          cx="1120"
+          cy="470"
+          r="108"
+          fill="none"
+          stroke="#ffe7b0"
+          stroke-opacity="0.14"
+        />
+
+        <g
+          fill="none"
+          stroke="#d8c3a0"
+          stroke-linecap="round"
+          stroke-width="2"
+          opacity="0.28"
+        >
+          <path d="M742 288q10-9 20 0 10-9 20 0" />
+          <path d="M792 318q7-6 14 0 7-6 14 0" />
+        </g>
+
+        <rect x="0" y="560" width="1600" height="160" fill="url(#haze)" />
+        <rect x="0" y="624" width="1600" height="276" fill="url(#water)" />
+
+        <ellipse
+          cx="1120"
+          cy="660"
+          rx="132"
+          ry="8"
+          fill="#ffdca0"
+          opacity="0.42"
+        />
+        <rect
+          x="990"
+          y="690"
+          width="260"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.18"
+        />
+        <rect
+          x="1032"
+          y="714"
+          width="176"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.12"
+        />
+        <rect
+          x="1060"
+          y="742"
+          width="120"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.09"
+        />
+
+        <path
+          d="M0 620C120 596 250 640 380 630 490 622 560 600 640 618L640 900 0 900Z"
+          fill="url(#dune-far)"
+        />
+        <path
+          d="M1600 618C1480 594 1360 642 1220 628 1100 616 1030 598 960 620L960 900 1600 900Z"
+          fill="url(#dune-far)"
+        />
+        <path
+          d="M0 690C160 650 320 710 480 688 560 677 600 666 660 674L660 900 0 900Z"
+          fill="url(#dune-mid)"
+        />
+        <path
+          d="M1600 686C1460 646 1300 716 1140 690 1060 677 1000 668 940 680L940 900 1600 900Z"
+          fill="url(#dune-mid)"
+        />
+        <path
+          d="M0 820C180 780 360 846 620 816 860 788 1080 764 1300 810 1420 835 1530 824 1600 804L1600 900 0 900Z"
+          fill="url(#dune-near)"
+        />
+
+        <g fill="#08090e">
+          <path
+            d="M150 850C156 760 166 680 184 538L198 538C184 680 176 760 166 850Z"
+          />
+          <path d="M191 538C130 500 62 505 0 552 72 514 138 518 191 538Z" />
+          <path d="M191 538C138 470 74 448 0 462 72 448 144 480 191 538Z" />
+          <path d="M191 538C170 448 124 392 54 364 124 386 178 444 191 538Z" />
+          <path d="M191 538C208 438 258 382 330 354 264 392 214 452 191 538Z" />
+          <path d="M191 538C252 474 326 454 396 472 326 470 254 498 191 538Z" />
+          <path d="M191 538C254 544 324 578 372 636 318 590 252 558 191 538Z" />
+          <path d="M191 538C154 560 112 604 88 664 114 608 152 570 191 538Z" />
+        </g>
+
+        <g fill="#08090e" transform="translate(1600 0) scale(-1 1)">
+          <path
+            d="M150 850C156 760 166 680 184 538L198 538C184 680 176 760 166 850Z"
+          />
+          <path d="M191 538C130 500 62 505 0 552 72 514 138 518 191 538Z" />
+          <path d="M191 538C138 470 74 448 0 462 72 448 144 480 191 538Z" />
+          <path d="M191 538C170 448 124 392 54 364 124 386 178 444 191 538Z" />
+          <path d="M191 538C208 438 258 382 330 354 264 392 214 452 191 538Z" />
+          <path d="M191 538C252 474 326 454 396 472 326 470 254 498 191 538Z" />
+          <path d="M191 538C254 544 324 578 372 636 318 590 252 558 191 538Z" />
+          <path d="M191 538C154 560 112 604 88 664 114 608 152 570 191 538Z" />
+        </g>
       </svg>
+
+      <div class="fireflies">
+        <span style="left: 14%; top: 68%; animation-delay: 0s; animation-duration: 12s"></span>
+        <span style="left: 22%; top: 78%; animation-delay: 2.4s; animation-duration: 10s"></span>
+        <span style="left: 31%; top: 64%; animation-delay: 5.1s; animation-duration: 13s"></span>
+        <span style="left: 68%; top: 72%; animation-delay: 1.3s; animation-duration: 11s"></span>
+        <span style="left: 76%; top: 82%; animation-delay: 3.8s; animation-duration: 12s"></span>
+        <span style="left: 84%; top: 66%; animation-delay: 6.2s; animation-duration: 10s"></span>
+        <span style="left: 57%; top: 86%; animation-delay: 4.5s; animation-duration: 14s"></span>
+      </div>
     </div>
-    <h1>It works! Zendrite {{ .Version }} is running</h1>
-    <p>Your Zendrite server is listening on this port and is ready for messages.</p>
-    <p>To use this server you'll need <a href="https://matrix.org/docs/projects/try-matrix-now.html#clients" target="_blank" rel="noopener noreferrer">a Matrix client</a>.
-    </p>
-    <p>Welcome to the Matrix universe :)</p>
-    <hr>
-    <p>
-      <small>
-        <a href="https://matrix.org" target="_blank" rel="noopener noreferrer">
-          matrix.org
-        </a>
-      </small>
-    </p>
+
+    <div class="page">
+      <header class="site-head">
+        <div class="brand">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M20.2 14.6A8.4 8.4 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>The Oasis</span>
+          <span class="brand-sub">by Zendrite</span>
+          <a class="head-link" href="/_matrix/static/profile-pics/"
+            >Profile portraits</a
+          >
+        </div>
+        <div class="site-head-right">
+          <span class="version">Zendrite {{ .Version }}</span>
+        </div>
+      </header>
+
+      <main class="garden">
+        <section class="hero" aria-labelledby="page-title">
+          <p class="kicker">A garden at the edge of the Matrix</p>
+          <h1 id="page-title">The oasis keeps <em>its own time</em>.</h1>
+          <p class="lede">
+            Sit a while. The well is deep, the water is cool, and nothing here
+            asks you to hurry.
+          </p>
+        </section>
+
+        <p class="scroll-cue">
+          <span class="scroll-line" aria-hidden="true"></span>
+          <span>
+            Scroll to wander · <span id="offering-count">27</span> offerings,
+            east &amp; west
+          </span>
+        </p>
+
+        <section
+          class="garden-path"
+          id="garden-path"
+          aria-label="Offerings from eastern and western traditions"
+        >
+          <noscript>
+            <article class="offering">
+              <p class="offering-label">
+                <span class="ornament" aria-hidden="true">❧</span>
+                An offering from the garden
+                <span class="ornament" aria-hidden="true">❧</span>
+              </p>
+              <blockquote>
+                <p class="quote-text">
+                  Nothing in the world is softer and weaker than water; yet for
+                  attacking the hard and strong, nothing can surpass it.
+                </p>
+                <footer class="quote-meta">
+                  <cite>Lao Tzu · Tao Te Ching 78</cite>
+                  <span class="dot" aria-hidden="true">·</span>
+                  <span class="tradition">Eastern offering</span>
+                </footer>
+              </blockquote>
+            </article>
+          </noscript>
+        </section>
+
+        <nav class="threshold" aria-label="Matrix links">
+          <a
+            href="https://matrix.org/docs/projects/try-matrix-now.html#clients"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Find a Matrix client</a
+          >
+          <span class="sep" aria-hidden="true">·</span>
+          <a href="/_matrix/client/versions">Protocol versions</a>
+          <span class="sep" aria-hidden="true">·</span>
+          <a href="/_matrix/static/profile-pics/">Profile portraits</a>
+          <span class="sep" aria-hidden="true">·</span>
+          <a
+            href="https://matrix.org"
+            target="_blank"
+            rel="noopener noreferrer"
+            >matrix.org</a
+          >
+        </nav>
+      </main>
+
+      <footer class="site-foot">
+        <p>A well at the edge of the Matrix. The garden is open.</p>
+        <p class="site-foot-links">
+          <a href="/_matrix/static/profile-pics/">Past profile pictures</a>
+        </p>
+      </footer>
+    </div>
+
+    <aside class="reading-dock" aria-labelledby="reading-title">
+      <div class="reading-dock-inner">
+        <p class="reading-title" id="reading-title">
+          Paths through the garden
+          <span>Further reading, east &amp; west</span>
+        </p>
+
+        <div class="reading-path">
+          <h3>Eastern paths</h3>
+          <a
+            href="https://ctext.org/dao-de-jing"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Tao Te Ching</a
+          >
+          <a
+            href="https://plato.stanford.edu/entries/laozi/"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Laozi · Stanford Encyclopedia of Philosophy</a
+          >
+          <a
+            href="https://ctext.org/zhuangzi"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Zhuangzi</a
+          >
+          <a
+            href="https://www.poetryfoundation.org/poets/jalal-al-din-rumi"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Rumi · Poetry Foundation</a
+          >
+        </div>
+
+        <div class="reading-path">
+          <h3>Western paths</h3>
+          <a
+            href="https://classics.mit.edu/Epictetus/epicench.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Epictetus · Enchiridion</a
+          >
+          <a
+            href="https://classics.mit.edu/MarcusAurelius/meditations.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Marcus Aurelius · Meditations</a
+          >
+          <a
+            href="https://www.dalecarnegie.com/en/books/how-to-win-friends-influence-people"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Dale Carnegie · How to Win Friends</a
+          >
+          <a
+            href="https://www.viktorfrankl.org/meaning.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Viktor Frankl · meaning and purpose</a
+          >
+          <a
+            href="https://eckharttolle.com/books/"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Eckhart Tolle · books and teachings</a
+          >
+          <a
+            href="https://www.tonyrobbins.com/tony-robbins-quotes"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Tony Robbins · quotes</a
+          >
+        </div>
+      </div>
+    </aside>
+
+    <div class="progress-rail" aria-hidden="true">
+      <span class="progress-fill" id="progress-fill"></span>
+    </div>
+
+    <script>
+      (function () {
+        var offerings = [
+          {
+            text: "Nothing in the world is softer and weaker than water; yet for attacking the hard and strong, nothing can surpass it.",
+            source: "Lao Tzu · Tao Te Ching 78",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Do you have the patience to wait till your mud settles and the water is clear? Can you remain unmoving till the right action arises by itself?",
+            source: "after Lao Tzu · Tao Te Ching 15, trans. Stephen Mitchell",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "If you want to be a great leader, you must learn to follow the Tao. Stop trying to control. Let go of fixed plans and concepts, and the world will govern itself.",
+            source: "after Lao Tzu · Tao Te Ching 57, trans. Stephen Mitchell",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "When you are content to be simply yourself and don't compare or compete, everyone will respect you.",
+            source: "after Lao Tzu · Tao Te Ching 8, trans. Stephen Mitchell",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "This world is the mountain, and our action the shout: the echo of the shouts comes (back) to us.",
+            source: "Rumi · Masnavi I:215, trans. R. A. Nicholson",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Let us implore God to help us to self-control: one who lacks self-control is deprived of the grace of the Lord.",
+            source: "Rumi · Masnavi I:78, trans. R. A. Nicholson",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "The undisciplined man does not maltreat himself alone, but he sets the whole world on fire.",
+            source: "Rumi · Masnavi I:79, trans. R. A. Nicholson",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "I wish I could show you, when you are lonely or in darkness, the astonishing light of your own being.",
+            source: "Daniel Ladinsky, after Hafiz",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "It's not things that upset us, but our judgments about things.",
+            source: "after Epictetus · Enchiridion 5",
+            tradition: "Western offering",
+          },
+          {
+            text: "You have power over your mind — not outside events. Realize this, and you will find strength.",
+            source: "after Marcus Aurelius · Stoic paraphrase",
+            tradition: "Western offering",
+          },
+          {
+            text: "The primary cause of unhappiness is never the situation but your thoughts about it.",
+            source: "Eckhart Tolle · A New Earth",
+            tradition: "Western offering",
+          },
+          {
+            text: "We suffer more often in imagination than in reality.",
+            source: "Seneca · Letters from a Stoic",
+            tradition: "Western offering",
+          },
+          {
+            text: "Cooler heads will prevail.",
+            source: "English proverb",
+            tradition: "Western offering",
+          },
+          {
+            text: "Do not be quickly provoked in your spirit, for anger resides in the lap of fools.",
+            source: "Ecclesiastes 7:9",
+            tradition: "Western offering",
+          },
+          {
+            text: "When we hate our enemies, we are giving them power over us: power over our sleep, our appetites, our blood pressure, our health, and our happiness.",
+            source: "Dale Carnegie · How to Stop Worrying and Start Living",
+            tradition: "Western offering",
+          },
+          {
+            text: "The only way to get the best of an argument is to avoid it.",
+            source: "Dale Carnegie · How to Win Friends and Influence People",
+            tradition: "Western offering",
+          },
+          {
+            text: "Where focus goes, energy flows.",
+            source: "Tony Robbins · tonyrobbins.com",
+            tradition: "Western offering",
+          },
+          {
+            text: "Quality questions create a quality life.",
+            source: "Tony Robbins · tonyrobbins.com",
+            tradition: "Western offering",
+          },
+          {
+            text: "The past does not equal the future unless you live there.",
+            source: "Tony Robbins · tonyrobbins.com",
+            tradition: "Western offering",
+          },
+          {
+            text: "I went to the woods because I wished to live deliberately.",
+            source: "Henry David Thoreau · Walden",
+            tradition: "Western offering",
+          },
+          {
+            text: "Realize deeply that the present moment is all you ever have. Make the Now the primary focus of your life.",
+            source: "Eckhart Tolle · The Power of Now",
+            tradition: "Western offering",
+          },
+          {
+            text: "Adopt the pace of nature: her secret is patience.",
+            source: "Ralph Waldo Emerson",
+            tradition: "Western offering",
+          },
+          {
+            text: "When we are no longer able to change a situation ... we are challenged to change ourselves.",
+            source: "Viktor E. Frankl · Man's Search for Meaning",
+            tradition: "Western offering",
+          },
+          {
+            text: "Everything can be taken from a man but one thing: the last of the human freedoms — to choose one's attitude in any given set of circumstances, to choose one's own way.",
+            source: "Viktor E. Frankl · Man's Search for Meaning",
+            tradition: "Western offering",
+          },
+          {
+            text: "What you get will never make you happy. Who you become will make you very happy (or very sad).",
+            source: "Jim Rohn",
+            tradition: "Western offering",
+          },
+          {
+            text: "You have to fail — I don't know if you have to suffer.",
+            source: "Tony Robbins · TIME, 2018",
+            tradition: "Western offering",
+          },
+          {
+            text: "At the still point of the turning world ... there the dance is.",
+            source: "T. S. Eliot · Four Quartets",
+            tradition: "Western offering",
+          },
+        ];
+
+        document.documentElement.classList.add("js");
+
+        var path = document.getElementById("garden-path");
+        var countEl = document.getElementById("offering-count");
+        var progressFill = document.getElementById("progress-fill");
+        var reduceMotion = window.matchMedia(
+          "(prefers-reduced-motion: reduce)"
+        ).matches;
+
+        var eastern = offerings.filter(function (offering) {
+          return offering.tradition === "Eastern offering";
+        });
+        var western = offerings.filter(function (offering) {
+          return offering.tradition === "Western offering";
+        });
+        var ordered = [];
+
+        while (eastern.length || western.length) {
+          if (eastern.length) {
+            ordered.push(eastern.shift());
+          }
+          if (western.length) {
+            ordered.push(western.shift());
+          }
+        }
+
+        function makeElement(tag, className, text) {
+          var element = document.createElement(tag);
+          if (className) {
+            element.className = className;
+          }
+          if (text) {
+            element.textContent = text;
+          }
+          return element;
+        }
+
+        function makeOffering(offering) {
+          var article = makeElement("article", "offering");
+          var label = makeElement("p", "offering-label");
+          var leftOrnament = makeElement("span", "ornament", "❧");
+          var rightOrnament = makeElement("span", "ornament", "❧");
+          leftOrnament.setAttribute("aria-hidden", "true");
+          rightOrnament.setAttribute("aria-hidden", "true");
+          label.append(
+            leftOrnament,
+            document.createTextNode("An offering from the garden"),
+            rightOrnament
+          );
+
+          var quote = document.createElement("blockquote");
+          var text = makeElement("p", "quote-text", offering.text);
+          var meta = makeElement("footer", "quote-meta");
+          var cite = makeElement("cite", "", offering.source);
+          var dot = makeElement("span", "dot", "·");
+          dot.setAttribute("aria-hidden", "true");
+          var tradition = makeElement("span", "tradition", offering.tradition);
+          meta.append(cite, dot, tradition);
+          quote.append(text, meta);
+          article.append(label, quote);
+          return article;
+        }
+
+        var fragment = document.createDocumentFragment();
+        ordered.forEach(function (offering) {
+          fragment.appendChild(makeOffering(offering));
+        });
+        path.appendChild(fragment);
+
+        if (countEl) {
+          countEl.textContent = String(ordered.length);
+        }
+
+        var cards = path.querySelectorAll(".offering");
+        if (!reduceMotion && "IntersectionObserver" in window) {
+          var observer = new IntersectionObserver(
+            function (entries) {
+              entries.forEach(function (entry) {
+                if (entry.isIntersecting) {
+                  entry.target.classList.add("is-visible");
+                  observer.unobserve(entry.target);
+                }
+              });
+            },
+            { threshold: 0.12, rootMargin: "0px 0px -6% 0px" }
+          );
+          cards.forEach(function (card) {
+            observer.observe(card);
+          });
+        } else {
+          cards.forEach(function (card) {
+            card.classList.add("is-visible");
+          });
+        }
+
+        function updateProgress() {
+          if (!progressFill) {
+            return;
+          }
+          var scrollable =
+            document.documentElement.scrollHeight - window.innerHeight;
+          var ratio = scrollable > 0 ? window.scrollY / scrollable : 0;
+          ratio = Math.min(1, Math.max(0, ratio));
+          progressFill.style.height = (ratio * 100).toFixed(2) + "%";
+        }
+
+        window.addEventListener("scroll", updateProgress, { passive: true });
+        window.addEventListener("resize", updateProgress);
+        updateProgress();
+      })();
+    </script>
   </body>
 </html>
