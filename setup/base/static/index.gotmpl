@@ -103,6 +103,7 @@
 
       .site-head {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 1rem;
@@ -127,6 +128,31 @@
 
       .brand-sub {
         color: rgba(247, 236, 217, 0.4);
+      }
+
+      .site-head-right {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: clamp(0.8rem, 2vw, 1.4rem);
+      }
+
+      .head-link {
+        color: var(--gold);
+        padding-bottom: 0.15rem;
+        border-bottom: 1px solid var(--gold-dim);
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .head-link:hover {
+        color: var(--cream);
+        border-color: rgba(247, 236, 217, 0.5);
+      }
+
+      .head-link:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
       }
 
       .version {
@@ -803,7 +829,12 @@
           <span>The Oasis</span>
           <span class="brand-sub">by Zendrite</span>
         </div>
-        <span class="version">Zendrite {{ .Version }}</span>
+        <div class="site-head-right">
+          <a class="head-link" href="/_matrix/static/profile-pics/"
+            >Former faces</a
+          >
+          <span class="version">Zendrite {{ .Version }}</span>
+        </div>
       </header>
 
       <main class="garden">
