@@ -7,8 +7,6 @@
 package eventutil
 
 import (
-	"encoding/json"
-
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/tidwall/gjson"
 )
@@ -52,7 +50,7 @@ func NewTopicContent(topic string) TopicContent {
 func PlainTextTopic(content []byte) string {
 	for _, text := range gjson.GetBytes(content, `m\.topic.m\.text`).Array() {
 		mimetype := text.Get("mimetype")
-		if mimetype.Exists() && mimetype.Str != "text/plain" {
+		if mimetype.Exists() && mimetype.Str != "" && mimetype.Str != "text/plain" {
 			continue
 		}
 		if body := text.Get("body"); body.Type == gjson.String {
@@ -63,26 +61,6 @@ func PlainTextTopic(content []byte) string {
 		return topic.Str
 	}
 	return ""
-}
-
-type topicText struct {
-	Body string `json:"body"`
-}
-
-type richTopic struct {
-	Text []topicText `json:"m.text"`
-}
-
-// MarshalJSON includes the plain text topic in the extensible rich topic
-// representation as well as the legacy field.
-func (c TopicContent) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		Topic string    `json:"topic"`
-		Rich  richTopic `json:"m.topic"`
-	}{
-		Topic: c.Topic,
-		Rich:  richTopic{Text: []topicText{{Body: c.Topic}}},
-	})
 }
 
 // GuestAccessContent is the event content for https://matrix.org/docs/spec/client_server/r0.2.0.html#m-room-guest-access
