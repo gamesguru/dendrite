@@ -1,123 +1,865 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f4f1e8">
-    <title>A quiet place in the Matrix</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="A quiet oasis at the edge of the Matrix, with offerings from eastern and western traditions."
+    />
+    <title>The Oasis · Zendrite {{ .Version }}</title>
     <style>
       :root {
-        color-scheme: light;
-        --ink: #263b35;
-        --muted: #65766d;
-        --paper: #f4f1e8;
-        --leaf: #456a52;
-        --line: #d9dfd2;
-        --sun: #d6a75e;
+        --cream: #f7ecd9;
+        --muted: #cbbd9f;
+        --gold: #e7c07d;
+        --gold-dim: rgba(231, 192, 125, 0.42);
+        --night: #070b15;
+        --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino,
+          "Book Antiqua", Georgia, serif;
+        --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue",
+          sans-serif;
       }
-      * { box-sizing: border-box; }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        min-height: 100%;
+      }
+
       body {
         margin: 0;
-        min-height: 100vh;
-        color: var(--ink);
-        background:
-          radial-gradient(ellipse at 50% 0%, #e6eadb 0, transparent 48rem),
-          var(--paper);
-        font: 16px/1.7 Georgia, "Times New Roman", serif;
+        min-height: 100svh;
+        overflow-x: hidden;
+        background: var(--night);
+        color: var(--cream);
+        font-family: var(--sans);
       }
-      main { width: min(100% - 2rem, 58rem); margin: 0 auto; padding: 4rem 0 3rem; }
-      header { text-align: center; padding: 1rem 0 3rem; }
-      .mark { color: var(--leaf); font-size: 2.3rem; line-height: 1; }
-      .eyebrow, h2, .links a, footer { font-family: ui-sans-serif, system-ui, sans-serif; }
-      .eyebrow { margin: 1.2rem 0 .5rem; color: var(--leaf); font-size: .75rem; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; }
-      h1 { margin: 0; font-size: clamp(2.2rem, 7vw, 4rem); font-weight: 400; line-height: 1.12; }
-      .intro { max-width: 37rem; margin: 1rem auto 0; color: var(--muted); font-size: 1.08rem; }
-      .quote {
+
+      .scene {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+
+      .landscape {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+
+      .scene::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(
+            ellipse 80% 60% at 50% 44%,
+            transparent 0%,
+            rgba(3, 6, 13, 0.16) 58%,
+            rgba(3, 6, 13, 0.66) 100%
+          ),
+          linear-gradient(
+            180deg,
+            rgba(4, 8, 16, 0.18),
+            transparent 28%,
+            transparent 72%,
+            rgba(4, 7, 12, 0.52)
+          );
+      }
+
+      .fireflies {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+      }
+
+      .fireflies span {
+        position: absolute;
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: #ffdfa0;
+        box-shadow: 0 0 10px 3px rgba(255, 207, 120, 0.5);
+        opacity: 0;
+        animation: drift 11s ease-in-out infinite;
+      }
+
+      .page {
         position: relative;
-        max-width: 45rem;
-        margin: 0 auto 3rem;
-        padding: 2rem clamp(1.3rem, 5vw, 3.5rem);
-        border-block: 1px solid var(--line);
+        z-index: 1;
+        display: flex;
+        flex-direction: column;
+        min-height: 100svh;
+      }
+
+      .site-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: clamp(1rem, 2.6vw, 2rem) clamp(1.25rem, 4vw, 3.5rem);
+        font-size: 0.68rem;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.65rem;
+        color: rgba(247, 236, 217, 0.86);
+      }
+
+      .brand svg {
+        width: 1.05rem;
+        height: 1.05rem;
+        color: var(--gold);
+      }
+
+      .brand-sub {
+        color: rgba(247, 236, 217, 0.4);
+      }
+
+      .version {
+        color: rgba(247, 236, 217, 0.46);
+        letter-spacing: 0.12em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .garden {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: clamp(1.5rem, 4vw, 2.75rem);
+        width: min(72rem, 100%);
+        margin: 0 auto;
+        padding: clamp(2rem, 6vw, 5rem) clamp(1.25rem, 4vw, 3rem);
         text-align: center;
       }
-      blockquote { margin: 0; font-size: clamp(1.5rem, 4vw, 2.25rem); line-height: 1.4; }
-      .attribution { margin: 1rem 0 0; color: var(--muted); font-style: italic; }
-      .offerings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-      section { padding: 1.5rem; border: 1px solid var(--line); border-radius: 1rem; background: #fbfaf6b8; }
-      h2 { margin: 0 0 .75rem; color: var(--leaf); font-size: .8rem; letter-spacing: .12em; text-transform: uppercase; }
-      section p { margin: 0 0 1rem; color: var(--muted); }
-      .links { display: flex; flex-wrap: wrap; gap: .55rem 1rem; }
-      .links a { color: var(--leaf); font-size: .9rem; text-decoration-thickness: 1px; text-underline-offset: .2em; }
-      .links a:hover { color: var(--ink); }
-      .version { margin-top: 1rem; color: var(--muted); font-size: .85rem; text-align: center; }
-      footer { margin-top: 3rem; color: var(--muted); font-size: .8rem; text-align: center; }
-      footer a { color: inherit; }
-      @media (max-width: 38rem) {
-        main { padding-top: 2.5rem; }
-        .offerings { grid-template-columns: 1fr; }
+
+      .hero {
+        max-width: 56rem;
       }
-      @media (prefers-reduced-motion: no-preference) {
-        header, .quote, .offerings { animation: arrive .8s ease-out both; }
-        .quote { animation-delay: .12s; }
-        .offerings { animation-delay: .22s; }
-        @keyframes arrive { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+      .kicker {
+        margin: 0 0 1.1rem;
+        color: var(--gold);
+        font-size: 0.68rem;
+        letter-spacing: 0.3em;
+        text-transform: uppercase;
+      }
+
+      h1 {
+        margin: 0;
+        font-family: var(--serif);
+        font-size: clamp(2.6rem, 7.4vw, 6rem);
+        font-weight: 400;
+        line-height: 0.98;
+        letter-spacing: -0.03em;
+        text-wrap: balance;
+        text-shadow: 0 4px 40px rgba(0, 0, 0, 0.35);
+      }
+
+      h1 em {
+        color: var(--gold);
+        font-style: italic;
+      }
+
+      .lede {
+        max-width: 34rem;
+        margin: clamp(1rem, 2.5vw, 1.5rem) auto 0;
+        color: var(--muted);
+        font-size: clamp(1rem, 1.5vw, 1.15rem);
+        line-height: 1.65;
+        text-wrap: balance;
+      }
+
+      .offering {
+        width: min(56rem, 100%);
+        padding: clamp(1.5rem, 4vw, 3.2rem) clamp(1.35rem, 5vw, 4rem);
+        border: 1px solid var(--gold-dim);
+        border-radius: 1.4rem;
+        background: linear-gradient(
+          155deg,
+          rgba(13, 21, 37, 0.74),
+          rgba(8, 14, 25, 0.5)
+        );
+        box-shadow:
+          0 30px 90px rgba(0, 0, 0, 0.35),
+          inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        backdrop-filter: blur(16px) saturate(1.1);
+        -webkit-backdrop-filter: blur(16px) saturate(1.1);
+      }
+
+      .offering-label {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.8rem;
+        margin: 0 0 1.4rem;
+        color: var(--gold);
+        font-size: 0.63rem;
+        letter-spacing: 0.26em;
+        text-transform: uppercase;
+      }
+
+      .ornament {
+        color: var(--gold-dim);
+        font-size: 0.95rem;
+        letter-spacing: 0;
+      }
+
+      blockquote {
+        margin: 0;
+        transition:
+          opacity 0.34s ease,
+          transform 0.34s ease;
+      }
+
+      blockquote.is-leaving {
+        opacity: 0;
+        transform: translateY(9px);
+      }
+
+      .quote-text {
+        margin: 0;
+        font-family: var(--serif);
+        font-size: clamp(1.45rem, 3.5vw, 2.55rem);
+        line-height: 1.38;
+        letter-spacing: -0.012em;
+        text-wrap: balance;
+      }
+
+      .quote-text::before {
+        content: "“";
+        color: var(--gold);
+      }
+
+      .quote-text::after {
+        content: "”";
+        color: var(--gold);
+      }
+
+      .quote-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: center;
+        gap: 0.55rem 0.8rem;
+        margin: 1.5rem 0 0;
+        color: rgba(247, 236, 217, 0.72);
+        font-size: 0.7rem;
+        letter-spacing: 0.13em;
+        text-transform: uppercase;
+      }
+
+      .quote-meta cite {
+        color: var(--gold);
+        font-style: normal;
+      }
+
+      .quote-meta .dot {
+        color: var(--gold-dim);
+      }
+
+      .quote-meta .tradition {
+        color: rgba(247, 236, 217, 0.44);
+      }
+
+      .controls {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.8rem;
+        margin-top: clamp(1.6rem, 3vw, 2.3rem);
+      }
+
+      .next-quote {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        padding: 0.8rem 1.25rem;
+        border: 1px solid var(--gold-dim);
+        border-radius: 999px;
+        background: rgba(231, 192, 125, 0.08);
+        color: var(--cream);
+        font: inherit;
+        font-size: 0.68rem;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        cursor: pointer;
+        appearance: none;
+        transition:
+          background 0.25s ease,
+          border-color 0.25s ease,
+          transform 0.25s ease;
+      }
+
+      .next-quote:hover {
+        background: rgba(231, 192, 125, 0.16);
+        border-color: rgba(231, 192, 125, 0.75);
+        transform: translateY(-1px);
+      }
+
+      .next-quote:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 4px;
+      }
+
+      .next-quote .mark {
+        color: var(--gold);
+        font-size: 0.95rem;
+        line-height: 1;
+        transition: transform 0.35s ease;
+      }
+
+      .next-quote:hover .mark {
+        transform: rotate(90deg);
+      }
+
+      .hint {
+        margin: 0;
+        color: rgba(247, 236, 217, 0.38);
+        font-size: 0.66rem;
+        letter-spacing: 0.12em;
+      }
+
+      .threshold {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem 0.9rem;
+        color: rgba(247, 236, 217, 0.52);
+        font-size: 0.7rem;
+        letter-spacing: 0.08em;
+      }
+
+      .threshold a {
+        color: rgba(247, 236, 217, 0.8);
+        text-decoration: none;
+        border-bottom: 1px solid transparent;
+        transition:
+          color 0.2s ease,
+          border-color 0.2s ease;
+      }
+
+      .threshold a:hover {
+        color: var(--cream);
+        border-color: var(--gold-dim);
+      }
+
+      .threshold a:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
+        border-radius: 2px;
+      }
+
+      .threshold .sep {
+        color: rgba(231, 192, 125, 0.36);
+      }
+
+      .site-foot {
+        padding: 0 1.25rem clamp(1.5rem, 3vw, 2.5rem);
+        color: rgba(247, 236, 217, 0.36);
+        font-size: 0.66rem;
+        letter-spacing: 0.12em;
+        text-align: center;
+      }
+
+      .site-foot p {
+        margin: 0;
+      }
+
+      @keyframes drift {
+        0%,
+        100% {
+          opacity: 0;
+          transform: translate3d(0, 0, 0) scale(0.7);
+        }
+        25% {
+          opacity: 0.8;
+        }
+        50% {
+          opacity: 0.5;
+          transform: translate3d(18px, -26px, 0) scale(1);
+        }
+        75% {
+          opacity: 0.15;
+        }
+      }
+
+      @media (max-width: 600px) {
+        .brand-sub {
+          display: none;
+        }
+
+        .offering {
+          border-radius: 1.1rem;
+        }
+
+        .quote-meta {
+          font-size: 0.62rem;
+        }
+
+        .threshold {
+          font-size: 0.65rem;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.001ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.001ms !important;
+        }
+
+        .fireflies {
+          display: none;
+        }
       }
     </style>
   </head>
   <body>
-    <main>
-      <header>
-        <div class="mark" aria-hidden="true">❧</div>
-        <p class="eyebrow">A small clearing in the network</p>
-        <h1>A quiet place in the Matrix</h1>
-        <p class="intro">This server is awake and listening. Take a breath, wander a little, or find your way to a Matrix client.</p>
-        <p class="version">Dendrite {{ .Version }}</p>
+    <div class="scene" aria-hidden="true">
+      <svg
+        class="landscape"
+        viewBox="0 0 1600 900"
+        preserveAspectRatio="xMidYMid slice"
+        focusable="false"
+      >
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#040817" />
+            <stop offset="0.28" stop-color="#0a1433" />
+            <stop offset="0.5" stop-color="#2b2c50" />
+            <stop offset="0.66" stop-color="#6e4a5d" />
+            <stop offset="0.76" stop-color="#bd6f60" />
+            <stop offset="0.84" stop-color="#e6a06d" />
+            <stop offset="0.9" stop-color="#f3c88d" />
+          </linearGradient>
+          <radialGradient id="sun-glow" cx="50%" cy="50%" r="50%">
+            <stop offset="0" stop-color="#ffe7b0" stop-opacity="0.95" />
+            <stop offset="0.28" stop-color="#f6c982" stop-opacity="0.55" />
+            <stop offset="0.65" stop-color="#e79a62" stop-opacity="0.16" />
+            <stop offset="1" stop-color="#e79a62" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#e8b274" />
+            <stop offset="0.07" stop-color="#b17466" />
+            <stop offset="0.22" stop-color="#5c465a" />
+            <stop offset="0.55" stop-color="#1d2541" />
+            <stop offset="1" stop-color="#060a15" />
+          </linearGradient>
+          <linearGradient id="haze" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#f5c78d" stop-opacity="0" />
+            <stop offset="0.6" stop-color="#f5c78d" stop-opacity="0.26" />
+            <stop offset="1" stop-color="#f5c78d" stop-opacity="0" />
+          </linearGradient>
+          <linearGradient id="dune-far" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#4a3244" />
+            <stop offset="1" stop-color="#211a2b" />
+          </linearGradient>
+          <linearGradient id="dune-mid" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#2b2032" />
+            <stop offset="1" stop-color="#15121e" />
+          </linearGradient>
+          <linearGradient id="dune-near" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#12101a" />
+            <stop offset="1" stop-color="#07070d" />
+          </linearGradient>
+        </defs>
+
+        <rect width="1600" height="900" fill="url(#sky)" />
+
+        <g fill="#fff7e6">
+          <circle cx="110" cy="96" r="1.5" opacity="0.6" />
+          <circle cx="214" cy="52" r="1" opacity="0.4" />
+          <circle cx="304" cy="142" r="1.2" opacity="0.5" />
+          <circle cx="392" cy="74" r="1.6" opacity="0.7" />
+          <circle cx="508" cy="168" r="1" opacity="0.35" />
+          <circle cx="604" cy="60" r="1.3" opacity="0.55" />
+          <circle cx="710" cy="118" r="1" opacity="0.4" />
+          <circle cx="826" cy="44" r="1.4" opacity="0.6" />
+          <circle cx="918" cy="158" r="1.1" opacity="0.4" />
+          <circle cx="1018" cy="78" r="1.5" opacity="0.5" />
+          <circle cx="1178" cy="120" r="1" opacity="0.35" />
+          <circle cx="1284" cy="58" r="1.3" opacity="0.55" />
+          <circle cx="1376" cy="152" r="1.1" opacity="0.4" />
+          <circle cx="1490" cy="88" r="1.5" opacity="0.6" />
+          <circle cx="1560" cy="184" r="1" opacity="0.35" />
+          <circle cx="68" cy="238" r="1.1" opacity="0.3" />
+          <circle cx="242" cy="304" r="1.4" opacity="0.3" />
+          <circle cx="448" cy="262" r="1" opacity="0.28" />
+          <circle cx="684" cy="330" r="1.2" opacity="0.26" />
+          <circle cx="884" cy="268" r="1" opacity="0.3" />
+          <circle cx="1084" cy="330" r="1.3" opacity="0.25" />
+          <circle cx="1320" cy="280" r="1" opacity="0.28" />
+          <circle cx="1540" cy="332" r="1.2" opacity="0.3" />
+        </g>
+
+        <ellipse cx="420" cy="438" rx="310" ry="10" fill="#f0b985" opacity="0.06" />
+        <ellipse cx="980" cy="390" rx="250" ry="8" fill="#f0b985" opacity="0.05" />
+
+        <circle cx="1120" cy="470" r="300" fill="url(#sun-glow)" />
+        <circle cx="1120" cy="470" r="74" fill="#ffedc2" opacity="0.96" />
+        <circle
+          cx="1120"
+          cy="470"
+          r="108"
+          fill="none"
+          stroke="#ffe7b0"
+          stroke-opacity="0.14"
+        />
+
+        <g
+          fill="none"
+          stroke="#d8c3a0"
+          stroke-linecap="round"
+          stroke-width="2"
+          opacity="0.28"
+        >
+          <path d="M742 288q10-9 20 0 10-9 20 0" />
+          <path d="M792 318q7-6 14 0 7-6 14 0" />
+        </g>
+
+        <rect x="0" y="560" width="1600" height="160" fill="url(#haze)" />
+        <rect x="0" y="624" width="1600" height="276" fill="url(#water)" />
+
+        <ellipse
+          cx="1120"
+          cy="660"
+          rx="132"
+          ry="8"
+          fill="#ffdca0"
+          opacity="0.42"
+        />
+        <rect
+          x="990"
+          y="690"
+          width="260"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.18"
+        />
+        <rect
+          x="1032"
+          y="714"
+          width="176"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.12"
+        />
+        <rect
+          x="1060"
+          y="742"
+          width="120"
+          height="2"
+          rx="1"
+          fill="#ffdca0"
+          opacity="0.09"
+        />
+
+        <path
+          d="M0 620C120 596 250 640 380 630 490 622 560 600 640 618L640 900 0 900Z"
+          fill="url(#dune-far)"
+        />
+        <path
+          d="M1600 618C1480 594 1360 642 1220 628 1100 616 1030 598 960 620L960 900 1600 900Z"
+          fill="url(#dune-far)"
+        />
+        <path
+          d="M0 690C160 650 320 710 480 688 560 677 600 666 660 674L660 900 0 900Z"
+          fill="url(#dune-mid)"
+        />
+        <path
+          d="M1600 686C1460 646 1300 716 1140 690 1060 677 1000 668 940 680L940 900 1600 900Z"
+          fill="url(#dune-mid)"
+        />
+        <path
+          d="M0 820C180 780 360 846 620 816 860 788 1080 764 1300 810 1420 835 1530 824 1600 804L1600 900 0 900Z"
+          fill="url(#dune-near)"
+        />
+
+        <g fill="#08090e">
+          <path
+            d="M150 850C156 760 166 680 184 538L198 538C184 680 176 760 166 850Z"
+          />
+          <path d="M191 538C130 500 62 505 0 552 72 514 138 518 191 538Z" />
+          <path d="M191 538C138 470 74 448 0 462 72 448 144 480 191 538Z" />
+          <path d="M191 538C170 448 124 392 54 364 124 386 178 444 191 538Z" />
+          <path d="M191 538C208 438 258 382 330 354 264 392 214 452 191 538Z" />
+          <path d="M191 538C252 474 326 454 396 472 326 470 254 498 191 538Z" />
+          <path d="M191 538C254 544 324 578 372 636 318 590 252 558 191 538Z" />
+          <path d="M191 538C154 560 112 604 88 664 114 608 152 570 191 538Z" />
+        </g>
+
+        <g fill="#08090e" transform="translate(1600 0) scale(-1 1)">
+          <path
+            d="M150 850C156 760 166 680 184 538L198 538C184 680 176 760 166 850Z"
+          />
+          <path d="M191 538C130 500 62 505 0 552 72 514 138 518 191 538Z" />
+          <path d="M191 538C138 470 74 448 0 462 72 448 144 480 191 538Z" />
+          <path d="M191 538C170 448 124 392 54 364 124 386 178 444 191 538Z" />
+          <path d="M191 538C208 438 258 382 330 354 264 392 214 452 191 538Z" />
+          <path d="M191 538C252 474 326 454 396 472 326 470 254 498 191 538Z" />
+          <path d="M191 538C254 544 324 578 372 636 318 590 252 558 191 538Z" />
+          <path d="M191 538C154 560 112 604 88 664 114 608 152 570 191 538Z" />
+        </g>
+      </svg>
+
+      <div class="fireflies">
+        <span style="left: 14%; top: 68%; animation-delay: 0s; animation-duration: 12s"></span>
+        <span style="left: 22%; top: 78%; animation-delay: 2.4s; animation-duration: 10s"></span>
+        <span style="left: 31%; top: 64%; animation-delay: 5.1s; animation-duration: 13s"></span>
+        <span style="left: 68%; top: 72%; animation-delay: 1.3s; animation-duration: 11s"></span>
+        <span style="left: 76%; top: 82%; animation-delay: 3.8s; animation-duration: 12s"></span>
+        <span style="left: 84%; top: 66%; animation-delay: 6.2s; animation-duration: 10s"></span>
+        <span style="left: 57%; top: 86%; animation-delay: 4.5s; animation-duration: 14s"></span>
+      </div>
+    </div>
+
+    <div class="page">
+      <header class="site-head">
+        <div class="brand">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M20.2 14.6A8.4 8.4 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>The Oasis</span>
+          <span class="brand-sub">by Zendrite</span>
+        </div>
+        <span class="version">Zendrite {{ .Version }}</span>
       </header>
 
-      <div class="quote">
-        <blockquote>“Nature does not hurry, yet everything is accomplished.”</blockquote>
-        <p class="attribution">Often attributed to Lao Tzu; wording varies by translation.</p>
-      </div>
+      <main class="garden">
+        <section class="hero" aria-labelledby="page-title">
+          <p class="kicker">A garden at the edge of the Matrix</p>
+          <h1 id="page-title">The oasis keeps <em>its own time</em>.</h1>
+          <p class="lede">
+            Sit a while. The well is deep, the water is cool, and nothing here
+            asks you to hurry.
+          </p>
+        </section>
 
-      <div class="offerings">
-        <section>
-          <h2>Find your way</h2>
-          <p>Join the conversation through a client, or ask this server what it can do.</p>
-          <div class="links">
-            <a href="https://matrix.org/ecosystem/clients/">Choose a Matrix client</a>
-            <a href="/_matrix/client/versions">Client versions</a>
-            <a href="/.well-known/matrix/server">Server discovery</a>
-          </div>
-        </section>
-        <section>
-          <h2>Eastern paths</h2>
-          <p>Old questions about simplicity, attention, and the way of things.</p>
-          <div class="links">
-            <a href="https://ctext.org/dao-de-jing">Tao Te Ching · Chinese Text Project</a>
-            <a href="https://plato.stanford.edu/entries/laozi/">Laozi · Stanford Encyclopedia of Philosophy</a>
-          </div>
-        </section>
-        <section>
-          <h2>Western paths</h2>
-          <p>Some companions from the other side of the garden.</p>
-          <div class="links">
-            <a href="https://classics.mit.edu/Epictetus/epicench.html">Epictetus · Enchiridion</a>
-            <a href="https://classics.mit.edu/MarcusAurelius/meditations.html">Marcus Aurelius · Meditations</a>
-            <a href="https://www.viktorfrankl.org/meaning.html">Viktor Frankl · meaning and purpose</a>
-          </div>
-        </section>
-        <section>
-          <h2>For the curious</h2>
-          <p>Federation makes this a meeting place beyond any one server.</p>
-          <div class="links">
-            <a href="https://matrix.org/">About Matrix</a>
-            <a href="https://spec.matrix.org/">The Matrix specification</a>
-            <a href="https://github.com/element-hq/dendrite">Dendrite source</a>
-          </div>
-        </section>
-      </div>
+        <section class="offering" aria-labelledby="offering-label">
+          <p class="offering-label" id="offering-label">
+            <span class="ornament" aria-hidden="true">❧</span>
+            An offering from the garden
+            <span class="ornament" aria-hidden="true">❧</span>
+          </p>
 
-      <footer>Many voices, one garden. <a href="https://matrix.org/">Matrix</a></footer>
-    </main>
+          <blockquote id="quote" aria-live="polite" aria-atomic="true">
+            <p class="quote-text" id="quote-text">
+              The softest things in the world overcome the hardest things in the
+              world.
+            </p>
+            <footer class="quote-meta">
+              <cite id="quote-source">Lao Tzu · Tao Te Ching 43</cite>
+              <span class="dot" aria-hidden="true">·</span>
+              <span class="tradition" id="quote-tradition">Eastern offering</span>
+            </footer>
+          </blockquote>
+
+          <div class="controls">
+            <button class="next-quote" id="next-quote" type="button">
+              <span class="mark" aria-hidden="true">✦</span>
+              Another offering
+            </button>
+            <p class="hint">The garden has more to give.</p>
+          </div>
+        </section>
+
+        <nav class="threshold" aria-label="Matrix links">
+          <a
+            href="https://matrix.org/docs/projects/try-matrix-now.html#clients"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Find a Matrix client</a
+          >
+          <span class="sep" aria-hidden="true">·</span>
+          <a href="/_matrix/client/versions">Protocol versions</a>
+          <span class="sep" aria-hidden="true">·</span>
+          <a
+            href="https://matrix.org"
+            target="_blank"
+            rel="noopener noreferrer"
+            >matrix.org</a
+          >
+        </nav>
+      </main>
+
+      <footer class="site-foot">
+        <p>A well at the edge of the Matrix. The garden is open.</p>
+      </footer>
+    </div>
+
+    <script>
+      (function () {
+        var offerings = [
+          {
+            text: "The softest things in the world overcome the hardest things in the world.",
+            source: "Lao Tzu · Tao Te Ching 43",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Knowing others is intelligence; knowing yourself is true wisdom.",
+            source: "Lao Tzu · Tao Te Ching 33",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "When you are content to be simply yourself and don't compare or compete, everyone will respect you.",
+            source: "Lao Tzu · Tao Te Ching 8",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "A journey of a thousand miles begins with a single step.",
+            source: "Lao Tzu · Tao Te Ching 64",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Those who know are not learned; the learned do not know.",
+            source: "Lao Tzu · Tao Te Ching 81",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "The highest good is like water: it nourishes all things and does not compete.",
+            source: "Lao Tzu · Tao Te Ching 8",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "The perfect man employs his mind as a mirror; it grasps nothing, it refuses nothing, it receives but does not keep.",
+            source: "Zhuangzi · The World of Men",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "The old pond — a frog jumps in — the sound of water.",
+            source: "Matsuo Bashō",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Let the beauty we love be what we do.",
+            source: "Rumi · trans. Coleman Barks",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "I wish I could show you, when you are lonely or in darkness, the astonishing light of your own being.",
+            source: "Hafiz",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Where do you seek me? I am beside you.",
+            source: "Kabir",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "You have power over your mind — not outside events. Realize this, and you will find strength.",
+            source: "Marcus Aurelius · Meditations",
+            tradition: "Western offering",
+          },
+          {
+            text: "We suffer more often in imagination than in reality.",
+            source: "Seneca · Letters from a Stoic",
+            tradition: "Western offering",
+          },
+          {
+            text: "I went to the woods because I wished to live deliberately.",
+            source: "Henry David Thoreau · Walden",
+            tradition: "Western offering",
+          },
+          {
+            text: "Adopt the pace of nature: her secret is patience.",
+            source: "Ralph Waldo Emerson",
+            tradition: "Western offering",
+          },
+          {
+            text: "Let everything happen to you: beauty and terror. Just keep going. No feeling is final.",
+            source: "Rainer Maria Rilke · Letters to a Young Poet",
+            tradition: "Western offering",
+          },
+          {
+            text: "When we are no longer able to change a situation, we are challenged to change ourselves.",
+            source: "Viktor E. Frankl · Man's Search for Meaning",
+            tradition: "Western offering",
+          },
+          {
+            text: "At the still point of the turning world, there the dance is.",
+            source: "T. S. Eliot · Four Quartets",
+            tradition: "Western offering",
+          },
+          {
+            text: "Tell me, what is it you plan to do with your one wild and precious life?",
+            source: "Mary Oliver · The Summer Day",
+            tradition: "Western offering",
+          },
+          {
+            text: "To see a world in a grain of sand and a heaven in a wild flower.",
+            source: "William Blake · Auguries of Innocence",
+            tradition: "Western offering",
+          },
+        ];
+
+        var quote = document.getElementById("quote");
+        var textEl = document.getElementById("quote-text");
+        var sourceEl = document.getElementById("quote-source");
+        var traditionEl = document.getElementById("quote-tradition");
+        var button = document.getElementById("next-quote");
+        var reduceMotion = window.matchMedia(
+          "(prefers-reduced-motion: reduce)"
+        ).matches;
+        var index = Math.floor(Math.random() * offerings.length);
+        var swapping = false;
+
+        function apply(i) {
+          var offering = offerings[i];
+          textEl.textContent = offering.text;
+          sourceEl.textContent = offering.source;
+          traditionEl.textContent = offering.tradition;
+        }
+
+        function advance() {
+          if (swapping) {
+            return;
+          }
+
+          index = (index + 1) % offerings.length;
+
+          if (reduceMotion) {
+            apply(index);
+            return;
+          }
+
+          swapping = true;
+          quote.classList.add("is-leaving");
+
+          window.setTimeout(function () {
+            apply(index);
+            quote.classList.remove("is-leaving");
+            swapping = false;
+          }, 340);
+        }
+
+        button.addEventListener("click", advance);
+        apply(index);
+      })();
+    </script>
   </body>
 </html>
