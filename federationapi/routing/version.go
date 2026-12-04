@@ -24,20 +24,22 @@ type server struct {
 	Name    string `json:"name"`
 }
 
-// Version returns the server version. MSC4521 advertises the MSC4521 digest
-// profile when this build serves it and the deployment enabled it.
+// Version returns the server version and the unstable federation features
+// this server supports. MSC4499 historical key bodies are always served; the
+// MSC4521 digest profile is advertised only when the deployment enabled it.
 func Version(msc4521 bool) util.JSONResponse {
 	v := &version{
 		Server: server{
 			Name:    "Dendrite",
 			Version: internal.VersionString(),
 		},
+		UnstableFeatures: map[string]bool{
+			"tk.nutra.msc4499": true,
+		},
 	}
 	if msc4521 {
-		v.UnstableFeatures = map[string]bool{
-			"tk.nutra.msc4521.digest." + reconciliation.DigestType: true,
-			"tk.nutra.msc0501.reconciliation":                      true,
-		}
+		v.UnstableFeatures["tk.nutra.msc4521.digest."+reconciliation.DigestType] = true
+		v.UnstableFeatures["tk.nutra.msc0501.reconciliation"] = true
 	}
 	return util.JSONResponse{
 		Code: http.StatusOK,

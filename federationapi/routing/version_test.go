@@ -27,9 +27,12 @@ func TestVersionUnstableFeaturesFollowMSC4521(t *testing.T) {
 			}
 			_, hasDigest := v.UnstableFeatures[digestKey]
 			_, hasReconciliation := v.UnstableFeatures[reconciliationKey]
+			if !v.UnstableFeatures["tk.nutra.msc4499"] {
+				t.Fatalf("missing unstable feature %q in %v", "tk.nutra.msc4499", v.UnstableFeatures)
+			}
 			if !enabled {
-				if hasDigest || hasReconciliation || len(v.UnstableFeatures) != 0 {
-					t.Fatalf("unstable_features = %v, want none", v.UnstableFeatures)
+				if hasDigest || hasReconciliation || len(v.UnstableFeatures) != 1 {
+					t.Fatalf("unstable_features = %v, want only tk.nutra.msc4499", v.UnstableFeatures)
 				}
 				return
 			}
