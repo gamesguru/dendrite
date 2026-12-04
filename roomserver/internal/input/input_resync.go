@@ -607,6 +607,11 @@ func overlappingOldMembers(remoteState, oldState []types.StateEntry) []types.Sta
 // itself. The guard against state regressions kept their current state
 // correct, so it is what the extremities are filled in from. Each room is
 // repaired once; a failure leaves it flagged for the next start.
+const (
+	resyncRepairAttempts   = 3
+	resyncRepairRetryDelay = 100 * time.Millisecond
+)
+
 func (r *Inputer) RepairResyncedRooms(ctx context.Context) error {
 	roomNIDs, err := r.DB.ResyncRepairPendingRooms(ctx)
 	if err != nil {
@@ -622,13 +627,13 @@ func (r *Inputer) RepairResyncedRooms(ctx context.Context) error {
 		}
 		var repaired int
 		var rerr error
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < resyncRepairAttempts; attempt++ {
 			repaired, rerr = r.repairResyncedRoom(ctx, roomNID)
 			if rerr == nil {
 				break
 			}
-			if attempt < 2 {
-				time.Sleep(100 * time.Millisecond)
+			if attempt < resyncRepairAttempts-1 {
+				time.Sleep(resyncRepairRetryDelay)
 			}
 		}
 		if rerr != nil {
