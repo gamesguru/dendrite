@@ -48,7 +48,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if path in (STATIC_PREFIX + "/", "/"):
             path = "/index.html"
         elif path.startswith(STATIC_PREFIX + "/"):
-            path = path[len(STATIC_PREFIX) :]
+            offset = len(STATIC_PREFIX)
+            path = path[offset:]
         return super().translate_path(path)
 
     def proxy(self):
