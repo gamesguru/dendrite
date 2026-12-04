@@ -6,7 +6,7 @@ live homeserver so the current avatar and archived media load exactly as they
 will in production.
 
 Usage:
-    python3 scripts/preview-profile-pics.py [--port 8765] [--server https://den.nutra.tk]
+    python3 scripts/preview_profile_pics.py [--port 8765] [--server https://den.nutra.tk]
 """
 
 import argparse
@@ -21,6 +21,8 @@ STATIC_PREFIX = "/_matrix/static/profile-pics"
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    """Serve the gallery locally and proxy Matrix API requests upstream."""
+
     server_version = "ProfilePicsPreview/1.0"
 
     def __init__(self, *args, upstream: str, **kwargs):
@@ -28,7 +30,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def do_GET(self):  # noqa: N802 - http.server API
-        if self.path.startswith("/_matrix/") and not self.path.startswith(STATIC_PREFIX):
+        """Route Matrix API calls to the proxy and everything else to disk."""
+        if self.path.startswith("/_matrix/") and not self.path.startswith(
+            STATIC_PREFIX
+        ):
             self.proxy()
             return
         if self.path == STATIC_PREFIX:
@@ -36,15 +41,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", STATIC_PREFIX + "/")
             self.end_headers()
             return
-        if self.path == STATIC_PREFIX + "/" or self.path == "/":
-            self.path = "/index.html"
-        elif self.path.startswith(STATIC_PREFIX + "/"):
-            self.path = self.path[len(STATIC_PREFIX) :]
         super().do_GET()
 
+    def translate_path(self, path):
+        """Map the gallery's clean URLs onto the embedded index file."""
+        if path in (STATIC_PREFIX + "/", "/"):
+            path = "/index.html"
+        elif path.startswith(STATIC_PREFIX + "/"):
+            path = path[len(STATIC_PREFIX) :]
+        return super().translate_path(path)
+
     def proxy(self):
+        """Forward a Matrix request to the configured upstream server."""
         url = self.upstream + self.path
-        request = urllib.request.Request(url, headers={"User-Agent": "ProfilePicsPreview/1.0"})
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "ProfilePicsPreview/1.0"}
+        )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 body = response.read()
@@ -58,7 +70,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except urllib.error.HTTPError as err:
             body = err.read()
             self.send_response(err.code)
-            self.send_header("Content-Type", err.headers.get("Content-Type", "text/plain"))
+            self.send_header(
+                "Content-Type", err.headers.get("Content-Type", "text/plain")
+            )
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -70,11 +84,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(message)
 
-    def log_message(self, fmt, *args):
-        print(f"{self.address_string()} - {fmt % args}")
+    def log_message(self, format, *args):  # pylint: disable=redefined-builtin
+        """Print requests without the default timestamp noise."""
+        print(f"{self.address_string()} - {format % args}")
 
 
 def main():
+    """Parse options and serve the preview until interrupted."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--server", default="https://den.nutra.tk")
