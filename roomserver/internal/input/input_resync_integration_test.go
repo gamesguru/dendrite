@@ -20,6 +20,7 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/roomserver/storage"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/test"
@@ -50,7 +51,7 @@ func (noPeersFederation) QueryJoinedHostServerNamesInRoom(
 func (noPeersFederation) KeyRing() *gomatrixserverlib.KeyRing { return nil }
 
 // withResyncRoomserver runs fn against a roomserver backed by each test database.
-func withResyncRoomserver(t *testing.T, fn func(context.Context, api.RoomserverInternalAPI)) {
+func withResyncRoomserver(t *testing.T, fn func(context.Context, api.RoomserverInternalAPI, storage.Database)) {
 	t.Helper()
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		cfg, processCtx, closeDB := testrig.CreateConfig(t, dbType)
@@ -59,9 +60,11 @@ func withResyncRoomserver(t *testing.T, fn func(context.Context, api.RoomserverI
 		natsInstance := &jetstream.NATSInstance{}
 		_, _ = natsInstance.Prepare(processCtx, &cfg.Global.JetStream)
 		caches := caching.NewRistrettoCache(8*1024*1024, time.Hour, caching.DisableMetrics)
+		db, err := storage.Open(processCtx.Context(), cm, &cfg.RoomServer.Database, caches)
+		require.NoError(t, err)
 		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, natsInstance, caches, caching.DisableMetrics)
 		rsAPI.SetFederationAPI(noPeersFederation{}, nil)
-		fn(processCtx.Context(), rsAPI)
+		fn(processCtx.Context(), rsAPI, db)
 	})
 }
 
@@ -108,7 +111,7 @@ func assertMembershipRow(
 // the join has been recomputed, the final state must instead be resolved from
 // all latest events.
 func TestResyncAppliesStateAfterTheRecomputedLatestEvents(t *testing.T) {
-	withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI) {
+	withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI, _ storage.Database) {
 		alice := test.NewUser(t)
 		bob := test.NewUser(t)
 		room := test.NewRoom(t, alice)
@@ -163,7 +166,7 @@ func TestResyncAppliesStateAfterTheRecomputedLatestEvents(t *testing.T) {
 // path bypasses reconcileResyncMembers, so verify the join still reaches the
 // final state when the fetched state predates it.
 func TestResyncKeepsLocalJoinFromRecomputedState(t *testing.T) {
-	withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI) {
+	withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI, _ storage.Database) {
 		alice := test.NewUser(t)
 		bob := test.NewUser(t)
 		room := test.NewRoom(t, alice)
@@ -198,5 +201,55 @@ func TestResyncKeepsLocalJoinFromRecomputedState(t *testing.T) {
 		assert.Equal(t, spec.Join, mustCurrentMembership(t, ctx, rsAPI, room.ID, bob.ID),
 			"the local join must survive the recomputed resync")
 		assertMembershipRow(t, ctx, rsAPI, room.ID, bob.ID, true)
+	})
+}
+
+// A resync must not recompute the state of a latest event on a branch that
+// never descends from the partial-state join from that branch's stale stored
+// snapshot. The room stays flagged until the extremity repair has run.
+func TestResyncKeepsRepairFlagWhenLatestBranchDoesNotReachJoin(t *testing.T) {
+	withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI, db storage.Database) {
+		alice := test.NewUser(t)
+		bob := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+
+		join := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{
+			"membership": spec.Join,
+		}, test.WithStateKey(bob.ID))
+		beforeJoin := room.Events()[len(room.Events())-2]
+		branch := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{
+			"body":    "on a branch that never saw the join",
+			"msgtype": "m.text",
+		}, test.WithPrevEvents(beforeJoin.EventID()), test.WithDepth(join.Depth()+1))
+
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, room.Events(), "test", "test", "test", nil, false))
+
+		roomID, err := spec.NewRoomID(room.ID)
+		require.NoError(t, err)
+		roomInfo, err := rsAPI.QueryRoomInfo(ctx, *roomID)
+		require.NoError(t, err)
+		require.NotNil(t, roomInfo)
+
+		// The partial state started with Bob's join; the branch is a sibling of
+		// the join rather than one of its descendants.
+		require.NoError(t, rsAPI.SetRoomPartialState(ctx, roomInfo.RoomNID, join.EventID(), "test", []string{"test"}, 0))
+
+		beforeJoinState := &api.QueryStateAfterEventsResponse{}
+		require.NoError(t, rsAPI.QueryStateAfterEvents(ctx, &api.QueryStateAfterEventsRequest{
+			RoomID:       room.ID,
+			PrevEventIDs: join.PrevEventIDs(),
+		}, beforeJoinState))
+		anchorStateIDs := stateEventIDs(beforeJoinState.StateEvents)
+
+		latest, _, _, err := rsAPI.LatestEventIDs(ctx, roomInfo.RoomNID)
+		require.NoError(t, err)
+		require.Contains(t, latest, branch.EventID())
+
+		require.NoError(t, rsAPI.UpdateCurrentStateAfterResync(ctx, room.ID, anchorStateIDs, anchorStateIDs, latest))
+
+		pending, err := db.ResyncRepairPendingRooms(ctx)
+		require.NoError(t, err)
+		require.Contains(t, pending, roomInfo.RoomNID,
+			"a latest event outside the join's ancestry must leave the room flagged")
 	})
 }
