@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="robots" content="noindex" />
+    <title>Former faces · @shane:den.nutra.tk</title>
+    <style>
+      :root {
+        --cream: #f7ecd9;
+        --muted: #cbbd9f;
+        --gold: #e7c07d;
+        --gold-dim: rgba(231, 192, 125, 0.35);
+        --night: #070b15;
+        --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino,
+          "Book Antiqua", Georgia, serif;
+        --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue",
+          sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100svh;
+        background:
+          radial-gradient(
+            ellipse 70% 48% at 50% -10%,
+            rgba(231, 192, 125, 0.14),
+            transparent 70%
+          ),
+          radial-gradient(
+            ellipse 60% 50% at 100% 100%,
+            rgba(83, 48, 78, 0.35),
+            transparent 70%
+          ),
+          var(--night);
+        color: var(--cream);
+        font-family: var(--sans);
+      }
+
+      .page {
+        width: min(72rem, 100%);
+        margin: 0 auto;
+        padding: clamp(1.25rem, 4vw, 3rem) clamp(1.25rem, 4vw, 3rem)
+          clamp(3rem, 7vw, 6rem);
+      }
+
+      .top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-bottom: 1rem;
+        border-bottom: 1px solid rgba(231, 192, 125, 0.22);
+        font-size: 0.66rem;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      .back {
+        color: var(--gold);
+        text-decoration: none;
+      }
+
+      .back:hover {
+        color: var(--cream);
+      }
+
+      .back:focus-visible,
+      .footer a:focus-visible {
+        outline: 2px solid var(--gold);
+        outline-offset: 3px;
+      }
+
+      .user {
+        color: rgba(247, 236, 217, 0.44);
+      }
+
+      h1 {
+        margin: clamp(2rem, 6vw, 4rem) 0 0.7rem;
+        font-family: var(--serif);
+        font-size: clamp(2.4rem, 7vw, 4.8rem);
+        font-weight: 400;
+        line-height: 1;
+        letter-spacing: -0.03em;
+      }
+
+      .kicker {
+        margin: 0;
+        color: var(--gold);
+        font-size: 0.66rem;
+        letter-spacing: 0.28em;
+        text-transform: uppercase;
+      }
+
+      .intro {
+        max-width: 38rem;
+        margin: 1.2rem 0 clamp(1.75rem, 4vw, 2.5rem);
+        color: var(--muted);
+        font-size: 1rem;
+        line-height: 1.65;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+        gap: clamp(1rem, 2.5vw, 1.5rem);
+      }
+
+      .pic-card {
+        margin: 0;
+        overflow: hidden;
+        border: 1px solid var(--gold-dim);
+        border-radius: 1rem;
+        background: rgba(13, 21, 37, 0.62);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      }
+
+      .pic-frame {
+        aspect-ratio: 1;
+        background: #0c1321;
+      }
+
+      .pic-frame img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+
+      figcaption {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.6rem;
+        padding: 0.75rem 0.9rem;
+        font-size: 0.6rem;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+      }
+
+      .pic-label {
+        color: var(--gold);
+      }
+
+      .pic-date {
+        color: rgba(247, 236, 217, 0.42);
+        white-space: nowrap;
+      }
+
+      .empty {
+        margin: 0;
+        padding: 2rem;
+        border: 1px dashed var(--gold-dim);
+        border-radius: 1rem;
+        color: rgba(247, 236, 217, 0.5);
+        font-family: var(--serif);
+        font-size: 1.2rem;
+        text-align: center;
+      }
+
+      .footer {
+        margin-top: clamp(2.5rem, 6vw, 4rem);
+        padding-top: 1rem;
+        border-top: 1px solid rgba(231, 192, 125, 0.18);
+        color: rgba(247, 236, 217, 0.38);
+        font-size: 0.65rem;
+        letter-spacing: 0.12em;
+      }
+
+      .footer a {
+        color: rgba(247, 236, 217, 0.72);
+        text-decoration-color: var(--gold-dim);
+        text-underline-offset: 0.2em;
+      }
+
+      .footer a:hover {
+        color: var(--gold);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="top">
+        <a class="back" href="/_matrix/static/">← Back to the garden</a>
+        <span class="user">@shane:den.nutra.tk</span>
+      </header>
+
+      <p class="kicker">A small archive</p>
+      <h1>Former faces</h1>
+      <p class="intro">
+        Past profile pictures from the same account, newest first. The current
+        avatar is fetched live; older entries come from the curated list below.
+      </p>
+
+      <section id="gallery" class="grid" aria-label="Past profile pictures">
+        <noscript>
+          <p class="empty">This gallery needs JavaScript to load the images.</p>
+        </noscript>
+      </section>
+
+      <footer class="footer">
+        <a href="/_matrix/static/">Return to the oasis</a>
+      </footer>
+    </main>
+
+    <script>
+      (function () {
+        var userId = "@shane:den.nutra.tk";
+
+        // Add past profile pictures here, newest first. Each entry may use
+        // either an mxc:// URL or a regular image URL in `src`.
+        var pastPictures = [
+          {
+            mxc: "mxc://den.nutra.tk/e50f9f210df419659b848f30f9a3ce7b25fd3a0988d7c269bfe2314fa691831c",
+            label: "Liu Zhiyu",
+            date: "Nov 2026",
+            alt: "Past profile picture: Liu Zhiyu",
+          },
+          {
+            mxc: "mxc://den.nutra.tk/e05e57c05fd2de4ca4f804bed1252ede6f6e8ee1752c5fea6f29dfaa304d7ec5",
+            label: "Earlier avatar",
+            date: "Aug–Nov 2026",
+            alt: "Earlier profile picture",
+          },
+        ];
+
+        var gallery = document.getElementById("gallery");
+
+        function mediaURL(mxc) {
+          var match = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxc || "");
+          if (!match) {
+            return mxc;
+          }
+          return (
+            "/_matrix/media/v3/download/" +
+            encodeURIComponent(match[1]) +
+            "/" +
+            encodeURIComponent(match[2])
+          );
+        }
+
+        function makeCard(picture) {
+          var figure = document.createElement("figure");
+          figure.className = "pic-card";
+
+          var frame = document.createElement("div");
+          frame.className = "pic-frame";
+
+          var image = document.createElement("img");
+          image.loading = "lazy";
+          image.decoding = "async";
+          image.alt =
+            picture.alt ||
+            picture.label ||
+            "Past profile picture for " + userId;
+          image.src = picture.src || mediaURL(picture.mxc);
+          frame.appendChild(image);
+
+          var caption = document.createElement("figcaption");
+          var label = document.createElement("span");
+          label.className = "pic-label";
+          label.textContent = picture.label || "Profile picture";
+          var date = document.createElement("span");
+          date.className = "pic-date";
+          date.textContent = picture.date || "";
+          caption.appendChild(label);
+          caption.appendChild(date);
+
+          figure.appendChild(frame);
+          figure.appendChild(caption);
+          return figure;
+        }
+
+        function currentPicture() {
+          return fetch(
+            "/_matrix/client/v3/profile/" + encodeURIComponent(userId)
+          )
+            .then(function (response) {
+              if (!response.ok) {
+                return null;
+              }
+              return response.json();
+            })
+            .then(function (profile) {
+              if (!profile || !profile.avatar_url) {
+                return null;
+              }
+              return {
+                mxc: profile.avatar_url,
+                label: "Current",
+                date: "Now",
+                alt: "Current profile picture for " + userId,
+              };
+            })
+            .catch(function () {
+              return null;
+            });
+        }
+
+        currentPicture().then(function (current) {
+          var pictures = (current ? [current] : []).concat(pastPictures);
+          if (!pictures.length) {
+            var empty = document.createElement("p");
+            empty.className = "empty";
+            empty.textContent = "No profile pictures have been archived yet.";
+            gallery.appendChild(empty);
+            return;
+          }
+
+          var fragment = document.createDocumentFragment();
+          pictures.forEach(function (picture) {
+            fragment.appendChild(makeCard(picture));
+          });
+          gallery.appendChild(fragment);
+        });
+      })();
+    </script>
+  </body>
+</html>

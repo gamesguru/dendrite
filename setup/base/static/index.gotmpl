@@ -471,6 +471,20 @@
         margin: 0;
       }
 
+      .site-foot-links {
+        margin-top: 0.55rem !important;
+      }
+
+      .site-foot a {
+        color: rgba(247, 236, 217, 0.7);
+        text-decoration-color: var(--gold-dim);
+        text-underline-offset: 0.2em;
+      }
+
+      .site-foot a:hover {
+        color: var(--gold);
+      }
+
       @keyframes drift {
         0%,
         100% {
@@ -503,7 +517,7 @@
 
       @media (max-width: 900px) {
         .page {
-          padding-bottom: 15rem;
+          padding-bottom: 16rem;
         }
 
         .progress-rail {
@@ -556,6 +570,7 @@
         .reading-path a {
           font-size: 0.68rem;
         }
+
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -804,7 +819,7 @@
         <p class="scroll-cue">
           <span class="scroll-line" aria-hidden="true"></span>
           <span>
-            Scroll to wander · <span id="offering-count">37</span> offerings,
+            Scroll to wander · <span id="offering-count">41</span> offerings,
             east &amp; west
           </span>
         </p>
@@ -857,6 +872,9 @@
 
       <footer class="site-foot">
         <p>A well at the edge of the Matrix. The garden is open.</p>
+        <p class="site-foot-links">
+          <a href="/_matrix/static/profile-pics/">Past profile pictures</a>
+        </p>
       </footer>
     </div>
 
@@ -886,6 +904,12 @@
             target="_blank"
             rel="noopener noreferrer"
             >Zhuangzi</a
+          >
+          <a
+            href="https://www.poetryfoundation.org/poets/jalal-al-din-rumi"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Rumi · Poetry Foundation</a
           >
         </div>
 
@@ -999,8 +1023,28 @@
             tradition: "Eastern offering",
           },
           {
+            text: "Listen to this reed, how it complains: it is telling a tale of separations.",
+            source: "Rumi · Masnavi I, opening, trans. R. A. Nicholson",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Sell intelligence and buy bewilderment: intelligence is opinion, while bewilderment is (immediate) vision.",
+            source: "Rumi · Masnavi IV, 1407, trans. R. A. Nicholson",
+            tradition: "Eastern offering",
+          },
+          {
             text: "Let the beauty we love be what we do.",
-            source: "Rumi · trans. Coleman Barks",
+            source: "after Rumi · Coleman Barks",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "Out beyond ideas of wrongdoing and rightdoing, there is a field. I'll meet you there.",
+            source: "after Rumi · Coleman Barks",
+            tradition: "Eastern offering",
+          },
+          {
+            text: "The wound is the place where the Light enters you.",
+            source: "after Rumi · Coleman Barks",
             tradition: "Eastern offering",
           },
           {

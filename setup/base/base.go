@@ -41,6 +41,9 @@ var staticContent embed.FS
 
 //go:embed static/client/login
 var loginFallback embed.FS
+
+//go:embed static/profile-pics
+var profilePics embed.FS
 var StaticContent = staticContent
 
 const HTTPServerTimeout = time.Minute * 5
@@ -194,6 +197,24 @@ func StartHTTP(
 	}
 	// Serve a static page for login fallback
 	routers.Static.PathPrefix("/client/login/").Handler(http.StripPrefix("/_matrix/static/client/login/", http.FileServer(http.FS(sub))))
+
+	// Serve the curated past-profile-pictures gallery.
+	profilePicsFS, err := fs.Sub(profilePics, "static/profile-pics")
+	if err != nil {
+		logrus.Panicf("unable to read embedded profile pictures, this should never happen: %s", err)
+	}
+	profilePicsIndex, err := fs.ReadFile(profilePicsFS, "index.html")
+	if err != nil {
+		logrus.Panicf("unable to read embedded profile pictures index, this should never happen: %s", err)
+	}
+	routers.Static.HandleFunc("/profile-pics", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/_matrix/static/profile-pics/", http.StatusFound)
+	}).Methods(http.MethodGet)
+	routers.Static.HandleFunc("/profile-pics/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(profilePicsIndex)
+	}).Methods(http.MethodGet)
+	routers.Static.PathPrefix("/profile-pics/").Handler(http.StripPrefix("/_matrix/static/profile-pics/", http.FileServer(http.FS(profilePicsFS))))
 
 	var clientHandler http.Handler
 	clientHandler = routers.Client

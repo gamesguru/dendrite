@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"html/template"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +87,34 @@ func TestLandingPage_Tcp(t *testing.T) {
 
 	// Using .String() for user friendly output
 	assert.Equal(t, expectedRes.String(), buf.String(), "response mismatch")
+}
+
+func TestProfilePicsPage(t *testing.T) {
+	processCtx := process.NewProcessContext()
+	routers := httputil.NewRouters()
+	cfg := config.Zendrite{}
+	cfg.Defaults(config.DefaultOpts{Generate: true, SingleDatabase: true})
+
+	// hack: create a server and close it immediately, just to get a random port assigned
+	s := httptest.NewServer(nil)
+	s.Close()
+
+	// start base with the listener and wait for it to be started
+	address, err := config.HTTPAddress(s.URL)
+	assert.NoError(t, err)
+	go basepkg.SetupAndServeHTTP(processCtx, &cfg, routers, address, nil, nil)
+	waitForListener(t, address.Network(), address.Address)
+
+	resp, err := s.Client().Get(s.URL + "/_matrix/static/profile-pics/")
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, resp.Body.Close())
+	}()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "Former faces")
 }
 
 func TestLandingPage_UnixSocket(t *testing.T) {
