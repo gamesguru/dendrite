@@ -955,9 +955,12 @@ func (rp *RequestPool) processReceiptsExtension(
 		// response would carry all of them instead.
 		if window, reset := resetWindows[receipt.RoomID]; reset && receipt.UserID != userID {
 			if _, inWindow := window[receipt.EventID]; !inWindow {
-				// Keep it eligible for a later response whose timeline includes
-				// the referenced event. Suppressing it here would permanently
-				// acknowledge a receipt the client could not yet apply.
+				// Record it as delivered: the room reset cleared this
+				// connection's delivered receipts, and leaving it eligible
+				// would replay the whole out-of-window set on the next sync.
+				// A later room reset sends it again if its event is in the
+				// new timeline.
+				deliveredReceipts = append(deliveredReceipts, receipt)
 				withheld++
 				continue
 			}
