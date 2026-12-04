@@ -294,6 +294,7 @@ Zendrite also keeps the unstable API that matrix-js-sdk and Synapse use:
 - `POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}/{cancel|restart|send}`, and the older form `POST .../delayed_events/{delayId}` with `{"action": ...}`, manage a scheduled event.
   As in Synapse, these work without an access token for events scheduled through the unstable endpoints, since the delay ID identifies the event; with one, they are rate-limited per device instead of per address.
   An event scheduled through the stable endpoint can only be managed by its owner, even through these endpoints.
+  Zendrite only records which endpoint scheduled an event from this release on, so events scheduled before the upgrade, through either API, count as stable and need their owner's access token until they are sent or canceled.
 - `GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delayId}` returns one of the user's delayed events, including a `finalised` object once it was sent, canceled or failed.
 - `GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events` lists the user's scheduled events, or with `status=finalised` the finalized ones, optionally only those named by `delay_id` parameters, with the field names of earlier revisions (`delay`, `running_since`) included as Synapse does.
   The list is not paginated, so `from` is ignored.
