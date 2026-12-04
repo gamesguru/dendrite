@@ -1015,7 +1015,7 @@ func (rp *RequestPool) processReceiptsExtension(
 	logrus.WithFields(logrus.Fields{
 		"connection_key":  connectionKey,
 		"num_rooms":       len(resp.Rooms),
-		"delivered_count": len(deliveredReceipts) - withheld,
+		"delivered_count": len(deliveredReceipts),
 		"withheld_count":  withheld,
 		"user_id":         userID,
 	}).Info("[RECEIPTS] Returning receipts response")
