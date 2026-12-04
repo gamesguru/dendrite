@@ -355,7 +355,8 @@ func (d *DelayedEvents) UpdateWithActionInBody(req *http.Request, device *userap
 //
 // The stable form requires an access token and manages only the user's own
 // events, and answers an action that conflicts with how the event was
-// finalized with 409, as the accepted MSC asks.
+// finalized with 409, as the accepted MSC asks. While an event is being sent,
+// it also answers 409, since it is no longer scheduled.
 func (d *DelayedEvents) Update(
 	req *http.Request, device *userapi.Device, delayID string, action delayedEventAction, stable bool,
 ) util.JSONResponse {
@@ -402,7 +403,13 @@ func (d *DelayedEvents) Update(
 	case finalizedAs(event, action):
 		return util.JSONResponse{Code: http.StatusOK, JSON: struct{}{}}
 	case stable && event != nil:
-		// Finalized, or still being sent: either way it is no longer scheduled.
+		if event.Status != userapi.DelayedEventFinalized {
+			return util.JSONResponse{
+				Code: http.StatusServiceUnavailable,
+				JSON: spec.Unknown("The delayed event is being processed; retry the action"),
+			}
+		}
+		// A finalized event cannot be changed by another action.
 		return util.JSONResponse{
 			Code: http.StatusConflict,
 			JSON: spec.Unknown(fmt.Sprintf("The delayed event cannot be %s: it is no longer scheduled", action.pastTense())),

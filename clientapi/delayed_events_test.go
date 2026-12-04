@@ -501,6 +501,15 @@ func TestDelayedEvents(t *testing.T) {
 			assert.Equal(t, http.StatusConflict, do(alice, canceled, "send").Code)
 			assert.Equal(t, http.StatusConflict, do(alice, canceled, "restart").Code)
 			assert.Nil(t, h.state("stable-canceled"))
+
+			// An action while the scheduler is sending the event is retryable.
+			sending := schedule(t, "stable6", "stable-sending")
+			claimed, err := h.userAPI.PerformDelayedEventClaim(context.Background(), sending)
+			require.NoError(t, err)
+			require.NotNil(t, claimed)
+			assertErrCode(t, do(alice, sending, "cancel"), http.StatusServiceUnavailable, "M_UNKNOWN")
+			require.NoError(t, h.userAPI.PerformDelayedEventUnclaim(context.Background(), sending))
+			require.Equal(t, http.StatusOK, do(alice, sending, "cancel").Code)
 		})
 
 		t.Run("a delayed message event can be sticky", func(t *testing.T) {
