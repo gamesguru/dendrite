@@ -106,7 +106,7 @@ func (r *Inputer) recomputeWindowState(
 
 	skippedSet := map[string]bool{}
 	for _, ev := range order {
-		if slices.ContainsFunc(ev.prevIDs, func(id string) bool { return skippedSet[id] }) {
+		if windowEventHasSkippedPrev(ev, skippedSet) {
 			// A skipped prev event keeps its partial stored state, so this event
 			// cannot be recomputed from it either.
 			skipped = append(skipped, ev.id)
@@ -366,6 +366,12 @@ func windowOrder(window map[string]windowEvent) []windowEvent {
 		return nil
 	}
 	return order
+}
+
+// windowEventHasSkippedPrev reports whether any prev event of ev kept its
+// stored state because it could not be recomputed.
+func windowEventHasSkippedPrev(ev windowEvent, skipped map[string]bool) bool {
+	return slices.ContainsFunc(ev.prevIDs, func(id string) bool { return skipped[id] })
 }
 
 // windowEventsDerivedFromJoin reports which events have all of their prev

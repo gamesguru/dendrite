@@ -217,6 +217,29 @@ func TestWindowEventsDerivedFromJoinRequiresEveryPrevBranch(t *testing.T) {
 	}
 }
 
+func TestWindowEventsSkipPropagatesThroughDescendants(t *testing.T) {
+	order := []windowEvent{
+		{id: "a", prevIDs: []string{"join"}},
+		{id: "b", prevIDs: []string{"a"}},
+		{id: "c", prevIDs: []string{"b"}},
+		{id: "unrelated", prevIDs: []string{"join"}},
+	}
+
+	// The event "a" was kept because its own prev state was unknown.
+	skipped := map[string]bool{"a": true}
+	for _, ev := range order {
+		if windowEventHasSkippedPrev(ev, skipped) {
+			skipped[ev.id] = true
+		}
+	}
+	if !skipped["b"] || !skipped["c"] {
+		t.Fatalf("descendants of a skipped event must be skipped: %v", skipped)
+	}
+	if skipped["unrelated"] {
+		t.Fatal("an event off the skipped branch must still be recomputed")
+	}
+}
+
 func makeIDs(n int) []string {
 	ids := make([]string, n)
 	for i := range ids {
