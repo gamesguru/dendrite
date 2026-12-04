@@ -495,6 +495,17 @@ func TestDelayedEvents(t *testing.T) {
 			assert.Equal(t, http.StatusConflict, do(alice, sent, "cancel").Code)
 			assert.Equal(t, http.StatusConflict, do(alice, sent, "restart").Code)
 
+			// A stable-scheduled event cannot be managed through the unstable
+			// endpoints, which accept a bare delay ID, without its owner's token.
+			isolated := schedule(t, "stable7", "stable-isolated")
+			for _, action := range []string{"cancel", "restart", "send"} {
+				assertErrCode(t, h.do(nil, http.MethodPost, delayedEventsPath+"/"+isolated+"/"+action, ""), http.StatusNotFound, "M_NOT_FOUND")
+				assertErrCode(t, h.do(bob, http.MethodPost, delayedEventsPath+"/"+isolated+"/"+action, ""), http.StatusNotFound, "M_NOT_FOUND")
+			}
+			assert.False(t, h.get(alice, isolated).Get(wireFinalised).Exists())
+			require.Equal(t, http.StatusOK, h.do(alice, http.MethodPost, delayedEventsPath+"/"+isolated+"/restart", "").Code)
+			require.Equal(t, http.StatusOK, h.do(alice, http.MethodPost, delayedEventsPath+"/"+isolated+"/cancel", "").Code)
+
 			canceled := schedule(t, "stable5", "stable-canceled")
 			require.Equal(t, http.StatusOK, do(alice, canceled, "cancel").Code)
 			assert.Equal(t, http.StatusOK, do(alice, canceled, "cancel").Code)

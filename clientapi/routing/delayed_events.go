@@ -263,6 +263,7 @@ func (d *DelayedEvents) schedule(
 		DelayMS:        delayMS,
 		DelayedSince:   now,
 		SendTS:         now + spec.Timestamp(delayMS),
+		Stable:         stable,
 	}
 	if sticky != nil {
 		event.StickyDurationMS = &sticky.DurationMillis
@@ -364,27 +365,29 @@ func (d *DelayedEvents) Update(
 		return *r
 	}
 	ctx := req.Context()
-	if stable {
-		event, err := d.userAPI.QueryDelayedEvent(ctx, delayID)
-		if err != nil {
-			util.GetLogger(ctx).WithError(err).Error("userAPI.QueryDelayedEvent failed")
-			return util.JSONResponse{Code: http.StatusInternalServerError, JSON: spec.InternalServerError{}}
-		}
+	event, err := d.userAPI.QueryDelayedEvent(ctx, delayID)
+	if err != nil {
+		util.GetLogger(ctx).WithError(err).Error("userAPI.QueryDelayedEvent failed")
+		return util.JSONResponse{Code: http.StatusInternalServerError, JSON: spec.InternalServerError{}}
+	}
+	// The stable form always requires the owner. The unstable form keeps
+	// accepting a bare delay ID for events scheduled that way, but a stable
+	// event must not be manageable without its owner's access token.
+	if stable || (event != nil && event.Stable) {
 		if !ownedBy(event, device) {
 			return util.JSONResponse{Code: http.StatusNotFound, JSON: spec.NotFound("Delayed event not found")}
 		}
 	}
 	var done bool
-	var err error
 	switch action {
 	case delayedEventCancel:
 		done, err = d.userAPI.PerformDelayedEventCancel(ctx, delayID, spec.AsTimestamp(d.now()))
 	case delayedEventRestart:
 		done, err = d.userAPI.PerformDelayedEventRestart(ctx, delayID, spec.AsTimestamp(d.now()))
 	case delayedEventSend:
-		var event *userapi.DelayedEvent
-		if event, err = d.userAPI.PerformDelayedEventClaim(ctx, delayID); err == nil && event != nil {
-			return d.sendNow(ctx, event)
+		var claimed *userapi.DelayedEvent
+		if claimed, err = d.userAPI.PerformDelayedEventClaim(ctx, delayID); err == nil && claimed != nil {
+			return d.sendNow(ctx, claimed)
 		}
 	}
 	if err != nil {
@@ -394,7 +397,7 @@ func (d *DelayedEvents) Update(
 	if done {
 		return util.JSONResponse{Code: http.StatusOK, JSON: struct{}{}}
 	}
-	event, err := d.userAPI.QueryDelayedEvent(ctx, delayID)
+	event, err = d.userAPI.QueryDelayedEvent(ctx, delayID)
 	if err != nil {
 		util.GetLogger(ctx).WithError(err).Error("userAPI.QueryDelayedEvent failed")
 		return util.JSONResponse{Code: http.StatusInternalServerError, JSON: spec.InternalServerError{}}

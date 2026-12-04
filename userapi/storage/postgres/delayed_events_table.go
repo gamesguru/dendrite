@@ -56,12 +56,12 @@ CREATE INDEX IF NOT EXISTS userapi_delayed_events_state_idx ON userapi_delayed_e
 `
 
 const delayedEventColumns = "delay_id, localpart, server_name, device_id, room_id, event_type, state_key, content," +
-	" origin_server_ts, delay_ms, delayed_since_ts, send_ts, status, event_id, error, finalized_ts, sticky_duration_ms"
+	" origin_server_ts, delay_ms, delayed_since_ts, send_ts, status, event_id, error, finalized_ts, sticky_duration_ms, stable"
 
 const insertDelayedEventSQL = "" +
 	"INSERT INTO userapi_delayed_events (delay_id, localpart, server_name, device_id, room_id, event_type, state_key, content," +
-	" origin_server_ts, delay_ms, delayed_since_ts, send_ts, sticky_duration_ms, status)" +
-	" VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'scheduled')"
+	" origin_server_ts, delay_ms, delayed_since_ts, send_ts, sticky_duration_ms, stable, status)" +
+	" VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'scheduled')"
 
 const selectDelayedEventSQL = "" +
 	"SELECT " + delayedEventColumns + " FROM userapi_delayed_events WHERE delay_id = $1"
@@ -145,6 +145,9 @@ func NewPostgresDelayedEventsTable(db *sql.DB) (tables.DelayedEventsTable, error
 	m.AddMigrations(sqlutil.Migration{
 		Version: "userapi: add delayed event sticky duration",
 		Up:      tables.AddDelayedEventStickyDuration,
+	}, sqlutil.Migration{
+		Version: "userapi: add delayed event stable flag",
+		Up:      tables.AddDelayedEventStable,
 	})
 	if err = m.Up(context.Background()); err != nil {
 		return nil, err
@@ -175,7 +178,7 @@ func (s *delayedEventsStatements) InsertDelayedEvent(
 	_, err := stmt.ExecContext(
 		ctx, event.DelayID, event.Localpart, event.ServerName, event.DeviceID,
 		event.RoomID, event.Type, event.StateKey, string(event.Content),
-		event.OriginServerTS, event.DelayMS, event.DelayedSince, event.SendTS, event.StickyDurationMS,
+		event.OriginServerTS, event.DelayMS, event.DelayedSince, event.SendTS, event.StickyDurationMS, event.Stable,
 	)
 	return err
 }
@@ -326,7 +329,7 @@ func scanDelayedEvent(row rowScanner) (*api.DelayedEvent, error) {
 		&event.DelayID, &event.Localpart, &event.ServerName, &event.DeviceID,
 		&event.RoomID, &event.Type, &stateKey, &content,
 		&event.OriginServerTS, &event.DelayMS, &event.DelayedSince, &event.SendTS,
-		&event.Status, &eventID, &sendErr, &finalizedTS, &stickyDurationMS,
+		&event.Status, &eventID, &sendErr, &finalizedTS, &stickyDurationMS, &event.Stable,
 	); err != nil {
 		return nil, err
 	}

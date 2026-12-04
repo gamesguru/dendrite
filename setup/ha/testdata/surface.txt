@@ -435,6 +435,7 @@ column userapi_delayed_events | origin_server_ts | bigint | NO |
 column userapi_delayed_events | room_id | text | NO |
 column userapi_delayed_events | send_ts | bigint | NO |
 column userapi_delayed_events | server_name | text | NO |
+column userapi_delayed_events | stable | boolean | NO | true
 column userapi_delayed_events | state_key | text | YES |
 column userapi_delayed_events | status | text | NO |
 column userapi_delayed_events | sticky_duration_ms | bigint | YES |
@@ -973,6 +974,7 @@ migration syncapi: unique invite event IDs
 migration userapi: add account locks
 migration userapi: add account suspensions
 migration userapi: add account type
+migration userapi: add delayed event stable flag
 migration userapi: add delayed event sticky duration
 migration userapi: add is active
 migration userapi: add last_seen_ts

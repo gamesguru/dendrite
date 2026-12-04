@@ -102,9 +102,11 @@ var release = Contract{
 // those. Older builds ignore both changes. Level 33 indexes notary payloads by
 // server and records the server-key migrations; older builds ignore both.
 // Level 34 adds the roomserver_rooms.resync_repair_pending marker and the
-// roomserver_reported_users table; older builds ignore both.
+// roomserver_reported_users table; older builds ignore both. Level 35 records
+// whether a delayed event was scheduled through the stable MSC4140 endpoint;
+// older builds ignore the flag and keep the previous management behavior.
 const (
-	releaseLevel           = 34
+	releaseLevel           = 35
 	rollbackToLevel        = 27
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22
