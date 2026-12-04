@@ -356,7 +356,7 @@ func (d *DelayedEvents) UpdateWithActionInBody(req *http.Request, device *userap
 // The stable form requires an access token and manages only the user's own
 // events, and answers an action that conflicts with how the event was
 // finalized with 409, as the accepted MSC asks. While an event is being sent,
-// it also answers 409, since it is no longer scheduled.
+// it answers 503 so the client retries once the send finishes.
 func (d *DelayedEvents) Update(
 	req *http.Request, device *userapi.Device, delayID string, action delayedEventAction, stable bool,
 ) util.JSONResponse {

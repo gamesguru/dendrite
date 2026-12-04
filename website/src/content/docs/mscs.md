@@ -309,7 +309,7 @@ A message event scheduled with `org.matrix.msc4354.sticky_duration_ms`, through 
 As for a direct send, the parameter is ignored for state events.
 
 Retrying an action is safe: `send` succeeds for an event that was already sent, and `cancel` for one that was already canceled or failed.
-On the stable endpoints, an action that conflicts with how the event was finalized, such as restarting one that was sent, returns 409, as does an action while the event is being sent; another user's delay ID returns 404 `M_NOT_FOUND`.
+On the stable endpoints, an action that conflicts with how the event was finalized, such as restarting one that was sent, returns 409. While the event is being sent, an action returns 503 so the client can retry; another user's delay ID returns 404 `M_NOT_FOUND`.
 The unstable endpoints return 404 `M_NOT_FOUND` for a conflict, as Synapse does, because older matrix-js-sdk versions schedule a new delayed leave event only when a restart finds none.
 
 A user's scheduled state event is canceled when another user changes the same state, and all of a user's delayed events are deleted when the account is deactivated.
