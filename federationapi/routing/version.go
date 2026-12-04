@@ -40,6 +40,8 @@ func Version(msc4521 bool) util.JSONResponse {
 	if msc4521 {
 		v.UnstableFeatures["tk.nutra.msc4521.digest."+reconciliation.DigestType] = true
 		v.UnstableFeatures["tk.nutra.msc0501.reconciliation"] = true
+		// The MSC4521 name the reconciliation endpoints will move to.
+		v.UnstableFeatures["tk.nutra.msc4521.reconciliation"] = true
 	}
 	return util.JSONResponse{
 		Code: http.StatusOK,
