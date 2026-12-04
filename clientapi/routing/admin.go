@@ -28,7 +28,7 @@ import (
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
-var validRegistrationTokenRegex = regexp.MustCompile("^[[:ascii:][:digit:]_]*$")
+var validRegistrationTokenRegex = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,64}$`)
 
 const maxAdminReportPagination = uint64(1<<63 - 1)
 
@@ -97,7 +97,7 @@ func AdminCreateNewRegistrationToken(req *http.Request, cfg *config.ClientAPI, u
 	if !isTokenValid {
 		return util.JSONResponse{
 			Code: http.StatusBadRequest,
-			JSON: spec.BadJSON("token must consist only of characters matched by the regex [A-Za-z0-9-_]"),
+			JSON: spec.BadJSON("token must consist only of characters matched by the regex [A-Za-z0-9._~-]{1,64}"),
 		}
 	}
 	// At this point, we have a valid token, either through request body or through random generation.
