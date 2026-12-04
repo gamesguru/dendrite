@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/sirupsen/logrus"
 
@@ -390,13 +391,25 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	// carry the partial state they were stored with, and every later event's
 	// state is calculated from them, so fill in what they are missing.
 	// Otherwise each recalculation drops resync-only members again.
-	var repaired int
-	repaired, err = repairExtremityState(ctx, updater, &roomState, roomInfo.RoomNID, latestEvents, stateEntries)
-	if err != nil {
-		return false, nil, fmt.Errorf("repairExtremityState: %w", err)
-	}
-	if repaired > 0 {
-		logger.WithField("repaired_extremities", repaired).Info("Filled in partial state at forward extremities")
+	// When the snapshot was computed from the latest events, recomputeStateSinceJoin
+	// already gave each of them its state with the full room state, and the fetched
+	// state would only bring back what that recomputation replaced or rejected.
+	if !computedFromLatest {
+		// The updater's latest events still carry the state NIDs they had when it
+		// was opened; recomputeStateSinceJoin may have stored new ones since.
+		var current []types.StateAtEventAndReference
+		current, err = refreshLatestEventStates(ctx, updater, latestEvents)
+		if err != nil {
+			return false, nil, err
+		}
+		var repaired int
+		repaired, err = repairExtremityState(ctx, updater, &roomState, roomInfo.RoomNID, current, stateEntries)
+		if err != nil {
+			return false, nil, fmt.Errorf("repairExtremityState: %w", err)
+		}
+		if repaired > 0 {
+			logger.WithField("repaired_extremities", repaired).Info("Filled in partial state at forward extremities")
+		}
 	}
 
 	// MSC3706 State Epoch Fix: Record the state snapshot NID after resync completes.
@@ -656,6 +669,29 @@ func (r *Inputer) repairResyncedRoom(ctx context.Context, roomNID types.RoomNID)
 	}
 	succeeded = true
 	return repaired, nil
+}
+
+// refreshLatestEventStates returns latest with each event's before-state NID
+// read again from the events table, within the updater's transaction.
+func refreshLatestEventStates(
+	ctx context.Context, updater *shared.RoomUpdater, latest []types.StateAtEventAndReference,
+) ([]types.StateAtEventAndReference, error) {
+	ids := latestEventIDsFromUpdater(latest)
+	states, err := updater.StateAtEventIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("updater.StateAtEventIDs: %w", err)
+	}
+	byNID := make(map[types.EventNID]types.StateSnapshotNID, len(states))
+	for i := range states {
+		byNID[states[i].EventNID] = states[i].BeforeStateSnapshotNID
+	}
+	out := slices.Clone(latest)
+	for i := range out {
+		if nid, ok := byNID[out[i].EventNID]; ok {
+			out[i].BeforeStateSnapshotNID = nid
+		}
+	}
+	return out, nil
 }
 
 // repairExtremityState fills in the state stored before each forward extremity
