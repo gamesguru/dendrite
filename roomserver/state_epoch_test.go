@@ -45,9 +45,7 @@ func simulateLegacyResync(ctx context.Context, t *testing.T, db storage.Database
 
 	updater, err := db.GetRoomUpdater(ctx, roomInfo)
 	require.NoError(t, err)
-	blocks, err := updater.StateBlockNIDs(ctx, []types.StateSnapshotNID{updater.CurrentStateSnapshotNID()})
-	require.NoError(t, err)
-	resyncStateNID, err := updater.AddState(ctx, roomInfo.RoomNID, blocks[0].StateBlockNIDs, resyncEntries)
+	resyncStateNID, err := updater.AddStateDelta(ctx, roomInfo.RoomNID, updater.CurrentStateSnapshotNID(), resyncEntries)
 	require.NoError(t, err)
 	latest := updater.LatestEvents()
 	var lastEventNID types.EventNID
@@ -159,7 +157,7 @@ func TestResyncRepairsExtremityState(t *testing.T) {
 		for _, ev := range room.CurrentState() {
 			stateIDs = append(stateIDs, ev.EventID())
 		}
-		require.NoError(t, rsAPI.UpdateCurrentStateAfterResync(ctx, room.ID, stateIDs))
+		require.NoError(t, rsAPI.UpdateCurrentStateAfterResync(ctx, room.ID, stateIDs, nil, room.ForwardExtremities()))
 
 		daveJoin := room.CreateAndInsert(t, dave, spec.MRoomMember, map[string]any{"membership": "join"}, test.WithStateKey(dave.ID))
 		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{daveJoin}, "test", "test", "test", nil, false))
