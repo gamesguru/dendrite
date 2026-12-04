@@ -34,15 +34,19 @@ const insertReportedUserSQL = "" +
 	"INSERT INTO roomserver_reported_users (target_user_id, user_id, reason, received_ts) VALUES ($1, $2, $3, $4) RETURNING id"
 
 const selectReportedUsersDescSQL = "" +
-	"WITH filtered AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
-	" page AS (SELECT * FROM filtered ORDER BY received_ts DESC, id DESC LIMIT $3 OFFSET $4)" +
-	" SELECT (SELECT COUNT(*) FROM filtered), page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
+	"WITH page AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users" +
+	" WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2)" +
+	" ORDER BY received_ts DESC, id DESC LIMIT $3 OFFSET $4)" +
+	" SELECT (SELECT COUNT(*) FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
+	" page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
 	" FROM (SELECT 1) AS anchor LEFT JOIN page ON TRUE ORDER BY page.received_ts DESC, page.id DESC"
 
 const selectReportedUsersAscSQL = "" +
-	"WITH filtered AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
-	" page AS (SELECT * FROM filtered ORDER BY received_ts ASC, id ASC LIMIT $3 OFFSET $4)" +
-	" SELECT (SELECT COUNT(*) FROM filtered), page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
+	"WITH page AS (SELECT id, target_user_id, user_id, reason, received_ts FROM roomserver_reported_users" +
+	" WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2)" +
+	" ORDER BY received_ts ASC, id ASC LIMIT $3 OFFSET $4)" +
+	" SELECT (SELECT COUNT(*) FROM roomserver_reported_users WHERE ($1 = '' OR target_user_id = $1) AND ($2 = '' OR user_id = $2))," +
+	" page.id, page.target_user_id, page.user_id, page.reason, page.received_ts" +
 	" FROM (SELECT 1) AS anchor LEFT JOIN page ON TRUE ORDER BY page.received_ts ASC, page.id ASC"
 
 type reportedUsersStatements struct {
