@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -121,6 +122,22 @@ func (r *Inputer) recomputeWindowState(
 		}
 		if err = updater.SetState(ctx, ev.nid, stateNID); err != nil {
 			return false, skipped, nil, nil, fmt.Errorf("updater.SetState: %w", err)
+		}
+	}
+	// Every latest event must descend from the join. One on a branch that does
+	// not reach it kept its partial stored state, so count it as skipped.
+	reaches := make(map[string]bool, len(order))
+	for _, ev := range order {
+		for _, prev := range ev.prevIDs {
+			if prev == joinEventID || reaches[prev] {
+				reaches[ev.id] = true
+				break
+			}
+		}
+	}
+	for _, id := range latestIDs {
+		if id != joinEventID && !reaches[id] && !slices.Contains(skipped, id) {
+			skipped = append(skipped, id)
 		}
 	}
 	logrus.WithFields(logrus.Fields{

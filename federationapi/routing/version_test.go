@@ -42,8 +42,8 @@ func TestVersionUnstableFeaturesFollowMSC4521(t *testing.T) {
 			if !hasReconciliation {
 				t.Fatalf("missing unstable feature %q in %v", reconciliationKey, v.UnstableFeatures)
 			}
-			if !v.UnstableFeatures["tk.nutra.msc4521.reconciliation"] {
-				t.Fatalf("missing unstable feature %q in %v", "tk.nutra.msc4521.reconciliation", v.UnstableFeatures)
+			if v.UnstableFeatures["tk.nutra.msc4521.reconciliation"] {
+				t.Fatalf("unexpected unstable feature %q: no route is served under it", "tk.nutra.msc4521.reconciliation")
 			}
 			for key, value := range v.UnstableFeatures {
 				if !value {

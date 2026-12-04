@@ -128,7 +128,12 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 			}
 
 			// Get all `m.space.child` state events for this room
-			events, err := childReferences(ctx, querier, walker.SuggestedOnly, queuedRoom.RoomID)
+			events, childRoomType, err := childReferences(ctx, querier, walker.SuggestedOnly, queuedRoom.RoomID)
+			if roomType == nil {
+				// The metadata query may have failed; classify the room from
+				// the create event that childReferences read.
+				roomType = childRoomType
+			}
 			if err != nil {
 				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Error("failed to extract references for room")
 				continue
@@ -519,11 +524,13 @@ func federatedRoomInfo(ctx context.Context, querier *Queryer, caller types.Devic
 }
 
 // references returns all child references pointing to or from this room.
-func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, roomID spec.RoomID) ([]fclient.RoomHierarchyStrippedEvent, error) {
+// It also returns the room type from the room's create event, if any.
+func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, roomID spec.RoomID) ([]fclient.RoomHierarchyStrippedEvent, *string, error) {
 	createTuple := gomatrixserverlib.StateKeyTuple{
 		EventType: spec.MRoomCreate,
 		StateKey:  "",
 	}
+	var spaceRoomType *string
 	var res roomserver.QueryCurrentStateResponse
 	err := querier.QueryCurrentState(context.Background(), &roomserver.QueryCurrentStateRequest{ //nolint:contextcheck
 		RoomID:         roomID.String(),
@@ -536,7 +543,7 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		},
 	}, &res)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// don't return any child refs if the room is not a space room
@@ -548,8 +555,14 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		}
 		roomType := createContent.RoomType
 		if roomType != spec.MSpace {
-			return []fclient.RoomHierarchyStrippedEvent{}, nil
+			var typ *string
+			if roomType != "" {
+				typ = &roomType
+			}
+			return []fclient.RoomHierarchyStrippedEvent{}, typ, nil
 		}
+		spaceType := spec.MSpace
+		spaceRoomType = &spaceType
 	}
 	delete(res.StateEvents, createTuple)
 
@@ -577,7 +590,7 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		return el[i].OriginServerTS < el[j].OriginServerTS
 	})
 
-	return el, nil
+	return el, spaceRoomType, nil
 }
 
 // fetch public room information for provided room.

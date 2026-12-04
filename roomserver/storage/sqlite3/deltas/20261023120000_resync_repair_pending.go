@@ -33,7 +33,8 @@ func UpResyncRepairPending(ctx context.Context, tx *sql.Tx) error {
 	// The trigger guards writers that do not clear the flag themselves: a
 	// binary from before this migration, run again after a rollback, resyncs
 	// without repairing the extremities. UpdateStateAfterResync clears the flag
-	// in the same transaction, so it is a no-op for current code.
+	// again after it records the resync state, unless it skipped extremities it
+	// could not repair; those rooms stay flagged for RepairResyncedRooms.
 	if _, err = tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS roomserver_resync_repair_pending
 		AFTER UPDATE OF resync_state_nid ON roomserver_rooms
 		WHEN NEW.resync_state_nid != OLD.resync_state_nid AND NEW.resync_state_nid > 0
