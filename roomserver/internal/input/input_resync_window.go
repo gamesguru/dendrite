@@ -80,6 +80,28 @@ func (r *Inputer) recomputeWindowState(
 	if order == nil {
 		return false, nil, nil, nil, nil
 	}
+	// A latest event is only safe to recompute when every branch of its
+	// ancestry flows from the join. A stored non-zero state snapshot on an
+	// unrelated branch is still partial state, not a valid input for this pass.
+	derived := windowEventsDerivedFromJoin(order, joinEventID)
+	for _, ev := range order {
+		if !derived[ev.id] {
+			continue
+		}
+		prevStates, stateErr := updater.StateAtEventIDs(ctx, ev.prevIDs)
+		if stateErr != nil || len(prevStates) != len(ev.prevIDs) || hasUnknownState(prevStates) {
+			derived[ev.id] = false
+		}
+	}
+	var uncovered []string
+	for _, latestID := range latestIDs {
+		if latestID != joinEventID && !derived[latestID] {
+			uncovered = append(uncovered, latestID)
+		}
+	}
+	if len(uncovered) > 0 {
+		return false, uncovered, nil, nil, nil
+	}
 
 	anchorNID, err := updater.AddState(ctx, roomNID, anchorEntries)
 	if err != nil {
@@ -357,6 +379,23 @@ func windowOrder(window map[string]windowEvent) []windowEvent {
 		return nil
 	}
 	return order
+}
+
+// windowEventsDerivedFromJoin reports which events have all of their prev
+// branches rooted at the join. A known stored state on a separate branch does
+// not make that event's state a result of recomputing from the join.
+func windowEventsDerivedFromJoin(order []windowEvent, joinEventID string) map[string]bool {
+	derived := make(map[string]bool, len(order))
+	for _, ev := range order {
+		derived[ev.id] = len(ev.prevIDs) > 0
+		for _, prevID := range ev.prevIDs {
+			if prevID != joinEventID && !derived[prevID] {
+				derived[ev.id] = false
+				break
+			}
+		}
+	}
+	return derived
 }
 
 // recomputeStateSinceJoin recomputes the state of the events received since the

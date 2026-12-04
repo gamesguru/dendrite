@@ -198,6 +198,25 @@ func TestResyncStateIncomplete(t *testing.T) {
 	}
 }
 
+func TestWindowEventsDerivedFromJoinRequiresEveryPrevBranch(t *testing.T) {
+	order := []windowEvent{
+		{id: "joined", prevIDs: []string{"join"}},
+		{id: "separate", prevIDs: []string{"before-join"}},
+		{id: "merged", prevIDs: []string{"joined", "separate"}},
+	}
+
+	derived := windowEventsDerivedFromJoin(order, "join")
+	if !derived["joined"] {
+		t.Fatal("event directly descending from the join should be derived")
+	}
+	if derived["separate"] {
+		t.Fatal("event with a known but unrelated prev branch must be uncovered")
+	}
+	if derived["merged"] {
+		t.Fatal("event with one unrelated prev branch must be uncovered")
+	}
+}
+
 func makeIDs(n int) []string {
 	ids := make([]string, n)
 	for i := range ids {

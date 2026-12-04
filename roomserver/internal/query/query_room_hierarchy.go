@@ -103,7 +103,9 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 		} else if authorised, isJoinedOrInvited, allowedRoomIDs := authorised(ctx, querier, walker.Caller, queuedRoom.RoomID, queuedRoom.ParentRoomID); authorised { //nolint:misspell
 			createTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomCreate, StateKey: ""}
 			encryptionTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomEncryption, StateKey: ""}
-			stateEvents, err := currentStateEvents(ctx, querier, queuedRoom.RoomID, createTuple, encryptionTuple)
+			// The create event determines whether this room is a space, so it is
+			// required for traversal. Encryption is optional MSC3266 metadata.
+			stateEvents, err := currentStateEvents(ctx, querier, queuedRoom.RoomID, createTuple)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 					// This room was popped but not returned. Put it back and make
@@ -112,11 +114,15 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 					unvisited = append(unvisited, queuedRoom)
 					break
 				}
-				// The metadata is optional, as in childReferences; MSC3266 fields are omitted.
-				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Warn("failed to query hierarchy room state")
+				return nil, inaccessible, nil, fmt.Errorf("failed to query create event for hierarchy room %s: %w", queuedRoom.RoomID, err)
 			}
 			create = stateEvents[createTuple]
-			encryption = stateEvents[encryptionTuple]
+			stateEvents, err = currentStateEvents(ctx, querier, queuedRoom.RoomID, encryptionTuple)
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Warn("failed to query hierarchy encryption metadata; continuing without it")
+			} else {
+				encryption = stateEvents[encryptionTuple]
+			}
 			if create != nil {
 				var createContent gomatrixserverlib.CreateContent
 				if err = json.Unmarshal(create.Content(), &createContent); err != nil {

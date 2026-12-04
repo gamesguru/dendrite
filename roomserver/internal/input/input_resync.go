@@ -157,6 +157,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	var newlyRejected []string
 	var newlyAccepted []*acceptedWindowEvent
 	recomputed := false
+	recomputeIncomplete := false
 	if len(anchorStateIDs) > 0 {
 		var skipped []string
 		recomputed, skipped, newlyRejected, newlyAccepted, err = r.recomputeStateSinceJoin(ctx, updater, &roomState, roomInfo, anchorStateIDs)
@@ -171,6 +172,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 				Warn("Could not recompute the state of every event received during the partial state; using the fetched state")
 			recomputed = false
 		}
+		recomputeIncomplete = !recomputed
 	}
 	var oldStateEntries []types.StateEntry
 	oldStateEntries, err = roomState.LoadStateAtSnapshot(ctx, oldStateNID)
@@ -424,7 +426,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	// The migration trigger flags the room when resync_state_nid changes.
 	// Clearing here is intentional and must stay after UpdateResyncStateNID,
 	// in the same transaction, or the room stays flagged forever.
-	if repairSkipped == 0 {
+	if repairSkipped == 0 && !recomputeIncomplete {
 		if err = updater.ClearResyncRepairPending(roomInfo.RoomNID); err != nil {
 			return false, nil, fmt.Errorf("updater.ClearResyncRepairPending: %w", err)
 		}
