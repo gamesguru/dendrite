@@ -83,16 +83,9 @@ func (r *Inputer) recomputeWindowState(
 	// A latest event is only safe to recompute when every branch of its
 	// ancestry flows from the join. A stored non-zero state snapshot on an
 	// unrelated branch is still partial state, not a valid input for this pass.
+	// Whether a prev event's state is known is checked in the loop below, which
+	// also skips the descendants of an event it skips.
 	derived := windowEventsDerivedFromJoin(order, joinEventID)
-	for _, ev := range order {
-		if !derived[ev.id] {
-			continue
-		}
-		prevStates, stateErr := updater.StateAtEventIDs(ctx, ev.prevIDs)
-		if stateErr != nil || len(prevStates) != len(ev.prevIDs) || hasUnknownState(prevStates) {
-			derived[ev.id] = false
-		}
-	}
 	var uncovered []string
 	for _, latestID := range latestIDs {
 		if latestID != joinEventID && !derived[latestID] {
@@ -111,7 +104,15 @@ func (r *Inputer) recomputeWindowState(
 		return false, nil, nil, nil, fmt.Errorf("updater.SetState (join): %w", err)
 	}
 
+	skippedSet := map[string]bool{}
 	for _, ev := range order {
+		if slices.ContainsFunc(ev.prevIDs, func(id string) bool { return skippedSet[id] }) {
+			// A skipped prev event keeps its partial stored state, so this event
+			// cannot be recomputed from it either.
+			skipped = append(skipped, ev.id)
+			skippedSet[ev.id] = true
+			continue
+		}
 		prevStates, stateErr := updater.StateAtEventIDs(ctx, ev.prevIDs)
 		if stateErr != nil {
 			var missingEvent types.MissingEventError
@@ -119,6 +120,7 @@ func (r *Inputer) recomputeWindowState(
 			if errors.As(stateErr, &missingEvent) || errors.As(stateErr, &missingState) {
 				logrus.WithError(stateErr).WithField("event_id", ev.id).Debug("Keeping the stored state of an event with a prev event of unknown state")
 				skipped = append(skipped, ev.id)
+				skippedSet[ev.id] = true
 				continue
 			}
 			return false, skipped, nil, nil, fmt.Errorf("updater.StateAtEventIDs: %w", stateErr)
@@ -126,6 +128,7 @@ func (r *Inputer) recomputeWindowState(
 		if len(prevStates) != len(ev.prevIDs) || hasUnknownState(prevStates) {
 			logrus.WithField("event_id", ev.id).Debug("Keeping the stored state of an event with a prev event of unknown state")
 			skipped = append(skipped, ev.id)
+			skippedSet[ev.id] = true
 			continue
 		}
 		stateNID, calcErr := r.flatStateAfterEvents(ctx, updater, roomState, roomInfo, prevStates)
@@ -144,22 +147,6 @@ func (r *Inputer) recomputeWindowState(
 		}
 		if err = updater.SetState(ctx, ev.nid, stateNID); err != nil {
 			return false, skipped, nil, nil, fmt.Errorf("updater.SetState: %w", err)
-		}
-	}
-	// Every latest event must descend from the join. One on a branch that does
-	// not reach it kept its partial stored state, so count it as skipped.
-	reaches := make(map[string]bool, len(order))
-	for _, ev := range order {
-		for _, prev := range ev.prevIDs {
-			if prev == joinEventID || reaches[prev] {
-				reaches[ev.id] = true
-				break
-			}
-		}
-	}
-	for _, id := range latestIDs {
-		if id != joinEventID && !reaches[id] && !slices.Contains(skipped, id) {
-			skipped = append(skipped, id)
 		}
 	}
 	logrus.WithFields(logrus.Fields{

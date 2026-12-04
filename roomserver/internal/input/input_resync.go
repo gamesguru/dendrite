@@ -604,16 +604,17 @@ func overlappingOldMembers(remoteState, oldState []types.StateEntry) []types.Sta
 	return out
 }
 
-// RepairResyncedRooms repairs the forward extremity state of rooms that
-// completed a partial state resync before UpdateStateAfterResync repaired it
-// itself. The guard against state regressions kept their current state
-// correct, so it is what the extremities are filled in from. Each room is
-// repaired once; a failure leaves it flagged for the next start.
+// How often RepairResyncedRooms tries a room, and how long it waits between tries.
 const (
 	resyncRepairAttempts   = 3
 	resyncRepairRetryDelay = 100 * time.Millisecond
 )
 
+// RepairResyncedRooms repairs the forward extremity state of rooms that
+// completed a partial state resync before UpdateStateAfterResync repaired it
+// itself. The guard against state regressions kept their current state
+// correct, so it is what the extremities are filled in from. Each room is
+// repaired once; a failure leaves it flagged for the next start.
 func (r *Inputer) RepairResyncedRooms(ctx context.Context) error {
 	roomNIDs, err := r.DB.ResyncRepairPendingRooms(ctx)
 	if err != nil {
