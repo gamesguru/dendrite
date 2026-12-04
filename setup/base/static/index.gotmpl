@@ -369,6 +369,64 @@
         color: rgba(231, 192, 125, 0.36);
       }
 
+      .reading-garden {
+        width: min(56rem, 100%);
+        margin-top: clamp(1.5rem, 3vw, 2.5rem);
+      }
+
+      .reading-title {
+        margin: 0 0 1rem;
+        color: var(--gold);
+        font-family: var(--serif);
+        font-size: clamp(1.4rem, 3vw, 1.9rem);
+        font-weight: 400;
+      }
+
+      .reading-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1rem;
+        text-align: left;
+      }
+
+      .reading-card {
+        padding: 1.25rem 1.4rem;
+        border: 1px solid rgba(231, 192, 125, 0.24);
+        border-radius: 1rem;
+        background: rgba(8, 14, 25, 0.48);
+      }
+
+      .reading-card h3 {
+        margin: 0 0 0.65rem;
+        color: var(--gold);
+        font-size: 0.65rem;
+        font-weight: 500;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+      }
+
+      .reading-card p {
+        margin: 0 0 0.8rem;
+        color: var(--muted);
+        font-family: var(--serif);
+        font-size: 0.95rem;
+      }
+
+      .reading-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem 1rem;
+      }
+
+      .reading-links a {
+        color: rgba(247, 236, 217, 0.88);
+        font-size: 0.75rem;
+        text-decoration-color: var(--gold-dim);
+        text-underline-offset: 0.2em;
+      }
+
+      .reading-links a:hover { color: var(--gold); }
+
       .site-foot {
         padding: 0 1.25rem clamp(1.5rem, 3vw, 2.5rem);
         color: rgba(247, 236, 217, 0.36);
@@ -415,6 +473,8 @@
         .threshold {
           font-size: 0.65rem;
         }
+
+        .reading-grid { grid-template-columns: 1fr; }
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -685,6 +745,30 @@
               Another offering
             </button>
             <p class="hint">The garden has more to give.</p>
+          </div>
+        </section>
+
+        <section class="reading-garden" aria-labelledby="reading-title">
+          <h2 class="reading-title" id="reading-title">Paths through the garden</h2>
+          <div class="reading-grid">
+            <article class="reading-card">
+              <h3>Eastern paths</h3>
+              <p>On the way, the mind, and meeting the world with less force.</p>
+              <div class="reading-links">
+                <a href="https://ctext.org/dao-de-jing" target="_blank" rel="noopener noreferrer">Tao Te Ching</a>
+                <a href="https://plato.stanford.edu/entries/laozi/" target="_blank" rel="noopener noreferrer">Laozi · Stanford Encyclopedia of Philosophy</a>
+                <a href="https://ctext.org/zhuangzi" target="_blank" rel="noopener noreferrer">Zhuangzi</a>
+              </div>
+            </article>
+            <article class="reading-card">
+              <h3>Western paths</h3>
+              <p>Reflections on attention, endurance, and the meaning we make.</p>
+              <div class="reading-links">
+                <a href="https://classics.mit.edu/Epictetus/epicench.html" target="_blank" rel="noopener noreferrer">Epictetus · Enchiridion</a>
+                <a href="https://classics.mit.edu/MarcusAurelius/meditations.html" target="_blank" rel="noopener noreferrer">Marcus Aurelius · Meditations</a>
+                <a href="https://www.viktorfrankl.org/meaning.html" target="_blank" rel="noopener noreferrer">Viktor Frankl · meaning and purpose</a>
+              </div>
+            </article>
           </div>
         </section>
 
