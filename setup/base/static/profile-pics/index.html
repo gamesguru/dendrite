@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -13,11 +13,10 @@
         --gold: #e7c07d;
         --gold-dim: rgba(231, 192, 125, 0.35);
         --night: #070b15;
-        --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino,
-          "Book Antiqua", Georgia, serif;
-        --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-          "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, "Helvetica Neue",
-          sans-serif;
+        --serif: ui-serif, 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+        --sans:
+          ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen-Sans, Ubuntu,
+          Cantarell, 'Helvetica Neue', sans-serif;
       }
 
       * {
@@ -28,17 +27,8 @@
         margin: 0;
         min-height: 100svh;
         background:
-          radial-gradient(
-            ellipse 70% 48% at 50% -10%,
-            rgba(231, 192, 125, 0.14),
-            transparent 70%
-          ),
-          radial-gradient(
-            ellipse 60% 50% at 100% 100%,
-            rgba(83, 48, 78, 0.35),
-            transparent 70%
-          ),
-          var(--night);
+          radial-gradient(ellipse 70% 48% at 50% -10%, rgba(231, 192, 125, 0.14), transparent 70%),
+          radial-gradient(ellipse 60% 50% at 100% 100%, rgba(83, 48, 78, 0.35), transparent 70%), var(--night);
         color: var(--cream);
         font-family: var(--sans);
       }
@@ -46,8 +36,7 @@
       .page {
         width: min(72rem, 100%);
         margin: 0 auto;
-        padding: clamp(1.25rem, 4vw, 3rem) clamp(1.25rem, 4vw, 3rem)
-          clamp(3rem, 7vw, 6rem);
+        padding: clamp(1.25rem, 4vw, 3rem) clamp(1.25rem, 4vw, 3rem) clamp(3rem, 7vw, 6rem);
       }
 
       .top {
@@ -136,22 +125,27 @@
 
       figcaption {
         display: flex;
-        align-items: baseline;
-        justify-content: space-between;
-        gap: 0.6rem;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.35rem;
         padding: 0.75rem 0.9rem;
-        font-size: 0.6rem;
-        letter-spacing: 0.14em;
-        text-transform: uppercase;
       }
 
       .pic-label {
         color: var(--gold);
+        font-family: var(--serif);
+        font-size: 0.92rem;
+        line-height: 1.35;
+        letter-spacing: 0.01em;
+        overflow-wrap: anywhere;
       }
 
       .pic-date {
         color: rgba(247, 236, 217, 0.42);
-        white-space: nowrap;
+        font-size: 0.56rem;
+        letter-spacing: 0.12em;
+        line-height: 1.4;
+        text-transform: uppercase;
       }
 
       .empty {
@@ -195,8 +189,8 @@
       <p class="kicker">A small archive</p>
       <h1>Former faces</h1>
       <p class="intro">
-        Past profile pictures from the same account, newest first. The current
-        avatar is fetched live; older entries come from the curated list below.
+        Past profile pictures from the same account, newest first. The current avatar is fetched live; older entries
+        come from the curated list below.
       </p>
 
       <section id="gallery" class="grid" aria-label="Past profile pictures">
@@ -212,64 +206,62 @@
 
     <script>
       (function () {
-        var userId = "@shane:den.nutra.tk";
+        var userId = '@shane:den.nutra.tk';
 
         // Add past profile pictures here, newest first. Each entry may use
         // either an mxc:// URL or a regular image URL in `src`.
         var pastPictures = [
           {
-            mxc: "mxc://den.nutra.tk/e50f9f210df419659b848f30f9a3ce7b25fd3a0988d7c269bfe2314fa691831c",
-            label: "Liu Zhiyu",
-            date: "Nov 2026",
-            alt: "Past profile picture: Liu Zhiyu",
+            mxc: 'mxc://den.nutra.tk/b7fade20bb0c3d6ab2ad4301d1e65fbb4b9505aa085f49f8641987a24c45675d',
+            label: 'Feynman',
+            date: 'Dec 2026',
+            alt: 'Portrait of Richard Feynman',
           },
           {
-            mxc: "mxc://den.nutra.tk/e05e57c05fd2de4ca4f804bed1252ede6f6e8ee1752c5fea6f29dfaa304d7ec5",
-            label: "Stylised artwork",
-            date: "Aug–Nov 2026",
-            alt: "Stylised artwork used as an earlier profile picture",
+            mxc: 'mxc://den.nutra.tk/e50f9f210df419659b848f30f9a3ce7b25fd3a0988d7c269bfe2314fa691831c',
+            label: 'Liu Zhiyu',
+            date: 'Nov 2026',
+            alt: 'Past profile picture: Liu Zhiyu',
+          },
+          {
+            mxc: 'mxc://den.nutra.tk/e05e57c05fd2de4ca4f804bed1252ede6f6e8ee1752c5fea6f29dfaa304d7ec5',
+            label: 'Art by Eponagirl. "King For A Day" [stylized version]',
+            date: 'Aug–Nov 2026',
+            alt: 'Art by Eponagirl: "King For A Day" (stylized version)',
           },
         ];
 
-        var gallery = document.getElementById("gallery");
+        var gallery = document.getElementById('gallery');
 
         function mediaURL(mxc) {
-          var match = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxc || "");
+          var match = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxc || '');
           if (!match) {
             return mxc;
           }
-          return (
-            "/_matrix/media/v3/download/" +
-            encodeURIComponent(match[1]) +
-            "/" +
-            encodeURIComponent(match[2])
-          );
+          return '/_matrix/media/v3/download/' + encodeURIComponent(match[1]) + '/' + encodeURIComponent(match[2]);
         }
 
         function makeCard(picture) {
-          var figure = document.createElement("figure");
-          figure.className = "pic-card";
+          var figure = document.createElement('figure');
+          figure.className = 'pic-card';
 
-          var frame = document.createElement("div");
-          frame.className = "pic-frame";
+          var frame = document.createElement('div');
+          frame.className = 'pic-frame';
 
-          var image = document.createElement("img");
-          image.loading = "lazy";
-          image.decoding = "async";
-          image.alt =
-            picture.alt ||
-            picture.label ||
-            "Past profile picture for " + userId;
+          var image = document.createElement('img');
+          image.loading = 'lazy';
+          image.decoding = 'async';
+          image.alt = picture.alt || picture.label || 'Past profile picture for ' + userId;
           image.src = picture.src || mediaURL(picture.mxc);
           frame.appendChild(image);
 
-          var caption = document.createElement("figcaption");
-          var label = document.createElement("span");
-          label.className = "pic-label";
-          label.textContent = picture.label || "Profile picture";
-          var date = document.createElement("span");
-          date.className = "pic-date";
-          date.textContent = picture.date || "";
+          var caption = document.createElement('figcaption');
+          var label = document.createElement('span');
+          label.className = 'pic-label';
+          label.textContent = picture.label || 'Profile picture';
+          var date = document.createElement('span');
+          date.className = 'pic-date';
+          date.textContent = picture.date || '';
           caption.appendChild(label);
           caption.appendChild(date);
 
@@ -279,9 +271,7 @@
         }
 
         function currentPicture() {
-          return fetch(
-            "/_matrix/client/v3/profile/" + encodeURIComponent(userId)
-          )
+          return fetch('/_matrix/client/v3/profile/' + encodeURIComponent(userId))
             .then(function (response) {
               if (!response.ok) {
                 return null;
@@ -292,11 +282,16 @@
               if (!profile || !profile.avatar_url) {
                 return null;
               }
+              var description = pastPictures.find(function (picture) {
+                return picture.mxc === profile.avatar_url;
+              });
               return {
                 mxc: profile.avatar_url,
-                label: "Current",
-                date: "Now",
-                alt: "Current profile picture for " + userId,
+                label: description ? description.label + ' · Current' : 'Current',
+                date: 'Now',
+                alt: description
+                  ? 'Current profile picture: ' + description.alt
+                  : 'Current profile picture for ' + userId,
               };
             })
             .catch(function () {
@@ -305,11 +300,14 @@
         }
 
         currentPicture().then(function (current) {
-          var pictures = (current ? [current] : []).concat(pastPictures);
+          var archive = pastPictures.filter(function (picture) {
+            return !current || picture.mxc !== current.mxc;
+          });
+          var pictures = (current ? [current] : []).concat(archive);
           if (!pictures.length) {
-            var empty = document.createElement("p");
-            empty.className = "empty";
-            empty.textContent = "No profile pictures have been archived yet.";
+            var empty = document.createElement('p');
+            empty.className = 'empty';
+            empty.textContent = 'No profile pictures have been archived yet.';
             gallery.appendChild(empty);
             return;
           }
