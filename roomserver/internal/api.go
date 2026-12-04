@@ -241,7 +241,7 @@ func (r *RoomserverInternalAPI) SetFederationAPI(fsAPI fsAPI.RoomserverFederatio
 	// new events could be authorized against a damaged extremity snapshot while
 	// the repair races in the background.
 	if err := r.RepairResyncedRooms(r.ProcessContext.Context()); err != nil {
-		logrus.WithError(err).Error("failed to repair resynced room state before input startup; rooms stay flagged for the next start")
+		logrus.WithError(err).Panic("failed to repair resynced room state before input startup")
 	}
 	if err := r.Start(); err != nil {
 		logrus.WithError(err).Panic("failed to start roomserver input API")
