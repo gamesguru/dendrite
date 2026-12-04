@@ -75,6 +75,13 @@ func (t *DeviceListUpdateConsumer) onMessage(ctx context.Context, msgs []*nats.M
 		return true
 	}
 
+	logrus.WithFields(logrus.Fields{
+		"user_id":   m.UserID,
+		"device_id": m.DeviceID,
+		"stream_id": m.StreamID,
+		"origin":    origin,
+	}).Trace("Received device list update")
+
 	timeoutCtx, cancel := context.WithTimeout(ctx, time.Second*30) //nolint:mnd
 	defer cancel()
 

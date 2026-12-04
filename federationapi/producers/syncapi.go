@@ -34,11 +34,44 @@ type SyncAPIProducer struct {
 	TopicSendToDeviceEvent string
 	TopicTypingEvent       string
 	TopicPresenceEvent     string
+	TopicEventVisibility   string
 	TopicDeviceListUpdate  string
 	TopicSigningKeyUpdate  string
 	JetStream              nats.JetStreamContext
+	NATS                   *nats.Conn
 	Config                 *config.FederationAPI
 	UserAPI                userapi.FederationUserAPI
+}
+
+// eventVisibilityTimeout bounds how long a federation join waits for the sync
+// API to expose the accepted join event. It is slightly longer than the sync
+// API's own topology wait so a timeout there can still produce a response.
+const eventVisibilityTimeout = 4 * time.Second
+
+// WaitForEventVisibility asks the sync API to confirm that an event has reached
+// its topology store. It returns nil when no sync API responder is available, so
+// federation-only deployments keep working. A timeout or an error response is
+// returned to the caller, which treats it as a warning rather than rejecting
+// the already-accepted join.
+func (p *SyncAPIProducer) WaitForEventVisibility(ctx context.Context, eventID string) error {
+	if p == nil || p.NATS == nil || p.TopicEventVisibility == "" || eventID == "" {
+		return nil
+	}
+	request := nats.NewMsg(p.TopicEventVisibility)
+	request.Header.Set(jetstream.EventID, eventID)
+	requestCtx, cancel := context.WithTimeout(ctx, eventVisibilityTimeout)
+	defer cancel()
+	response, err := p.NATS.RequestMsgWithContext(requestCtx, request)
+	if err != nil {
+		if errors.Is(err, nats.ErrNoResponders) {
+			return nil
+		}
+		return fmt.Errorf("sync API did not confirm event visibility: %w", err)
+	}
+	if errMsg := response.Header.Get("error"); errMsg != "" {
+		return fmt.Errorf("sync API did not confirm event visibility: %s", errMsg)
+	}
+	return nil
 }
 
 func (p *SyncAPIProducer) SendReceipt(

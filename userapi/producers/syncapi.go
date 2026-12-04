@@ -75,11 +75,11 @@ func (p *SyncAPI) GetAndSendNotificationData(ctx context.Context, userID, roomID
 		data.UnreadHighlightCount += counts.UnreadHighlightCount
 		data.UnreadNotificationCount += counts.UnreadNotificationCount
 	}
-	return p.sendNotificationData(userID, data)
+	return p.sendNotificationData(ctx, userID, data)
 }
 
 // sendNotificationData sends data about unread notifications to the Sync API server.
-func (p *SyncAPI) sendNotificationData(userID string, data *eventutil.NotificationData) error {
+func (p *SyncAPI) sendNotificationData(ctx context.Context, userID string, data *eventutil.NotificationData) error {
 	m := &nats.Msg{
 		Subject: p.notificationDataTopic,
 		Header:  nats.Header{},
@@ -97,6 +97,12 @@ func (p *SyncAPI) sendNotificationData(userID string, data *eventutil.Notificati
 		"room_id": data.RoomID,
 	}).Tracef("Producing to topic '%s'", p.clientDataTopic)
 
-	_, err = p.producer.PublishMsg(m)
+	// Only pass on a context which has a deadline: it replaces JetStream's own
+	// publish timeout, so without one the publish would have no time limit.
+	var opts []nats.PubOpt
+	if _, ok := ctx.Deadline(); ok {
+		opts = append(opts, nats.Context(ctx))
+	}
+	_, err = p.producer.PublishMsg(m, opts...)
 	return err
 }

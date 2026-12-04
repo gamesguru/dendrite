@@ -47,7 +47,7 @@ func NewDatabase(ctx context.Context, conMan *sqlutil.Connections, dbProperties 
 	if err != nil {
 		return nil, err
 	}
-	queueEDUs, err := NewPostgresQueueEDUsTable(d.db) //nolint:contextcheck
+	queueEDUs, err := NewPostgresQueueEDUsTable(ctx, d.db)
 	if err != nil {
 		return nil, err
 	}
@@ -75,11 +75,11 @@ func NewDatabase(ctx context.Context, conMan *sqlutil.Connections, dbProperties 
 	if err != nil {
 		return nil, fmt.Errorf("NewPostgresNotaryServerKeysTable: %w", err)
 	}
-	notaryMetadata, err := NewPostgresNotaryServerKeysMetadataTable(d.db)
+	notaryMetadata, err := NewPostgresNotaryServerKeysMetadataTable(ctx, d.db)
 	if err != nil {
 		return nil, fmt.Errorf("NewPostgresNotaryServerKeysMetadataTable: %w", err)
 	}
-	serverSigningKeys, err := NewPostgresServerSigningKeysTable(d.db)
+	serverSigningKeys, err := NewPostgresServerSigningKeysTable(ctx, d.db)
 	if err != nil {
 		return nil, err
 	}

@@ -542,6 +542,17 @@ func TestNotaryServer(t *testing.T) {
 			},
 		},
 		{
+			name: "include_historical rejects non-boolean values",
+			httpBody: `{"server_keys":{"servera":{"ed25519:someID":{"include_historical":"true"}},` +
+				`"serverb":{"ed25519:someID":{"include_historical":1}},"serverc":{"ed25519:someID":{"include_historical":null}},` +
+				`"serverd":{"ed25519:someID":{"tk.nutra.msc4499.include_historical":"true"}},` +
+				`"servere":{"ed25519:someID":{"tk.nutra.msc4499.include_historical":1}},` +
+				`"serverf":{"ed25519:someID":{"tk.nutra.msc4499.include_historical":null}}}}`,
+			validateFunc: func(t *testing.T, resp util.JSONResponse) {
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			},
+		},
+		{
 			name:     "request all keys using null as the criteria",
 			httpBody: `{"server_keys":{"servera":null}}`,
 			validateFunc: func(t *testing.T, resp util.JSONResponse) {
@@ -638,4 +649,35 @@ func TestNotaryServer(t *testing.T) {
 			})
 		}
 	})
+}
+
+type notaryHistoryRecorder struct {
+	api.FederationInternalAPI
+	historical map[spec.ServerName]bool
+}
+
+func (r *notaryHistoryRecorder) QueryServerKeys(_ context.Context, req *api.QueryServerKeysRequest, _ *api.QueryServerKeysResponse) error {
+	r.historical[req.ServerName] = req.IncludeHistorical
+	return nil
+}
+
+func TestNotaryHistoricalFlagIsPerServerAndConsistent(t *testing.T) {
+	cfg, _, close := testrig.CreateConfig(t, test.DBTypeSQLite)
+	defer close()
+	fs := &notaryHistoryRecorder{historical: make(map[spec.ServerName]bool)}
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+		`{"server_keys":{"servera":{"ed25519:a":{"include_historical":true}},"serverb":{"ed25519:b":{}}}}`,
+	))
+	request.Host = string(cfg.Global.ServerName)
+	response := routing.NotaryKeys(request, &cfg.FederationAPI, fs, nil)
+	require.Equal(t, http.StatusOK, response.Code)
+	require.True(t, fs.historical["servera"])
+	require.False(t, fs.historical["serverb"])
+
+	request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+		`{"server_keys":{"servera":{"ed25519:a":{"include_historical":true},"ed25519:b":{"include_historical":false}}}}`,
+	))
+	request.Host = string(cfg.Global.ServerName)
+	response = routing.NotaryKeys(request, &cfg.FederationAPI, fs, nil)
+	require.Equal(t, http.StatusBadRequest, response.Code)
 }

@@ -46,13 +46,13 @@ const deleteTokenSQL = "" +
 	"DELETE FROM userapi_registration_tokens WHERE token = $1"
 
 const updateTokenUsesAllowedAndExpiryTimeSQL = "" +
-	"UPDATE userapi_registration_tokens SET uses_allowed = $2, expiry_time = $3 WHERE token = $1"
+	"UPDATE userapi_registration_tokens SET uses_allowed = ?2, expiry_time = ?3 WHERE token = ?1"
 
 const updateTokenUsesAllowedSQL = "" +
-	"UPDATE userapi_registration_tokens SET uses_allowed = $2 WHERE token = $1"
+	"UPDATE userapi_registration_tokens SET uses_allowed = ?2 WHERE token = ?1"
 
 const updateTokenExpiryTimeSQL = "" +
-	"UPDATE userapi_registration_tokens SET expiry_time = $2 WHERE token = $1"
+	"UPDATE userapi_registration_tokens SET expiry_time = ?2 WHERE token = ?1"
 
 const updateTokenIncrementPendingSQL = "" +
 	"UPDATE userapi_registration_tokens SET pending = pending + 1 WHERE token = $1"

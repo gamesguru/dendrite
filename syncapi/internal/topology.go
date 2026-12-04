@@ -11,6 +11,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"codefloe.com/pat-s/zendrite/syncapi/storage"
 )
 
@@ -38,9 +40,10 @@ func WaitForMembershipInTopology(ctx context.Context, db storage.Database, event
 
 // WaitForTopologyEvent is WaitForMembershipInTopology with the lookup supplied
 // by the caller. The lookup returns sql.ErrNoRows while the event is missing.
-func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(context.Context, string) error) {
+// It reports whether the event was found before the wait ended.
+func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(context.Context, string) error) bool {
 	if eventID == "" {
-		return
+		return false
 	}
 	// Bound the lookups as well as the waits between them, as a lookup can itself
 	// block, for instance on a busy connection pool.
@@ -48,13 +51,22 @@ func WaitForTopologyEvent(ctx context.Context, eventID string, lookup func(conte
 	defer cancel()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	var lookupErr error
 	for {
-		if err := lookup(ctx, eventID); !errors.Is(err, sql.ErrNoRows) {
-			return
+		err := lookup(ctx, eventID)
+		if err == nil {
+			return true
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			// A transient database error must not end the wait early.
+			lookupErr = err
 		}
 		select {
 		case <-ctx.Done():
-			return
+			if lookupErr != nil && !errors.Is(lookupErr, context.Canceled) && !errors.Is(lookupErr, context.DeadlineExceeded) {
+				logrus.WithError(lookupErr).WithField("event_id", eventID).Warn("Event lookup failed while waiting for the event")
+			}
+			return false
 		case <-ticker.C:
 		}
 	}

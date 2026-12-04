@@ -8,13 +8,19 @@ package shared
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	federationapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/shared/receipt"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/tables"
 	"codefloe.com/pat-s/zendrite/federationapi/types"
@@ -22,7 +28,10 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 )
 
-const maxRetainedRetiredServerKeys = 3000
+const (
+	maxRetainedRetiredServerKeys = 3000
+	notaryCursorTimestampSize    = 8
+)
 
 type Database struct {
 	DB                       *sql.DB
@@ -99,6 +108,13 @@ func (d *Database) GetAllJoinedHosts(
 	ctx context.Context,
 ) ([]spec.ServerName, error) {
 	return d.FederationJoinedHosts.SelectAllJoinedHosts(ctx)
+}
+
+// GetRoomsWithJoinedHosts returns, in room ID order, up to limit rooms after
+// afterRoomID which currently have at least one joined host. It is used by the MSC4521 catch-up worker to revisit rooms after
+// missed events or a process pause.
+func (d *Database) GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error) {
+	return d.FederationJoinedHosts.SelectRoomsWithJoinedHosts(ctx, afterRoomID, limit)
 }
 
 func (d *Database) GetJoinedHostsForRooms(
@@ -324,7 +340,7 @@ func (d *Database) UpdateNotaryKeys(
 	serverName spec.ServerName,
 	serverKeys gomatrixserverlib.ServerKeys,
 ) error {
-	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+	err := d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		validUntil := serverKeys.ValidUntilTS
 		// Servers MUST use the lesser of this field and 7 days into the future when determining if a key is valid.
 		// This is to avoid a situation where an attacker publishes a key which is valid for a significant amount of
@@ -334,35 +350,30 @@ func (d *Database) UpdateNotaryKeys(
 		if weekIntoFuture.Before(validUntil.Time()) {
 			validUntil = spec.AsTimestamp(weekIntoFuture)
 		}
-		// Reject the entire response before it can be indexed through another
-		// key ID. A response with one conflicting key must not expose that key
-		// when a caller asks for one of its otherwise non-conflicting IDs.
-		conflict, conflictErr := d.notaryResponseConflicts(ctx, txn, serverName, serverKeys)
-		if conflictErr != nil {
-			return conflictErr
-		}
-		if conflict {
-			return nil
-		}
+		// MSC4499 retains every authenticated body. A collision is not a reason
+		// to discard the response; the metadata binding below moves to the
+		// payload with the greatest valid_until_ts for ordinary queries.
 		notaryID, err := d.NotaryServerKeysJSON.InsertJSONResponse(ctx, txn, serverKeys, serverName, validUntil)
 		if err != nil {
 			return err
 		}
-		// update the metadata for the keys
-		for keyID, oldKey := range serverKeys.OldVerifyKeys {
-			var boundID tables.NotaryID
-			boundID, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
+		// Update the metadata for the keys. A key ID listed in both maps is
+		// retired (MSC4499), so process the active map first and let the
+		// retirement below win; otherwise the retention row would lose its
+		// expired_ts and the retired key would never be evicted.
+		for keyID := range serverKeys.VerifyKeys {
+			_, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
 			if err != nil {
 				return err
 			}
-			if boundID != notaryID {
-				conflict, conflictErr := d.notaryKeyConflicts(ctx, txn, serverName, keyID, serverKeys)
-				if conflictErr != nil {
-					return conflictErr
-				}
-				if conflict {
-					return fmt.Errorf("notary response attempted to rebind %s/%s", serverName, keyID)
-				}
+			if err = d.NotaryServerKeysMetadata.UpsertKeyRetention(ctx, txn, serverName, keyID, 0, true); err != nil {
+				return err
+			}
+		}
+		for keyID, oldKey := range serverKeys.OldVerifyKeys {
+			_, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
+			if err != nil {
+				return err
 			}
 			// 0 marks a current key in the retention table; keep retired keys
 			// evictable even when the remote server sent no expired_ts.
@@ -374,115 +385,83 @@ func (d *Database) UpdateNotaryKeys(
 				return err
 			}
 		}
-		for keyID := range serverKeys.VerifyKeys {
-			var boundID tables.NotaryID
-			boundID, err = d.NotaryServerKeysMetadata.UpsertKey(ctx, txn, serverName, keyID, notaryID, validUntil)
-			if err != nil {
-				return err
-			}
-			if boundID != notaryID {
-				conflict, conflictErr := d.notaryKeyConflicts(ctx, txn, serverName, keyID, serverKeys)
-				if conflictErr != nil {
-					return conflictErr
-				}
-				if conflict {
-					return fmt.Errorf("notary response attempted to rebind %s/%s", serverName, keyID)
-				}
-			}
-			if err = d.NotaryServerKeysMetadata.UpsertKeyRetention(ctx, txn, serverName, keyID, 0, true); err != nil {
-				return err
-			}
-		}
 		if err := d.NotaryServerKeysMetadata.EvictRetiredKeys(ctx, txn, serverName, maxRetainedRetiredServerKeys); err != nil {
 			return err
 		}
 
-		// clean up old responses
-		return d.NotaryServerKeysMetadata.DeleteOldJSONResponses(ctx, txn)
+		return d.pruneNotaryResponses(ctx, txn, serverName)
 	})
+	return err
 }
 
-// notaryKeyLookupBatch bounds the key IDs in one stored-response lookup.
-const notaryKeyLookupBatch = 500
-
-// notaryResponseConflicts reports whether any key in candidate is bound to a
-// different public key by a stored response for the same server. It loads the
-// stored responses once for the whole candidate: a response may carry
-// thousands of retired keys, and looking each one up separately parses the
-// same stored responses again for every key.
-func (d *Database) notaryResponseConflicts(
-	ctx context.Context, txn *sql.Tx, serverName spec.ServerName,
-	candidate gomatrixserverlib.ServerKeys,
-) (bool, error) {
-	keys := make(map[gomatrixserverlib.KeyID]spec.Base64Bytes, len(candidate.VerifyKeys)+len(candidate.OldVerifyKeys))
-	for keyID, key := range candidate.OldVerifyKeys {
-		keys[keyID] = key.Key
-	}
-	// notaryKeyConflicts compares the active key when an ID is in both maps.
-	for keyID, key := range candidate.VerifyKeys {
-		keys[keyID] = key.Key
-	}
-	keyIDs := make([]gomatrixserverlib.KeyID, 0, len(keys))
-	for keyID := range keys {
-		keyIDs = append(keyIDs, keyID)
-	}
-	for start := 0; start < len(keyIDs); start += notaryKeyLookupBatch {
-		end := min(start+notaryKeyLookupBatch, len(keyIDs))
-		existing, err := d.NotaryServerKeysMetadata.SelectKeys(ctx, txn, serverName, keyIDs[start:end])
-		if err != nil {
-			return false, err
-		}
-		for _, response := range existing {
-			for keyID, key := range response.VerifyKeys {
-				if candidateKey, ok := keys[keyID]; ok && string(candidateKey) != string(key.Key) {
-					return true, nil
-				}
-			}
-			for keyID, key := range response.OldVerifyKeys {
-				if candidateKey, ok := keys[keyID]; ok && string(candidateKey) != string(key.Key) {
-					return true, nil
-				}
-			}
-		}
-	}
-	return false, nil
-}
-
-// notaryKeyConflicts reports whether an existing notary response binds this
-// server/key ID pair to a different public key. A key ID is a permanent
-// identity: a later response cannot replace the first value seen for it.
-func (d *Database) notaryKeyConflicts(
-	ctx context.Context, txn *sql.Tx, serverName spec.ServerName,
-	keyID gomatrixserverlib.KeyID, candidate gomatrixserverlib.ServerKeys,
-) (bool, error) {
-	existing, err := d.NotaryServerKeysMetadata.SelectKeys(ctx, txn, serverName, []gomatrixserverlib.KeyID{keyID})
+// pruneNotaryResponses bounds payload retention. Origins commonly sign a new
+// valid_until_ts on every request, so keeping every payload grows without
+// limit. MSC4499 requires historical notary queries and trial verification to
+// see every retained body, for which two anchor payloads per body suffice: the
+// one with the greatest valid_until_ts listing it in verify_keys, and the one
+// with the greatest expired_ts listing it in old_verify_keys. Payloads which
+// are neither an anchor nor selected for ordinary queries are deleted.
+func (d *Database) pruneNotaryResponses(ctx context.Context, txn *sql.Tx, serverName spec.ServerName) error {
+	retainedIDs, err := d.NotaryServerKeysMetadata.SelectRetainedKeyIDs(ctx, txn, serverName)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if len(existing) == 0 {
-		return false, nil
+	retained := make(map[gomatrixserverlib.KeyID]struct{}, len(retainedIDs))
+	for _, id := range retainedIDs {
+		retained[id] = struct{}{}
 	}
-	newKey, found := candidate.VerifyKeys[keyID]
-	if !found {
-		oldKey, oldFound := candidate.OldVerifyKeys[keyID]
-		if !oldFound {
-			return false, nil
+	all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
+	if err != nil {
+		return err
+	}
+	type body struct {
+		keyID   gomatrixserverlib.KeyID
+		key     string
+		retired bool
+	}
+	type anchor struct {
+		ts      spec.Timestamp
+		digest  string
+		payload int
+	}
+	anchors := make(map[body]anchor)
+	for i, sk := range all {
+		digest, err := canonicalPayloadDigest(sk)
+		if err != nil {
+			return err
 		}
-		newKey = oldKey.VerifyKey
-	}
-	for _, response := range existing {
-		if oldKey, ok := response.VerifyKeys[keyID]; ok {
-			if string(oldKey.Key) != string(newKey.Key) {
-				return true, nil
+		consider := func(b body, ts spec.Timestamp) {
+			best, ok := anchors[b]
+			if !ok || ts > best.ts || (ts == best.ts && digest < best.digest) {
+				anchors[b] = anchor{ts: ts, digest: digest, payload: i}
 			}
 		}
-		if oldKey, ok := response.OldVerifyKeys[keyID]; ok {
-			if string(oldKey.Key) != string(newKey.Key) {
-				return true, nil
+		for keyID, key := range sk.VerifyKeys {
+			if _, keep := retained[keyID]; !keep {
+				continue
 			}
+			consider(body{keyID: keyID, key: string(key.Key)}, sk.ValidUntilTS)
+		}
+		for keyID, key := range sk.OldVerifyKeys {
+			if _, keep := retained[keyID]; !keep {
+				continue
+			}
+			consider(body{keyID: keyID, key: string(key.Key), retired: true}, key.ExpiredTS)
 		}
 	}
-	return false, nil
+	keep := make(map[int]bool, len(anchors))
+	for _, a := range anchors {
+		keep[a.payload] = true
+	}
+	for i, sk := range all {
+		if keep[i] {
+			continue
+		}
+		if err := d.NotaryServerKeysMetadata.DeleteUnreferencedJSONResponse(ctx, txn, serverName, sk.Raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *Database) GetNotaryKeys(
@@ -516,6 +495,181 @@ func (d *Database) GetNotaryKeysIncludingExpired(
 		return err
 	})
 	return sks, err
+}
+
+// GetNotaryKeyHistory returns one deterministic page of retained responses for
+// the server that contain one of optKeyIDs. It does not use the ordinary
+// metadata selection. The page is ordered by descending valid_until_ts, then
+// ascending canonical payload digest. The from argument resumes after the
+// position encoded in a previously returned cursor, even if the payload at that
+// position has since been re-signed or pruned; the returned cursor is empty when
+// no further payloads remain. A plain canonical payload digest is still accepted
+// as a legacy cursor.
+func (d *Database) GetNotaryKeyHistory(
+	ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string,
+) (sks []gomatrixserverlib.ServerKeys, next string, err error) {
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		retainedIDs, err := d.NotaryServerKeysMetadata.SelectRetainedKeyIDs(ctx, txn, serverName)
+		if err != nil {
+			return err
+		}
+		retained := make(map[gomatrixserverlib.KeyID]struct{}, len(retainedIDs))
+		for _, id := range retainedIDs {
+			retained[id] = struct{}{}
+		}
+		all, err := d.NotaryServerKeysMetadata.SelectAllKeys(ctx, txn, serverName)
+		if err != nil {
+			return err
+		}
+		want := make(map[gomatrixserverlib.KeyID]struct{}, len(optKeyIDs))
+		for _, id := range optKeyIDs {
+			want[id] = struct{}{}
+		}
+		type payloadWithDigest struct {
+			keys   gomatrixserverlib.ServerKeys
+			digest string
+		}
+		seen := make(map[string]struct{}, len(all))
+		items := make([]payloadWithDigest, 0, len(all))
+		for _, sk := range all {
+			matchedRetained := false
+			for id := range sk.VerifyKeys {
+				if _, ok := retained[id]; ok {
+					if len(want) == 0 {
+						matchedRetained = true
+					} else if _, requested := want[id]; requested {
+						matchedRetained = true
+					}
+				}
+			}
+			for id := range sk.OldVerifyKeys {
+				if _, ok := retained[id]; ok {
+					if len(want) == 0 {
+						matchedRetained = true
+					} else if _, requested := want[id]; requested {
+						matchedRetained = true
+					}
+				}
+			}
+			if !matchedRetained {
+				continue
+			}
+			if len(want) > 0 {
+				matched := false
+				for id := range want {
+					if _, ok := sk.VerifyKeys[id]; ok {
+						matched = true
+						break
+					}
+					if _, ok := sk.OldVerifyKeys[id]; ok {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			digest, digestErr := canonicalPayloadDigest(sk)
+			if digestErr != nil {
+				return digestErr
+			}
+			if _, ok := seen[digest]; ok {
+				continue
+			}
+			seen[digest] = struct{}{}
+			items = append(items, payloadWithDigest{keys: sk, digest: digest})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].keys.ValidUntilTS != items[j].keys.ValidUntilTS {
+				return items[i].keys.ValidUntilTS > items[j].keys.ValidUntilTS
+			}
+			return items[i].digest < items[j].digest
+		})
+
+		start := 0
+		if from != "" {
+			start = -1
+			cursor, decodeErr := base64.RawURLEncoding.DecodeString(from)
+			if decodeErr == nil {
+				switch {
+				case len(cursor) == sha256.Size:
+					// Cursors issued before the timestamp encoding was added were
+					// the canonical payload digest itself.
+					for i := range items {
+						if items[i].digest == from {
+							start = i + 1
+							break
+						}
+					}
+				case len(cursor) >= notaryCursorTimestampSize:
+					// Resume after the encoded sort position rather than looking
+					// for the payload. The payload may have been replaced by a
+					// newer valid_until_ts for the same body, or pruned.
+					cursorTS := spec.Timestamp(binary.BigEndian.Uint64(cursor[:notaryCursorTimestampSize]))
+					cursorDigest := string(cursor[notaryCursorTimestampSize:])
+					start = sort.Search(len(items), func(i int) bool {
+						if items[i].keys.ValidUntilTS != cursorTS {
+							return items[i].keys.ValidUntilTS < cursorTS
+						}
+						return items[i].digest > cursorDigest
+					})
+				}
+			}
+			if start < 0 {
+				return federationapi.ErrUnknownHistoricalCursor
+			}
+		}
+		if limit <= 0 {
+			limit = len(items)
+		}
+		end := start + limit
+		if end > len(items) {
+			end = len(items)
+		}
+		for i := start; i < end; i++ {
+			sks = append(sks, items[i].keys)
+		}
+		if end < len(items) && end > start {
+			// Encode the sort position (valid_until_ts and digest), not a row
+			// identity, so refreshing the same body does not invalidate it.
+			cursor := make([]byte, notaryCursorTimestampSize+len(items[end-1].digest))
+			binary.BigEndian.PutUint64(cursor[:notaryCursorTimestampSize], uint64(items[end-1].keys.ValidUntilTS))
+			copy(cursor[notaryCursorTimestampSize:], items[end-1].digest)
+			next = base64.RawURLEncoding.EncodeToString(cursor)
+		}
+		return nil
+	})
+	return sks, next, err
+}
+
+// canonicalPayloadDigest implements the MSC4499 payload identity: SHA-256 over
+// canonical JSON with signatures and unsigned removed.
+func canonicalPayloadDigest(sk gomatrixserverlib.ServerKeys) (string, error) {
+	var payload map[string]json.RawMessage
+	raw := sk.Raw
+	if len(raw) == 0 {
+		encoded, err := json.Marshal(sk.ServerKeyFields)
+		if err != nil {
+			return "", err
+		}
+		raw = encoded
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	delete(payload, "signatures")
+	delete(payload, "unsigned")
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	canonical, err := gomatrixserverlib.CanonicalJSON(encoded)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
 func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 
+	"codefloe.com/pat-s/zendrite/internal/depth"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/internal/pushgateway"
 	"codefloe.com/pat-s/zendrite/internal/pushrules"
@@ -26,6 +28,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	syncproducers "codefloe.com/pat-s/zendrite/syncapi/producers"
 	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
 	"codefloe.com/pat-s/zendrite/syncapi/types"
 	"codefloe.com/pat-s/zendrite/userapi/api"
@@ -54,7 +57,11 @@ type OutputRoomEventConsumer struct {
 	serverName   spec.ServerName
 }
 
-var errRetryPushRuleCopy = errors.New("retry room event after push rule copy failure")
+var (
+	errRetryPushRuleCopy      = errors.New("retry room event after push rule copy failure")
+	errRetryNotificationDepth = errors.New("retry room event after notification depth lookup failure")
+	errRetryUpgradePublish    = errors.New("retry room event after room upgrade account data publication failure")
+)
 
 func NewOutputRoomEventConsumer(
 	process *process.ProcessContext,
@@ -119,6 +126,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	// Only handle events we care about
 
 	var event *rstypes.HeaderedEvent
+	var newRoomEvent *rsapi.OutputNewRoomEvent
 	var isNewRoomEvent bool
 	switch rsapi.OutputType(msg.Header.Get(jetstream.RoomEventType)) {
 	case rsapi.OutputTypeNewRoomEvent:
@@ -133,9 +141,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		}
 		if isNewRoomEvent {
 			event = output.NewRoomEvent.Event
-			if event != nil {
-				s.cancelDelayedStateEvents(ctx, output.NewRoomEvent)
-			}
+			newRoomEvent = output.NewRoomEvent
 		} else {
 			event = output.NewInviteEvent.Event
 		}
@@ -168,22 +174,53 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
-	if s.cfg.Matrix.ReportStats.Enabled {
-		process.Go(ctx, func() { s.storeMessageStats(ctx, event.Type(), string(event.SenderID()), event.RoomID().String()) })
-	}
-
 	metadata, err := msg.Metadata()
 	if err != nil {
 		return true
 	}
+	if metadata.NumDelivered > 1 && newRoomEvent != nil {
+		var response rsapi.QueryEventsByIDResponse
+		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{
+			RoomID: event.RoomID().String(), EventIDs: []string{event.EventID()}, ExcludeRejected: true,
+		}, &response); err != nil {
+			log.WithError(err).WithField("event_id", event.EventID()).Error("userapi consumer: failed to check event rejection before retry")
+			return false
+		}
+		present := false
+		for _, candidate := range response.Events {
+			if candidate.EventID() == event.EventID() {
+				present = true
+				break
+			}
+		}
+		if !present {
+			log.WithField("event_id", event.EventID()).Debug("userapi consumer: skipping rejected or unavailable event retry")
+			return true
+		}
+	}
+	if newRoomEvent != nil {
+		s.cancelDelayedStateEvents(ctx, newRoomEvent, metadata.Timestamp)
+	}
 
-	if err := s.processMessage(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp))); err != nil {
+	var topologyDepth int64
+	hasTopologyDepth := false
+	if rawDepth := msg.Header.Get(syncproducers.NotificationRoomDepthHeader); rawDepth != "" {
+		if parsedDepth, parseErr := strconv.ParseInt(rawDepth, 10, 64); parseErr == nil && parsedDepth > 0 {
+			topologyDepth, hasTopologyDepth = parsedDepth, true
+		}
+	}
+	if err := s.processMessageWithTopologyDepth(ctx, event, uint64(spec.AsTimestamp(metadata.Timestamp)), topologyDepth, hasTopologyDepth); err != nil {
 		log.WithFields(log.Fields{
 			"event_id": event.EventID(),
 		}).WithError(err).Errorf("userapi consumer: process room event failure")
-		if errors.Is(err, errRetryPushRuleCopy) {
+		if errors.Is(err, errRetryPushRuleCopy) || errors.Is(err, errRetryNotificationDepth) ||
+			errors.Is(err, errRetryUpgradePublish) {
 			return false
 		}
+	}
+
+	if s.cfg.Matrix.ReportStats.Enabled {
+		process.Go(ctx, func() { s.storeMessageStats(ctx, event.Type(), string(event.SenderID()), event.RoomID().String()) })
 	}
 
 	return true
@@ -195,6 +232,9 @@ func (s *OutputRoomEventConsumer) onRejectedEvents(ctx context.Context, msg rsap
 	for _, eventID := range msg.EventIDs {
 		if _, err := s.db.DeleteNotificationsForEvent(ctx, msg.RoomID, eventID); err != nil {
 			return fmt.Errorf("s.db.DeleteNotificationsForEvent: %w", err)
+		}
+		if err := s.db.DeleteNotificationDepthWalkProgress(ctx, msg.RoomID, eventID); err != nil {
+			return fmt.Errorf("s.db.DeleteNotificationDepthWalkProgress: %w", err)
 		}
 	}
 	users, err := s.db.PendingNotificationRefreshes(ctx, msg.RoomID)
@@ -217,7 +257,11 @@ func (s *OutputRoomEventConsumer) onRejectedEvents(ctx context.Context, msg rsap
 // event must not overwrite state that someone else set in the meantime. A
 // user's own delayed events survive their own changes, so that clients may
 // update the state they will reset later.
-func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, output *rsapi.OutputNewRoomEvent) {
+//
+// Only events scheduled by publishedAt, when the change's message was published,
+// are canceled. Every delivery can then run this: one scheduled between
+// redeliveries survives, and an interrupted delivery is made up for.
+func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, output *rsapi.OutputNewRoomEvent, publishedAt time.Time) {
 	event := output.Event
 	if event.StateKey() == nil || !slices.Contains(output.AddsStateEventIDs, event.EventID()) {
 		return
@@ -235,7 +279,7 @@ func (s *OutputRoomEventConsumer) cancelDelayedStateEvents(ctx context.Context, 
 	}
 	if err = s.db.CancelDelayedStateEvents(
 		ctx, event.RoomID().String(), event.Type(), *event.StateKey(),
-		exceptLocalpart, exceptServerName, spec.AsTimestamp(time.Now()),
+		exceptLocalpart, exceptServerName, spec.AsTimestamp(publishedAt), spec.AsTimestamp(time.Now()),
 	); err != nil {
 		log.WithError(err).WithField("event_id", event.EventID()).Error("userapi consumer: failed to cancel delayed state events")
 	}
@@ -315,7 +359,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 			if err = s.syncProducer.SendAccountData(membership.UserID, eventutil.AccountData{
 				Type: "m.push_rules",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 
@@ -329,7 +373,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 			if err = s.syncProducer.SendAccountData(membership.UserID, eventutil.AccountData{
 				Type: "m.direct",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 
@@ -344,7 +388,7 @@ func (s *OutputRoomEventConsumer) handleRoomUpgrade(ctx context.Context, oldRoom
 				RoomID: newRoomID,
 				Type:   "m.tag",
 			}); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errRetryUpgradePublish, err)
 			}
 		}
 	}
@@ -370,14 +414,17 @@ func (s *OutputRoomEventConsumer) copyPushrulesFromPredecessor(ctx context.Conte
 	if oldRoomID == "" {
 		return nil
 	}
-	changed, err := s.copyPushrules(ctx, oldRoomID, roomID, member.UserID, member.Localpart, member.Domain)
-	if err != nil || !changed {
+	needsPublish, err := s.copyPushrules(ctx, oldRoomID, roomID, member.UserID, member.Localpart, member.Domain)
+	if err != nil || !needsPublish {
 		return err
 	}
 	return s.syncProducer.SendAccountData(member.UserID, eventutil.AccountData{Type: "m.push_rules"})
 }
 
-func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, newRoomID, userID, localpart string, serverName spec.ServerName) (hasChanges bool, err error) {
+// copyPushrules copies the push rule for oldRoomID to newRoomID. The result
+// is true if the rule needs publishing, including when the copy already exists,
+// as an earlier publication may have failed.
+func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, newRoomID, userID, localpart string, serverName spec.ServerName) (needsPublish bool, err error) {
 	defer pushrules.LockForUser(userID)()
 
 	pushRules, err := s.db.QueryPushRules(ctx, localpart, serverName)
@@ -389,17 +436,21 @@ func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, 
 	}
 
 	var oldRule *pushrules.Rule
+	var copied bool
 	for _, roomRule := range pushRules.Global.Room {
 		switch roomRule.RuleID {
 		case newRoomID:
-			// Already copied, e.g. on the upgrade and again when the user joined.
-			return false, nil
+			copied = true
 		case oldRoomID:
 			oldRule = roomRule
 		}
 	}
 	if oldRule == nil {
 		return false, nil
+	}
+	if copied {
+		// E.g. copied on the upgrade and seen again when the user joined.
+		return true, nil
 	}
 
 	cpRule := *oldRule
@@ -415,8 +466,10 @@ func (s *OutputRoomEventConsumer) copyPushrules(ctx context.Context, oldRoomID, 
 	return true, nil
 }
 
-// updateMDirect copies the "is_direct" flag from oldRoomID to newROomID.
-func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, newRoomID, localpart string, serverName spec.ServerName, roomSize int) (hasChanges bool, err error) {
+// updateMDirect copies the "is_direct" flag from oldRoomID to newRoomID.
+// The result is true if m.direct needs publishing, including when newRoomID is
+// already present, as an earlier publication may have failed.
+func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, newRoomID, localpart string, serverName spec.ServerName, roomSize int) (needsPublish bool, err error) {
 	// this is most likely not a DM, so skip updating m.direct state
 	if roomSize > 2 { //nolint:mnd
 		return false, nil
@@ -429,21 +482,34 @@ func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, 
 	directChats := gjson.ParseBytes(directChatsRaw)
 	newDirectChats := make(map[string][]string)
 	// iterate over all userID -> roomIDs
-	var found bool
+	var foundOld, changed bool
 	directChats.ForEach(func(userID, roomIDs gjson.Result) bool {
-		for _, roomID := range roomIDs.Array() {
+		userRoomIDs := roomIDs.Array()
+		alreadyHasReplacement := false
+		for _, roomID := range userRoomIDs {
+			if roomID.Str == newRoomID {
+				alreadyHasReplacement = true
+				break
+			}
+		}
+		addedReplacement := false
+		for _, roomID := range userRoomIDs {
 			newDirectChats[userID.Str] = append(newDirectChats[userID.Str], roomID.Str)
 			// add the new roomID to m.direct
 			if roomID.Str == oldRoomID {
-				found = true
-				newDirectChats[userID.Str] = append(newDirectChats[userID.Str], newRoomID)
+				foundOld = true
+				if !alreadyHasReplacement && !addedReplacement {
+					newDirectChats[userID.Str] = append(newDirectChats[userID.Str], newRoomID)
+					addedReplacement = true
+					changed = true
+				}
 			}
 		}
 		return true
 	})
 
 	// Only hit the database if we found the old room as a DM for this user
-	if found {
+	if foundOld && changed {
 		var data []byte
 		data, err = json.Marshal(newDirectChats)
 		if err != nil {
@@ -452,6 +518,10 @@ func (s *OutputRoomEventConsumer) updateMDirect(ctx context.Context, oldRoomID, 
 		if err = s.db.SaveAccountData(ctx, localpart, serverName, "", "m.direct", data); err != nil {
 			return false, fmt.Errorf("failed to update m.direct state: %w", err)
 		}
+	}
+	// Publish even when the replacement already exists. A previous delivery
+	// may have saved it successfully but failed before publishing the update.
+	if foundOld {
 		return true, nil
 	}
 
@@ -473,6 +543,12 @@ func (s *OutputRoomEventConsumer) copyTags(ctx context.Context, oldRoomID, newRo
 }
 
 func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64) (retErr error) {
+	return s.processMessageWithTopologyDepth(ctx, event, streamPos, 0, false)
+}
+
+func (s *OutputRoomEventConsumer) processMessageWithTopologyDepth(
+	ctx context.Context, event *rstypes.HeaderedEvent, streamPos uint64, topologyDepth int64, hasTopologyDepth bool,
+) (retErr error) {
 	members, roomSize, err := s.localRoomMembers(ctx, event.RoomID().String())
 	if err != nil {
 		return fmt.Errorf("s.localRoomMembers: %w", err)
@@ -526,7 +602,12 @@ func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rst
 		oldRoomID := event.RoomID().String()
 		newRoomID := gjson.GetBytes(event.Content(), "replacement_room").Str
 		if err = s.handleRoomUpgrade(ctx, oldRoomID, newRoomID, members, roomSize); err != nil {
-			// while inconvenient, this shouldn't stop us from sending push notifications
+			// Retry a failed publication before storing any notifications, which
+			// redelivery would otherwise duplicate.
+			if errors.Is(err, errRetryUpgradePublish) {
+				return err
+			}
+			// Other failures shouldn't stop us from sending push notifications.
 			log.WithError(err).Errorf("UserAPI: failed to handle room upgrade for users")
 		}
 	}
@@ -535,6 +616,18 @@ func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rst
 	roomName, err := s.roomName(ctx, event)
 	if err != nil {
 		return fmt.Errorf("s.roomName: %w", err)
+	}
+	threadID, threadErr := receipts.EventThreadID(ctx, s.rsAPI, event)
+	var roomDepth int64
+	if threadErr == nil {
+		if hasTopologyDepth {
+			roomDepth = topologyDepth
+		} else {
+			roomDepth, err = s.notificationRoomDepth(ctx, event)
+			if err != nil {
+				return fmt.Errorf("%w: %w", errRetryNotificationDepth, err)
+			}
+		}
 	}
 
 	log.WithFields(log.Fields{
@@ -565,9 +658,9 @@ func (s *OutputRoomEventConsumer) processMessage(ctx context.Context, event *rst
 	}
 
 	var users []string
-	threadID, err := receipts.EventThreadID(ctx, s.rsAPI, event)
-	if err == nil {
-		users, err = s.db.StoreNotificationEvent(ctx, event.RoomID().String(), event.EventID(), threadID, streamPos)
+	err = threadErr
+	if threadErr == nil {
+		users, err = s.db.StoreNotificationEvent(ctx, event.RoomID().String(), event.EventID(), threadID, streamPos, roomDepth, int64(event.OriginServerTS()))
 	}
 	// Counts are published once the event's thread is recorded, so that a
 	// new notification is counted in its thread rather than the main timeline.
@@ -671,6 +764,271 @@ func (s *OutputRoomEventConsumer) localRoomMembers(ctx context.Context, roomID s
 
 	return members, totalCount, nil
 }
+
+func (s *OutputRoomEventConsumer) notificationRoomDepth(ctx context.Context, event *rstypes.HeaderedEvent) (int64, error) {
+	roomID := event.RoomID().String()
+	prevIDs := event.PrevEventIDs()
+	// Missing ancestry falls back to the deepest branch that can be resolved.
+	// That positive position is persisted with the notification and is not
+	// corrected if the missing event arrives later. A retry resumes the saved
+	// walk without rechecking that predecessor, so even a brief gap can leave a
+	// low position; propagating late-parent corrections into notification order
+	// and read status needs separate work.
+
+	// A previously completed attempt is authoritative and avoids re-walking
+	// this event's ancestry when JetStream redelivers the room event.
+	known, err := s.db.NotificationEventDepths(ctx, roomID, []string{event.EventID()})
+	if err != nil {
+		return 0, fmt.Errorf("query effective notification event depth: %w", err)
+	}
+	if eventDepth, ok := known[event.EventID()]; ok {
+		if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+			return 0, fmt.Errorf("delete completed notification depth walk progress: %w", err)
+		}
+		return eventDepth, nil
+	}
+
+	state := notificationDepthWalk{Stack: []notificationDepthFrame{{
+		EventID: event.EventID(), EventDepth: event.Depth(), PrevIDs: prevIDs, MaxPrev: -1,
+	}}}
+	progress, err := s.db.NotificationDepthWalkProgress(ctx, roomID, event.EventID())
+	if err != nil {
+		return 0, fmt.Errorf("load notification depth walk progress: %w", err)
+	}
+	if len(progress) > 0 {
+		validProgress := json.Unmarshal(progress, &state) == nil && len(state.Stack) > 0 && state.Stack[0].EventID == event.EventID()
+		if validProgress {
+			validProgress = state.Stack[0].EventDepth == event.Depth() && slices.Equal(state.Stack[0].PrevIDs, prevIDs)
+			seen := make(map[string]struct{}, len(state.Stack))
+			for _, frame := range state.Stack {
+				if frame.EventID == "" || frame.Next < 0 || frame.Next > len(frame.PrevIDs) || frame.MaxPrev < -1 {
+					validProgress = false
+					break
+				}
+				if _, duplicate := seen[frame.EventID]; duplicate {
+					validProgress = false
+					break
+				}
+				seen[frame.EventID] = struct{}{}
+			}
+			for eventID, partialDepth := range state.Partial {
+				if eventID == "" || partialDepth < 0 {
+					validProgress = false
+					break
+				}
+			}
+		}
+		if !validProgress {
+			if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+				return 0, fmt.Errorf("discard invalid notification depth walk progress: %w", err)
+			}
+			state = notificationDepthWalk{Stack: []notificationDepthFrame{{
+				EventID: event.EventID(), EventDepth: event.Depth(), PrevIDs: prevIDs, MaxPrev: -1,
+			}}}
+		}
+	}
+
+	resolved := make(map[string]notificationDepthResult, len(state.Partial))
+	for eventID, partialDepth := range state.Partial {
+		resolved[eventID] = notificationDepthResult{Depth: partialDepth, Incomplete: true}
+	}
+	checkpoints := make(map[string]int64)
+	work := 0
+	active := make(map[string]struct{}, len(state.Stack))
+	for _, frame := range state.Stack {
+		active[frame.EventID] = struct{}{}
+	}
+	popFrame := func() {
+		last := len(state.Stack) - 1
+		delete(active, state.Stack[last].EventID)
+		state.Stack = state.Stack[:last]
+	}
+	storeCheckpoints := func() error {
+		if len(checkpoints) == 0 {
+			return nil
+		}
+		if err := s.db.StoreNotificationDepthCheckpoints(ctx, roomID, checkpoints); err != nil {
+			return err
+		}
+		clear(checkpoints)
+		return nil
+	}
+	persistProgress := func() error {
+		if err := storeCheckpoints(); err != nil {
+			return fmt.Errorf("store notification depth checkpoints: %w", err)
+		}
+		encoded, err := json.Marshal(state)
+		if err != nil {
+			return fmt.Errorf("encode notification depth walk progress: %w", err)
+		}
+		if err := s.db.StoreNotificationDepthWalkProgress(ctx, roomID, event.EventID(), encoded); err != nil {
+			return fmt.Errorf("store notification depth walk progress: %w", err)
+		}
+		return nil
+	}
+
+	for len(state.Stack) > 0 {
+		frame := &state.Stack[len(state.Stack)-1]
+		if frame.EventID != event.EventID() {
+			if _, ok := resolved[frame.EventID]; ok {
+				if work >= maxNotificationDepthWork {
+					if err := persistProgress(); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+				}
+				work++
+				popFrame()
+				continue
+			}
+			cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{frame.EventID})
+			if err != nil {
+				return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
+			}
+			if d, ok := cachedDepths[frame.EventID]; ok {
+				resolved[frame.EventID] = notificationDepthResult{Depth: d}
+				if work >= maxNotificationDepthWork {
+					if err := persistProgress(); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+				}
+				work++
+				popFrame()
+				continue
+			}
+		}
+
+		if frame.Next >= len(frame.PrevIDs) {
+			if work >= maxNotificationDepthWork {
+				if err := persistProgress(); err != nil {
+					return 0, err
+				}
+				return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+			}
+			work++
+			effectiveDepth := depth.LiftAbovePrevEvents(frame.EventDepth, frame.MaxPrev)
+			result := notificationDepthResult{Depth: effectiveDepth, Incomplete: frame.Incomplete}
+			resolved[frame.EventID] = result
+			if frame.EventID != event.EventID() {
+				if !frame.Incomplete {
+					checkpoints[frame.EventID] = effectiveDepth
+				} else {
+					// Saved with the walk, not as a checkpoint, so that a retry
+					// does not walk shared incomplete history again.
+					if state.Partial == nil {
+						state.Partial = make(map[string]int64)
+					}
+					state.Partial[frame.EventID] = effectiveDepth
+				}
+			}
+			if len(checkpoints) >= maxNotificationDepthCheckpointBatch {
+				if err := storeCheckpoints(); err != nil {
+					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+				}
+			}
+			popFrame()
+			if len(state.Stack) == 0 {
+				if err := storeCheckpoints(); err != nil {
+					return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+				}
+				if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+					return 0, fmt.Errorf("delete completed notification depth walk progress: %w", err)
+				}
+				return result.Depth, nil
+			}
+			continue
+		}
+
+		prevID := frame.PrevIDs[frame.Next]
+		if prevResult, ok := resolved[prevID]; ok {
+			if prevResult.Depth > frame.MaxPrev {
+				frame.MaxPrev = prevResult.Depth
+			}
+			frame.Incomplete = frame.Incomplete || prevResult.Incomplete
+			frame.Next++
+			continue
+		}
+		if work >= maxNotificationDepthWork {
+			if err := persistProgress(); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("notification predecessor lookup exceeded %d events; saved progress for retry", maxNotificationDepthWork)
+		}
+		work++
+		cachedDepths, err := s.db.NotificationEventDepths(ctx, roomID, []string{prevID})
+		if err != nil {
+			return 0, fmt.Errorf("query effective notification predecessor depth: %w", err)
+		}
+		if prevDepth, ok := cachedDepths[prevID]; ok {
+			resolved[prevID] = notificationDepthResult{Depth: prevDepth}
+			if prevDepth > frame.MaxPrev {
+				frame.MaxPrev = prevDepth
+			}
+			frame.Next++
+			continue
+		}
+
+		if _, isActive := active[prevID]; isActive {
+			if err := storeCheckpoints(); err != nil {
+				return 0, fmt.Errorf("store notification depth checkpoints: %w", err)
+			}
+			if err := s.db.DeleteNotificationDepthWalkProgress(ctx, roomID, event.EventID()); err != nil {
+				return 0, fmt.Errorf("delete cyclic notification depth walk progress: %w", err)
+			}
+			return 0, fmt.Errorf("cycle in predecessor chain at %s", prevID)
+		}
+		var response rsapi.QueryEventsByIDResponse
+		if err := s.rsAPI.QueryEventsByID(ctx, &rsapi.QueryEventsByIDRequest{RoomID: roomID, EventIDs: []string{prevID}}, &response); err != nil {
+			return 0, fmt.Errorf("query notification event predecessor %s: %w", prevID, err)
+		}
+		var predecessor *rstypes.HeaderedEvent
+		for _, candidate := range response.Events {
+			if candidate.EventID() == prevID {
+				predecessor = candidate
+				break
+			}
+		}
+		if predecessor == nil {
+			// Keep walking the other branches: one unavailable predecessor must
+			// not hide a deeper, resolvable branch. Persist the incomplete bit
+			// with the frame so its fallback is never stored as a checkpoint.
+			frame.Incomplete = true
+			frame.Next++
+			continue
+		}
+		active[predecessor.EventID()] = struct{}{}
+		state.Stack = append(state.Stack, notificationDepthFrame{
+			EventID: predecessor.EventID(), EventDepth: predecessor.Depth(), PrevIDs: predecessor.PrevEventIDs(), MaxPrev: -1,
+		})
+	}
+	return 0, fmt.Errorf("notification depth walk ended without a result")
+}
+
+type notificationDepthWalk struct {
+	Stack []notificationDepthFrame `json:"stack"`
+	// Partial holds finished depths which were affected by missing ancestry.
+	Partial map[string]int64 `json:"partial,omitempty"`
+}
+
+type notificationDepthFrame struct {
+	EventID    string   `json:"event_id"`
+	EventDepth int64    `json:"event_depth"`
+	PrevIDs    []string `json:"prev_ids"`
+	Next       int      `json:"next"`
+	MaxPrev    int64    `json:"max_prev"`
+	Incomplete bool     `json:"incomplete,omitempty"`
+}
+
+type notificationDepthResult struct {
+	Depth      int64
+	Incomplete bool
+}
+
+const (
+	maxNotificationDepthWork            = 4096
+	maxNotificationDepthCheckpointBatch = 128
+)
 
 // roomName returns the name in the event (if type==m.room.name), or
 // looks it up in roomserver. If there is no name,

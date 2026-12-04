@@ -449,6 +449,10 @@ func (d *InMemoryFederationDatabase) GetAllJoinedHosts(ctx context.Context) ([]s
 	return nil, nil
 }
 
+func (d *InMemoryFederationDatabase) GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error) {
+	return nil, nil
+}
+
 func (d *InMemoryFederationDatabase) GetJoinedHostsForRooms(ctx context.Context, roomIDs []string, excludeSelf, excludeBlacklisted bool) ([]spec.ServerName, error) {
 	return nil, nil
 }
@@ -503,6 +507,10 @@ func (d *InMemoryFederationDatabase) GetNotaryKeys(ctx context.Context, serverNa
 
 func (d *InMemoryFederationDatabase) GetNotaryKeysIncludingExpired(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error) {
 	return nil, nil
+}
+
+func (d *InMemoryFederationDatabase) GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string) ([]gomatrixserverlib.ServerKeys, string, error) {
+	return nil, "", nil
 }
 
 func (d *InMemoryFederationDatabase) DeleteExpiredEDUs(ctx context.Context) error {

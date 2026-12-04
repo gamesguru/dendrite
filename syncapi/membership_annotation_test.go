@@ -61,7 +61,7 @@ func TestUnsignedMembership(t *testing.T) {
 		whileJoined := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "while joined"})
 		require.NoError(t, rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, room.Events(), "test", "test", "test", nil, false))
 
-		syncUntil(t, routers, bobDev.AccessToken, false, func(syncBody string) bool {
+		syncUntil(t.Context(), t, routers, bobDev.AccessToken, false, func(syncBody string) bool {
 			return gjson.Get(syncBody, fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, whileJoined.EventID())).Exists()
 		})
 
@@ -83,7 +83,7 @@ func TestUnsignedMembership(t *testing.T) {
 		bobLeave := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Leave}, test.WithStateKey(bob.ID))
 		afterLeave := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "after leave"})
 		require.NoError(t, rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, []*rstypes.HeaderedEvent{bobLeave, afterLeave}, "test", "test", "test", nil, false))
-		syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+		syncUntil(t.Context(), t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
 			return gjson.Get(syncBody, fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, afterLeave.EventID())).Exists()
 		})
 

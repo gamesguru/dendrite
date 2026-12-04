@@ -80,6 +80,14 @@ type FederationAPI struct {
 	// library (the "rezzy" build tag on Linux with cgo).
 	MSC4521Enabled bool `yaml:"msc4521_enabled"`
 
+	// MSC4521CatchUpInterval is how often a catch-up sweep queues federated
+	// rooms for outbound reconciliation, to find what was missed while a server
+	// could not be reached. Each sweep queues at most 1024 rooms, continuing in
+	// room ID order from the previous one, so with more rooms than that each
+	// room waits several intervals. Rooms with local activity are reconciled
+	// sooner. Unset means DefaultMSC4521CatchUpInterval.
+	MSC4521CatchUpInterval time.Duration `yaml:"msc4521_catch_up_interval"`
+
 	preferDirectFetchSet bool
 
 	// Deny/Allow lists used for restricting request scopes.
@@ -102,6 +110,10 @@ func (c *FederationAPI) UnmarshalYAML(unmarshal func(any) error) error {
 	_, c.preferDirectFetchSet = keys["prefer_direct_fetch"]
 	return nil
 }
+
+// DefaultMSC4521CatchUpInterval is used when msc4521_catch_up_interval is
+// unset.
+const DefaultMSC4521CatchUpInterval = 10 * time.Minute
 
 // DefaultServerKeyFetchBackoff is used when server_key_fetch_backoff is unset.
 const DefaultServerKeyFetchBackoff = 2 * time.Second

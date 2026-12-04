@@ -179,16 +179,16 @@ func TestDelayedEventsTable(t *testing.T) {
 
 		// A change to alice's member state by alice cancels bob's delayed
 		// event for it, but not her own.
-		require.NoError(t, tab.CancelDelayedStateEvents(ctx, nil, roomID, "org.matrix.msc3401.call.member", member, "alice", "localhost", 6300))
+		require.NoError(t, tab.CancelDelayedStateEvents(ctx, nil, roomID, "org.matrix.msc3401.call.member", member, "alice", "localhost", 6300, 6350))
 		got, err = tab.SelectDelayedEvent(ctx, nil, "bob-state")
 		require.NoError(t, err)
 		assert.Equal(t, api.DelayedEventFinalized, got.Status)
-		assert.Equal(t, spec.Timestamp(6300), got.FinalizedTS)
+		assert.Equal(t, spec.Timestamp(6350), got.FinalizedTS)
 		got, err = tab.SelectDelayedEvent(ctx, nil, "alice-state")
 		require.NoError(t, err)
 		assert.Equal(t, api.DelayedEventScheduled, got.Status)
 		// A remote sender cancels every local user's.
-		require.NoError(t, tab.CancelDelayedStateEvents(ctx, nil, roomID, "org.matrix.msc3401.call.member", member, "", "", 6400))
+		require.NoError(t, tab.CancelDelayedStateEvents(ctx, nil, roomID, "org.matrix.msc3401.call.member", member, "", "", 6400, 6400))
 		got, err = tab.SelectDelayedEvent(ctx, nil, "alice-state")
 		require.NoError(t, err)
 		assert.Equal(t, api.DelayedEventFinalized, got.Status)

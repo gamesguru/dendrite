@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -13,6 +14,10 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/types"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
 )
+
+// ErrUnknownHistoricalCursor is returned when a historical notary cursor does
+// not name a retained payload for the server.
+var ErrUnknownHistoricalCursor = errors.New("unknown historical notary cursor")
 
 // FederationInternalAPI is used to query information from the federation sender.
 type FederationInternalAPI interface {
@@ -134,9 +139,16 @@ func (e FederationClientError) Unwrap() error {
 	return e.Cause
 }
 
+// DefaultNotaryHistoricalLimit is the default and maximum number of payloads
+// a historical notary response returns in one page.
+const DefaultNotaryHistoricalLimit = 50
+
 type QueryServerKeysRequest struct {
-	ServerName      spec.ServerName
-	KeyIDToCriteria map[gomatrixserverlib.KeyID]gomatrixserverlib.PublicKeyNotaryQueryCriteria
+	ServerName        spec.ServerName
+	KeyIDToCriteria   map[gomatrixserverlib.KeyID]gomatrixserverlib.PublicKeyNotaryQueryCriteria
+	IncludeHistorical bool
+	HistoricalLimit   int
+	HistoricalFrom    string
 }
 
 func (q *QueryServerKeysRequest) KeyIDs() []gomatrixserverlib.KeyID {
@@ -150,7 +162,8 @@ func (q *QueryServerKeysRequest) KeyIDs() []gomatrixserverlib.KeyID {
 }
 
 type QueryServerKeysResponse struct {
-	ServerKeys []gomatrixserverlib.ServerKeys
+	ServerKeys         []gomatrixserverlib.ServerKeys
+	NextHistoricalFrom string
 }
 
 type QueryPublicKeysRequest struct {

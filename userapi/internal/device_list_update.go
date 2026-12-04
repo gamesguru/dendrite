@@ -46,6 +46,8 @@ var deviceListUpdateCount = prometheus.NewCounterVec(
 
 const requestTimeout = time.Second * 30
 
+var errDeviceListFetchSuperseded = errors.New("device list fetch was superseded by a newer update")
+
 func init() { //nolint:gochecknoinits
 	prometheus.MustRegister(
 		deviceListUpdateCount,
@@ -87,6 +89,13 @@ type DeviceListUpdater struct {
 	// TODO: Put in an LRU cache to bound growth
 	userIDToMutex map[string]*sync.Mutex
 	mu            *sync.Mutex // protects UserIDToMutex
+	// updateGeneration counts the updates and invalidations seen for each user. A
+	// full device-list fetch may only replace keys and mark the list fresh if the
+	// count is unchanged since it began. The map is shared by all users, so every
+	// access goes through generationMu; the per-user mutex is what orders a bump
+	// against the fetch's check-and-store for that one user.
+	generationMu     sync.Mutex
+	updateGeneration map[string]uint64
 
 	db          DeviceListUpdaterDatabase
 	api         DeviceListUpdaterAPI
@@ -99,7 +108,12 @@ type DeviceListUpdater struct {
 	// block on or timeout via a select.
 	userIDToChan   map[string]chan bool
 	userIDToChanMu *sync.Mutex
-	rsAPI          rsapi.KeyserverRoomserverAPI
+	// fetching holds the users whose device list is being fetched right now, so
+	// that a refresh requested while a fetch is in flight joins that fetch instead
+	// of asking the remote server a second time for the same answer.
+	fetchingMu sync.Mutex
+	fetching   map[string]struct{}
+	rsAPI      rsapi.KeyserverRoomserverAPI
 
 	isBlacklistedOrBackingOffFn func(s spec.ServerName) (*statistics.ServerStatistics, error)
 
@@ -190,6 +204,7 @@ func NewDeviceListUpdater(
 		process:                     process,
 		userIDToMutex:               make(map[string]*sync.Mutex),
 		mu:                          &sync.Mutex{},
+		updateGeneration:            make(map[string]uint64),
 		pendingUsers:                make(map[string]struct{}),
 		pendingLocalLists:           make(map[string]map[string]uint64),
 		db:                          db,
@@ -200,6 +215,7 @@ func NewDeviceListUpdater(
 		workerChans:                 make([]chan spec.ServerName, numWorkers),
 		userIDToChan:                make(map[string]chan bool),
 		userIDToChanMu:              &sync.Mutex{},
+		fetching:                    make(map[string]struct{}),
 		rsAPI:                       rsAPI,
 		isBlacklistedOrBackingOffFn: isBlacklistedOrBackingOffFn,
 	}
@@ -260,15 +276,44 @@ func (u *DeviceListUpdater) mutex(userID string) *sync.Mutex {
 	return u.userIDToMutex[userID]
 }
 
+// bumpUpdateGenerationLocked invalidates any full device-list fetch that began
+// before the current update. The caller must hold the user's mutex.
+func (u *DeviceListUpdater) bumpUpdateGenerationLocked(userID string) {
+	u.generationMu.Lock()
+	defer u.generationMu.Unlock()
+	if u.updateGeneration == nil {
+		u.updateGeneration = make(map[string]uint64)
+	}
+	u.updateGeneration[userID]++
+}
+
 // ManualUpdate invalidates the device list for the given user and fetches the latest and tracks it.
 // Blocks until the device list is synced or the timeout is reached.
 func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
+	// A refresh request carries no newer device information, so it does not
+	// supersede a fetch that is already in flight. Discarding that fetch would
+	// start a second one (and, in QueryKeys, a direct /keys/query) for the same
+	// answer. Callers which do know of a newer change use InvalidateAndUpdate.
+	return u.markStaleAndNotify(ctx, userID, false)
+}
+
+// InvalidateAndUpdate is ManualUpdate for a caller which has learnt that the
+// user's devices changed, such as by seeing an unknown device. A fetch already
+// in flight may predate that change, so its result is discarded.
+func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
+	return u.markStaleAndNotify(ctx, userID, true)
+}
+
+func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
 	mu := u.mutex(userID)
 	mu.Lock()
+	if supersede {
+		u.bumpUpdateGenerationLocked(userID)
+	}
 	err := u.db.MarkDeviceListStale(ctx, userID, true)
 	mu.Unlock()
 	if err != nil {
-		return fmt.Errorf("ManualUpdate: failed to mark device list for %s as stale: %w", userID, err)
+		return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
 	}
 	u.notifyWorkers(userID)
 	return nil
@@ -283,17 +328,29 @@ func (u *DeviceListUpdater) Update(ctx context.Context, event gomatrixserverlib.
 	}
 	if isDeviceListStale {
 		// poke workers to handle stale device lists
+		notifyStart := time.Now()
 		u.notifyWorkers(event.UserID)
+		util.GetLogger(ctx).WithFields(logrus.Fields{
+			"user_id":   event.UserID,
+			"device_id": event.DeviceID,
+			"notify_ms": time.Since(notifyStart).Milliseconds(),
+		}).Trace("DeviceListUpdater notified workers")
 	}
 	return nil
 }
 
 func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.DeviceListUpdateEvent) (bool, error) {
+	receivedAt := time.Now()
+	mutexLookupStart := time.Now()
 	mu := u.mutex(event.UserID)
+	mutexLookedUpAt := time.Now()
 	mu.Lock()
+	lockedAt := time.Now()
 	defer mu.Unlock()
+	u.bumpUpdateGenerationLocked(event.UserID)
 	// check if we have the prev IDs
 	exists, err := u.db.PrevIDsExists(ctx, event.UserID, event.PrevID)
+	checkedAt := time.Now()
 	if err != nil {
 		return false, fmt.Errorf("failed to check prev IDs exist for %s (%s): %w", event.UserID, event.DeviceID, err)
 	}
@@ -301,7 +358,7 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 	if len(event.PrevID) == 0 {
 		exists = false
 	}
-	util.GetLogger(ctx).WithFields(logrus.Fields{
+	logger := util.GetLogger(ctx).WithFields(logrus.Fields{
 		"prev_ids_exist": exists,
 		"user_id":        event.UserID,
 		"device_id":      event.DeviceID,
@@ -309,12 +366,24 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 		"prev_ids":       event.PrevID,
 		"display_name":   event.DeviceDisplayName,
 		"deleted":        event.Deleted,
-	}).Trace("DeviceListUpdater.Update")
+		// Timings tell apart an update held up in Dendrite from one whose change
+		// notification reached /sync before the update itself was applied.
+		"mutex_lookup_ms": mutexLookedUpAt.Sub(mutexLookupStart).Milliseconds(),
+		"lock_wait_ms":    lockedAt.Sub(mutexLookedUpAt).Milliseconds(),
+		"prev_ids_ms":     checkedAt.Sub(lockedAt).Milliseconds(),
+	})
+	logger.Trace("DeviceListUpdater.Update")
 
 	// While a room has partial state we cannot tell who shares a room with the
 	// user, so do not ask their server for the device list: hold the update until
 	// the resync finishes, as Synapse does.
-	if !exists && !event.Deleted && u.deferWhilePartialState(ctx, event.UserID) {
+	partialStateStart := time.Now()
+	deferred := !exists && !event.Deleted && u.deferWhilePartialState(ctx, event.UserID)
+	if deferred {
+		logger.WithFields(logrus.Fields{
+			"partial_state_ms": time.Since(partialStateStart).Milliseconds(),
+			"total_ms":         time.Since(receivedAt).Milliseconds(),
+		}).Trace("DeviceListUpdater held update while a room has partial state")
 		return false, nil
 	}
 
@@ -362,16 +431,26 @@ func (u *DeviceListUpdater) update(ctx context.Context, event gomatrixserverlib.
 			return false, fmt.Errorf("failed to store remote device keys for %s (%s): %w", event.UserID, event.DeviceID, err)
 		}
 
+		emitStart := time.Now()
 		if err = emitDeviceKeyChanges(u.producer, existingKeys, keys, false); err != nil {
 			return false, fmt.Errorf("failed to produce device key changes for %s (%s): %w", event.UserID, event.DeviceID, err)
 		}
+		logger.WithFields(logrus.Fields{
+			"emit_ms":  time.Since(emitStart).Milliseconds(),
+			"total_ms": time.Since(receivedAt).Milliseconds(),
+		}).Trace("DeviceListUpdater applied update and announced key change")
 		return false, nil
 	}
 
+	markStaleStart := time.Now()
 	err = u.db.MarkDeviceListStale(ctx, event.UserID, true)
 	if err != nil {
 		return false, fmt.Errorf("failed to mark device list for %s as stale: %w", event.UserID, err)
 	}
+	logger.WithFields(logrus.Fields{
+		"mark_stale_ms": time.Since(markStaleStart).Milliseconds(),
+		"total_ms":      time.Since(receivedAt).Milliseconds(),
+	}).Trace("DeviceListUpdater marked device list stale")
 
 	return true, nil
 }
@@ -538,7 +617,12 @@ func (u *DeviceListUpdater) HandleRoomUnPartialStated(ctx context.Context, roomI
 	u.pendingMu.Unlock()
 
 	for _, userID := range changed {
-		if err := u.db.MarkDeviceListStale(ctx, userID, true); err != nil {
+		mu := u.mutex(userID)
+		mu.Lock()
+		u.bumpUpdateGenerationLocked(userID)
+		err := u.db.MarkDeviceListStale(ctx, userID, true)
+		mu.Unlock()
+		if err != nil {
 			return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
 		}
 		if err := u.producer.ProduceKeyChanges([]api.DeviceMessage{{
@@ -641,22 +725,31 @@ func (u *DeviceListUpdater) notifyWorkers(userID string) {
 	index := int(int64(hash.Sum32()) % int64(len(u.workerChans)))
 
 	ch := u.assignChannel(userID)
+	logger := logrus.WithFields(logrus.Fields{
+		"user_id": userID,
+		"worker":  index,
+	})
 	// Since workerChans are buffered, we only increment here and let the worker
 	// decrement it once it is done processing.
 	deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)}).Inc()
+	enqueuedAt := time.Now()
 	select {
 	case u.workerChans[index] <- remoteServer:
 	case <-u.process.Context().Done():
 		u.clearChannel(userID)
 		return
 	}
+	logger.WithField("enqueue_ms", time.Since(enqueuedAt).Milliseconds()).Trace("Queued device list worker")
+	waitStart := time.Now()
 	select {
 	case <-ch:
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Trace("Device list worker finished")
 	case <-u.process.Context().Done():
 		return
 	case <-time.After(10 * time.Second):
 		// we don't return an error in this case as it's not a failure condition.
 		// we mainly block for the benefit of sytest anyway
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Debug("Timed out waiting for device list worker")
 	}
 }
 
@@ -789,6 +882,12 @@ func (u *DeviceListUpdater) processServer(serverName spec.ServerName) (time.Dura
 	for _, userID := range userIDs {
 		userWait, err := u.processServerUser(ctx, serverName, userID)
 		if err != nil {
+			if errors.Is(err, errDeviceListFetchSuperseded) {
+				// The newer update already left this user's list stale. Retry
+				// promptly, but keep processing other users on this server.
+				waitTime = 0
+				continue
+			}
 			if userWait > waitTime {
 				waitTime = userWait
 			}
@@ -812,15 +911,24 @@ func (u *DeviceListUpdater) processServer(serverName spec.ServerName) (time.Dura
 func (u *DeviceListUpdater) processServerUser(ctx context.Context, serverName spec.ServerName, userID string) (time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
+	if !u.beginFetch(userID) {
+		// Another fetch for this user is already in flight. It will store the
+		// answer, mark the list fresh and clear the user's channel, so a second
+		// request would only duplicate it.
+		return defaultWaitTime, nil
+	}
 
 	// If we are processing more than one user per server, this unblocks further calls to Update
 	// immediately instead of just after **all** users have been processed.
 	defer u.clearChannel(userID)
+	defer u.endFetch(userID)
+	updateGeneration := u.currentUpdateGeneration(userID)
 
 	logger := util.GetLogger(ctx).WithFields(logrus.Fields{
 		"server_name": serverName,
 		"user_id":     userID,
 	})
+	fetchStart := time.Now()
 	res, err := u.fedClient.GetUserDevices(ctx, u.thisServer, serverName, userID)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -865,6 +973,15 @@ func (u *DeviceListUpdater) processServerUser(ctx context.Context, serverName sp
 		logger.WithError(err).Debugf("User ID %q in device list update response doesn't match expected %q", res.UserID, userID)
 		return defaultWaitTime, nil
 	}
+	logger.WithField("fetch_ms", time.Since(fetchStart).Milliseconds()).Trace("Fetched remote device list")
+	userMu := u.mutex(userID)
+	userMu.Lock()
+	defer userMu.Unlock()
+	if u.generation(userID) != updateGeneration {
+		logger.Debug("Discarded device list fetch superseded by a newer update")
+		return defaultWaitTime, errDeviceListFetchSuperseded
+	}
+
 	if res.MasterKey != nil || res.SelfSigningKey != nil {
 		uploadReq := &api.PerformUploadDeviceKeysRequest{
 			UserID: userID,
@@ -893,6 +1010,42 @@ func (u *DeviceListUpdater) processServerUser(ctx context.Context, serverName sp
 	return defaultWaitTime, nil
 }
 
+// beginFetch records that this user's device list is being fetched and reports
+// whether the caller is the fetch that owns it. It must be called once the fetch
+// is finished.
+func (u *DeviceListUpdater) beginFetch(userID string) bool {
+	u.fetchingMu.Lock()
+	defer u.fetchingMu.Unlock()
+	if _, ok := u.fetching[userID]; ok {
+		return false
+	}
+	u.fetching[userID] = struct{}{}
+	return true
+}
+
+func (u *DeviceListUpdater) endFetch(userID string) {
+	u.fetchingMu.Lock()
+	delete(u.fetching, userID)
+	u.fetchingMu.Unlock()
+}
+
+func (u *DeviceListUpdater) currentUpdateGeneration(userID string) uint64 {
+	mu := u.mutex(userID)
+	mu.Lock()
+	defer mu.Unlock()
+	return u.generation(userID)
+}
+
+// generation returns the user's update count. Callers also hold the user's
+// mutex when the value must stay valid across a check-and-store.
+func (u *DeviceListUpdater) generation(userID string) uint64 {
+	u.generationMu.Lock()
+	defer u.generationMu.Unlock()
+	return u.updateGeneration[userID]
+}
+
+// updateDeviceList stores a fetched list. The caller must hold the user's mutex
+// and verify the fetch generation before calling this method.
 func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error {
 	ctx := u.process.Context() // Persistence outlives individual requests, but not ownership.
 	keys := make([]api.DeviceMessage, len(res.Devices))
@@ -929,6 +1082,11 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
 	}
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"user_id":      res.UserID,
+		"device_count": len(keys),
+		"stream_id":    res.StreamID,
+	}).Trace("DeviceListUpdater announced fresh device list")
 	return nil
 }
 

@@ -23,6 +23,7 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/storage"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
+	"codefloe.com/pat-s/zendrite/internal/reconciliation"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	roomserverAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -46,13 +47,15 @@ func AddPublicRoutes(
 ) {
 	cfg := &zendriteConfig.FederationAPI
 	mscCfg := &zendriteConfig.MSCs
-	js, _ := natsInstance.Prepare(processContext, &cfg.Matrix.JetStream)
+	js, natsClient := natsInstance.Prepare(processContext, &cfg.Matrix.JetStream)
 	producer := &producers.SyncAPIProducer{
 		JetStream:              js,
+		NATS:                   natsClient,
 		TopicReceiptEvent:      cfg.Matrix.JetStream.Prefixed(jetstream.OutputReceiptEvent),
 		TopicSendToDeviceEvent: cfg.Matrix.JetStream.Prefixed(jetstream.OutputSendToDeviceEvent),
 		TopicTypingEvent:       cfg.Matrix.JetStream.Prefixed(jetstream.OutputTypingEvent),
 		TopicPresenceEvent:     cfg.Matrix.JetStream.Prefixed(jetstream.OutputPresenceEvent),
+		TopicEventVisibility:   cfg.Matrix.JetStream.Prefixed(jetstream.RequestEventVisibility),
 		TopicDeviceListUpdate:  cfg.Matrix.JetStream.Prefixed(jetstream.InputDeviceListUpdate),
 		TopicSigningKeyUpdate:  cfg.Matrix.JetStream.Prefixed(jetstream.InputSigningKeyUpdate),
 		Config:                 cfg,
@@ -156,6 +159,12 @@ func NewUnstartedInternalAPI(
 			processContext, cfg, js, nats, queues,
 			federationDB, rsAPI, fedAPI.DeviceLister(),
 		)
+		if cfg.MSC4521Enabled && reconciliation.Enabled && !cfg.Matrix.DisableFederation {
+			reconciler := internal.NewMSC4521Reconciler(processContext, zendriteCfg, federationDB, rsAPI, federation)
+			fedAPI.SetMSC4521Reconciler(reconciler)
+			reconciler.Start()
+			rsConsumer.SetRoomObserver(fedAPI.ObserveRoom)
+		}
 		if err := rsConsumer.Start(); err != nil {
 			logrus.WithError(err).Panic("failed to start room server consumer")
 		}

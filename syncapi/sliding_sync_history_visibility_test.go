@@ -77,7 +77,7 @@ func testSlidingSyncHistoryVisibility(t *testing.T, dbType test.DBType) {
 			room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
 			joined := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"msgtype": "m.text", "body": "after join"})
 			require.NoError(t, rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, room.Events(), "test", "test", "test", nil, false))
-			syncUntil(t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
+			syncUntil(t.Context(), t, routers, aliceDev.AccessToken, false, func(syncBody string) bool {
 				path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, gjson.Escape(room.ID), joined.EventID())
 				return gjson.Get(syncBody, path).Exists()
 			})

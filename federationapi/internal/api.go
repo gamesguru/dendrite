@@ -46,6 +46,21 @@ type FederationInternalAPI struct {
 
 	serverKeyFetchBackoffMu sync.Mutex
 	serverKeyFetchBackoff   map[spec.ServerName]time.Time
+
+	reconciler *MSC4521Reconciler
+}
+
+// SetMSC4521Reconciler installs the outbound reconciliation worker.
+func (a *FederationInternalAPI) SetMSC4521Reconciler(reconciler *MSC4521Reconciler) {
+	a.reconciler = reconciler
+}
+
+// ObserveRoom records a room seen by the federation consumer so the outbound
+// MSC4521 worker can reconcile it. It is a no-op when reconciliation is off.
+func (a *FederationInternalAPI) ObserveRoom(roomID string) {
+	if a != nil && a.reconciler != nil {
+		a.reconciler.ObserveRoom(roomID)
+	}
 }
 
 func NewFederationInternalAPI(

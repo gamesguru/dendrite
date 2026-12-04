@@ -3,10 +3,12 @@ package sync
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
@@ -14,14 +16,16 @@ import (
 )
 
 type dummyPublisher struct {
-	lock  sync.Mutex
-	count int
+	lock      sync.Mutex
+	count     int
+	published []types.Presence
 }
 
 func (d *dummyPublisher) SendPresence(userID string, presence types.Presence, statusMsg *string) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	d.count++
+	d.published = append(d.published, presence)
 	return nil
 }
 
@@ -145,4 +149,91 @@ func TestRequestPool_updatePresence(t *testing.T) {
 			time.Sleep(tt.args.sleep)
 		})
 	}
+}
+
+// blockingPublisher holds its first publish until released and records the
+// order in which publishes complete.
+type blockingPublisher struct {
+	entered, release chan struct{}
+	calls            atomic.Int32
+	mu               sync.Mutex
+	published        []types.Presence
+}
+
+func (p *blockingPublisher) SendPresence(_ string, presence types.Presence, _ *string) error {
+	// Only the first call blocks, so the publisher itself does not queue others.
+	if p.calls.Add(1) == 1 {
+		close(p.entered)
+		<-p.release
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.published = append(p.published, presence)
+	return nil
+}
+
+func TestRequestPool_updatePresenceSlowOlderUpdateDoesNotOverwriteNewer(t *testing.T) {
+	publisher := &blockingPublisher{entered: make(chan struct{}), release: make(chan struct{})}
+	rp := &RequestPool{
+		ctx:      t.Context(),
+		presence: &sync.Map{},
+		producer: publisher,
+		consumer: &dummyConsumer{},
+		cfg:      &config.SyncAPI{Matrix: &config.Global{Presence: config.PresenceOptions{EnableOutbound: true}}},
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rp.updatePresenceExplicit(dummyDB{}, "online", "@ordering:test")
+	}()
+	<-publisher.entered
+	go func() {
+		defer wg.Done()
+		rp.updatePresenceExplicit(dummyDB{}, "unavailable", "@ordering:test")
+	}()
+	// Give the newer update the chance to overtake the blocked one.
+	time.Sleep(50 * time.Millisecond)
+	close(publisher.release)
+	wg.Wait()
+
+	require.Equal(t, []types.Presence{types.PresenceOnline, types.PresenceUnavailable}, publisher.published)
+}
+
+func TestRequestPool_cleanPresenceUsesEffectivePresence(t *testing.T) {
+	publisher := &dummyPublisher{}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	rp := &RequestPool{
+		ctx:      ctx,
+		presence: &sync.Map{},
+		producer: publisher,
+		consumer: &dummyConsumer{},
+		cfg: &config.SyncAPI{Matrix: &config.Global{
+			Presence: config.PresenceOptions{EnableOutbound: true},
+		}},
+	}
+	// The client asked for unavailable, but another device kept the user online.
+	const userID = "@cleanup-effective:test"
+	rp.presence.Store(userID, types.PresenceInternal{
+		UserID:       userID,
+		Presence:     types.PresenceUnavailable,
+		ClientFields: types.PresenceClientResponse{Presence: types.PresenceOnline.String()},
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rp.cleanPresence(dummyDB{}, time.Hour)
+	}()
+	defer func() {
+		cancel(nil)
+		<-done
+	}()
+	require.Eventually(t, func() bool {
+		publisher.lock.Lock()
+		defer publisher.lock.Unlock()
+		return publisher.count == 1
+	}, time.Second, time.Millisecond*10)
+	publisher.lock.Lock()
+	defer publisher.lock.Unlock()
+	require.Equal(t, []types.Presence{types.PresenceUnavailable}, publisher.published)
 }

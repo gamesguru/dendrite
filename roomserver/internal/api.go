@@ -640,20 +640,7 @@ func (r *RoomserverInternalAPI) RoomIDFromNID(ctx context.Context, roomNID types
 // GetPartialStateRoomIDs returns the room IDs of all rooms currently in partial state (MSC3706 faster joins).
 // This is used by sync to filter rooms that may have incomplete state.
 func (r *RoomserverInternalAPI) GetPartialStateRoomIDs(ctx context.Context) ([]string, error) {
-	roomNIDs, err := r.DB.GetAllPartialStateRooms(ctx)
-	if err != nil {
-		return nil, err
-	}
-	roomIDs := make([]string, 0, len(roomNIDs))
-	for _, nid := range roomNIDs {
-		roomID, err := r.DB.RoomIDFromNID(ctx, nid)
-		if err != nil {
-			// Skip rooms we can't look up
-			continue
-		}
-		roomIDs = append(roomIDs, roomID)
-	}
-	return roomIDs, nil
+	return r.DB.GetPartialStateRoomIDs(ctx)
 }
 
 // AwaitRoomFullState blocks until the room has full state, which is at once for a
@@ -669,14 +656,31 @@ func (r *RoomserverInternalAPI) AwaitRoomFullState(ctx context.Context, roomID s
 	})
 }
 
+// AwaitRoomResyncComplete blocks until the roomserver has finished populating
+// its state, without waiting for syncapi's copy to catch up.
+func (r *RoomserverInternalAPI) AwaitRoomResyncComplete(ctx context.Context, roomID string) error {
+	return r.PartialStateTracker.AwaitResyncComplete(ctx, roomID, func(ctx context.Context) (bool, error) {
+		info, err := r.DB.RoomInfo(ctx, roomID)
+		if err != nil || info == nil {
+			return false, err
+		}
+		return r.DB.IsRoomPartialState(ctx, info.RoomNID)
+	})
+}
+
 // NotifyUnPartialStated notifies observers that a room has completed its partial state resync.
 // It emits an output event for downstream components (like syncapi) to take in the
 // resynced state. Callers waiting for full state are released when the sync API
 // acknowledges that event, or after a timeout, so that what they read next is
 // consistent with the resync. Without an event to wait for they are released at once.
-// The hooks run first, so that what they change, such as which device lists are cached,
-// is in place by the time anything waiting is released.
+// Waiters that only read roomserver state (AwaitRoomResyncComplete) are released
+// immediately. For waiters on full state the hooks run first, so that what they
+// change, such as which device lists are cached, is in place by the time they are
+// released.
 func (r *RoomserverInternalAPI) NotifyUnPartialStated(roomID string) {
+	if r.PartialStateTracker != nil {
+		r.PartialStateTracker.NotifyResyncComplete(roomID)
+	}
 	r.runUnPartialStatedHooks(roomID)
 	release := func() {
 		if r.PartialStateTracker != nil {

@@ -19,8 +19,11 @@ import (
 const (
 	// The maxVerifyKeys constant is the MSC4499 per-response ceiling on active keys.
 	maxVerifyKeys = 50
-	// The maxExpiredTSSkew constant is the MSC4499 allowed clock skew for expired_ts.
-	maxExpiredTSSkew = 5 * time.Minute
+	// The maxServerKeyFetchBackoffEntries constant bounds memory used by servers which
+	// failed once and were never asked about again.
+	maxServerKeyFetchBackoffEntries = 4096
+	// The maxKeyValidity constant is the longest a fetched key is trusted for.
+	maxKeyValidity = 7 * 24 * time.Hour
 )
 
 // QueryJoinedHostServerNamesInRoom implements api.FederationInternalAPI.
@@ -103,7 +106,26 @@ func (a *FederationInternalAPI) recordServerKeyFetchFailure(serverName spec.Serv
 	if a.cfg != nil && a.cfg.ServerKeyFetchBackoff > 0 {
 		backoff = a.cfg.ServerKeyFetchBackoff
 	}
-	a.serverKeyFetchBackoff[serverName] = time.Now().Add(backoff)
+	now := time.Now()
+	if _, exists := a.serverKeyFetchBackoff[serverName]; !exists && len(a.serverKeyFetchBackoff) >= maxServerKeyFetchBackoffEntries {
+		for name, until := range a.serverKeyFetchBackoff {
+			if !now.Before(until) {
+				delete(a.serverKeyFetchBackoff, name)
+			}
+		}
+		// If all entries are still active, replace the one closest to expiry.
+		if len(a.serverKeyFetchBackoff) >= maxServerKeyFetchBackoffEntries {
+			var earliestServer spec.ServerName
+			var earliest time.Time
+			for name, until := range a.serverKeyFetchBackoff {
+				if earliest.IsZero() || until.Before(earliest) {
+					earliestServer, earliest = name, until
+				}
+			}
+			delete(a.serverKeyFetchBackoff, earliestServer)
+		}
+	}
+	a.serverKeyFetchBackoff[serverName] = now.Add(backoff)
 }
 
 func (a *FederationInternalAPI) clearServerKeyFetchFailure(serverName spec.ServerName) {
@@ -126,16 +148,23 @@ func (a *FederationInternalAPI) fetchServerKeysDirectlyUncoalesced(
 	if err = a.federation.DoRequestAndParseResponse(ctx, req, &raw); err != nil {
 		return nil, err
 	}
-	keys, err := validateServerKeyJSON(raw, time.Now())
+	keys, err := validateServerKeyJSON(raw)
 	if err != nil {
 		return nil, err
+	}
+	// The response is only evidence about the server we asked: it must name
+	// that server, and every ed25519 verify key must have signed it. Without
+	// this, any server could publish keys under another server's name. An
+	// expired response is acceptable, so check validity against the epoch.
+	if checks, _ := gomatrixserverlib.CheckKeys(serverName, time.Unix(0, 0), keys); !checks.AllChecksOK {
+		return nil, fmt.Errorf("server key response from %q failed server name or self-signature checks", serverName)
 	}
 	return &keys, nil
 }
 
 // validateServerKeyJSON applies the MSC4499 structural constraints that
 // encoding/json cannot express: duplicate object keys and malformed key maps.
-func validateServerKeyJSON(raw json.RawMessage, now time.Time) (gomatrixserverlib.ServerKeys, error) {
+func validateServerKeyJSON(raw json.RawMessage) (gomatrixserverlib.ServerKeys, error) {
 	var keys gomatrixserverlib.ServerKeys
 	if err := checkDuplicateJSONKeys(raw); err != nil {
 		return keys, err
@@ -163,14 +192,9 @@ func validateServerKeyJSON(raw json.RawMessage, now time.Time) (gomatrixserverli
 		}
 	}
 
-	// A retired key cannot expire in the future. Drop only that entry; the rest
-	// of the response remains usable.
-	for keyID, oldKey := range keys.OldVerifyKeys {
-		if oldKey.ExpiredTS != gomatrixserverlib.PublicKeyNotExpired &&
-			oldKey.ExpiredTS.Time().After(now.Add(maxExpiredTSSkew)) {
-			delete(keys.OldVerifyKeys, keyID)
-		}
-	}
+	// A future expired_ts is unusual but still origin-signed. MSC4499 says to
+	// keep it: the retirement bound applies to the event timestamp, so a key
+	// retired in the future can still verify events signed before then.
 	return keys, nil
 }
 
@@ -312,9 +336,66 @@ func (a *FederationInternalAPI) fetchServerKeysFromCache(
 	return results, nil
 }
 
+// storeFetchedKeys copies an admitted notary payload into the key cache.
+func (a *FederationInternalAPI) storeFetchedKeys(ctx context.Context, serverKeys *gomatrixserverlib.ServerKeys) {
+	if serverKeys == nil {
+		return
+	}
+	results := make(map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult,
+		len(serverKeys.VerifyKeys)+len(serverKeys.OldVerifyKeys))
+	// As in UpdateNotaryKeys, never trust a key for more than 7 days.
+	validUntil := min(serverKeys.ValidUntilTS, spec.AsTimestamp(time.Now().Add(maxKeyValidity)))
+	for keyID, key := range serverKeys.VerifyKeys {
+		results[gomatrixserverlib.PublicKeyLookupRequest{ServerName: serverKeys.ServerName, KeyID: keyID}] = gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    key,
+			ExpiredTS:    gomatrixserverlib.PublicKeyNotExpired,
+			ValidUntilTS: validUntil,
+		}
+	}
+	// A body listed in both maps is retired (MSC4499), so this loop
+	// deliberately overwrites the active entry.
+	for keyID, key := range serverKeys.OldVerifyKeys {
+		// An expired_ts of 0 would read back as an active key.
+		expiredTS := key.ExpiredTS
+		if expiredTS <= 0 {
+			expiredTS = 1
+		}
+		results[gomatrixserverlib.PublicKeyLookupRequest{ServerName: serverKeys.ServerName, KeyID: keyID}] = gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    key.VerifyKey,
+			ExpiredTS:    expiredTS,
+			ValidUntilTS: gomatrixserverlib.PublicKeyNotValid,
+		}
+	}
+	if err := a.StoreKeys(ctx, results); err != nil {
+		util.GetLogger(ctx).WithError(err).Warn("failed to cache notary-admitted keys in the key database")
+	}
+}
+
 func (a *FederationInternalAPI) QueryServerKeys(
 	ctx context.Context, req *api.QueryServerKeysRequest, res *api.QueryServerKeysResponse,
 ) error {
+	if req.IncludeHistorical {
+		if serverKeys, err := a.fetchServerKeysDirectly(ctx, req.ServerName); err == nil {
+			a.storeFetchedKeys(ctx, serverKeys)
+			if updateErr := a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); updateErr != nil { //nolint:contextcheck
+				util.GetLogger(ctx).WithError(updateErr).Warn("failed to UpdateNotaryKeys for historical query")
+			}
+		}
+		limit := req.HistoricalLimit
+		if limit <= 0 {
+			limit = api.DefaultNotaryHistoricalLimit
+		}
+		if limit > api.DefaultNotaryHistoricalLimit {
+			limit = api.DefaultNotaryHistoricalLimit
+		}
+		history, next, err := a.db.GetNotaryKeyHistory(ctx, req.ServerName, req.KeyIDs(), limit, req.HistoricalFrom)
+		if err != nil {
+			return fmt.Errorf("failed to read retained notary history: %w", err)
+		}
+		res.ServerKeys = history
+		res.NextHistoricalFrom = next
+		return nil
+	}
 	// attempt to satisfy the entire request from the cache first
 	results, err := a.fetchServerKeysFromCache(ctx, req)
 	if err == nil {
@@ -335,6 +416,11 @@ func (a *FederationInternalAPI) QueryServerKeys(
 		res.ServerKeys = serverKeysResponses
 		return nil
 	}
+	// A notary fetch is also authenticated key evidence for this server. Put
+	// the admitted bodies in the key cache so event verification can use a
+	// newer body immediately, even when it has not queried the notary itself.
+	a.storeFetchedKeys(ctx, serverKeys)
+
 	// cache it!
 	if err = a.db.UpdateNotaryKeys(context.Background(), req.ServerName, *serverKeys); err != nil { //nolint:contextcheck
 		// non-fatal, still return the response
@@ -359,8 +445,8 @@ func (a *FederationInternalAPI) QueryServerKeys(
 		}
 		return nil
 	}
-	// Return the database's selected responses. In particular, this preserves
-	// the first-seen binding when a remote reuses a key ID for another key.
+	// Return the database's selected responses: for each key ID, the retained
+	// payload with the greatest valid_until_ts (MSC4499).
 	res.ServerKeys, err = a.storedNotaryKeys(ctx, req)
 	if err != nil {
 		return fmt.Errorf("failed to read selected notary keys: %w", err)

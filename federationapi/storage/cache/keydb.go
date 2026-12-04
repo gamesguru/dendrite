@@ -95,3 +95,29 @@ func (d *KeyDatabase) StoreKeys(
 	}
 	return nil
 }
+
+// FetchKeyCandidates implements gomatrixserverlib.KeyCandidateFetcher by
+// delegating to the persistent database. A database without retained-body
+// support returns no candidates, leaving the key ring on the current body.
+func (d *KeyDatabase) FetchKeyCandidates(
+	ctx context.Context,
+	requests map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp,
+) (map[gomatrixserverlib.PublicKeyLookupRequest][]gomatrixserverlib.PublicKeyLookupResult, error) {
+	fetcher, ok := d.inner.(gomatrixserverlib.KeyCandidateFetcher)
+	if !ok {
+		return nil, nil
+	}
+	return fetcher.FetchKeyCandidates(ctx, requests)
+}
+
+// RecordKeyBodyUsage implements gomatrixserverlib.KeyBodyUsageRecorder by
+// delegating to the persistent database.
+func (d *KeyDatabase) RecordKeyBodyUsage(
+	ctx context.Context, request gomatrixserverlib.PublicKeyLookupRequest, result gomatrixserverlib.PublicKeyLookupResult,
+) error {
+	recorder, ok := d.inner.(gomatrixserverlib.KeyBodyUsageRecorder)
+	if !ok {
+		return nil
+	}
+	return recorder.RecordKeyBodyUsage(ctx, request, result)
+}

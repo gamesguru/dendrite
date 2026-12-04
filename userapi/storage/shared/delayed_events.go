@@ -91,15 +91,15 @@ func (d *Database) FinalizeDelayedEvent(ctx context.Context, delayID, eventID st
 	})
 }
 
-// CancelDelayedStateEvents cancels the scheduled events for one piece of
-// state, except those of the given local user. An empty localpart cancels
-// every user's.
+// CancelDelayedStateEvents cancels the events for one piece of state which
+// were scheduled or last restarted at or before publishedAt, except those of
+// the given local user. An empty localpart excepts nobody.
 func (d *Database) CancelDelayedStateEvents(
 	ctx context.Context, roomID, eventType, stateKey, exceptLocalpart string,
-	exceptServerName spec.ServerName, now spec.Timestamp,
+	exceptServerName spec.ServerName, publishedAt, now spec.Timestamp,
 ) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
-		return d.DelayedEvents.CancelDelayedStateEvents(ctx, txn, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, now)
+		return d.DelayedEvents.CancelDelayedStateEvents(ctx, txn, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, publishedAt, now)
 	})
 }
 

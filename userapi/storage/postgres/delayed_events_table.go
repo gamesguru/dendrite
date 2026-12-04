@@ -101,7 +101,7 @@ const finalizeDelayedEventSQL = "" +
 const cancelDelayedStateEventsSQL = "" +
 	"UPDATE userapi_delayed_events SET status = 'finalized', finalized_ts = $1" +
 	" WHERE room_id = $2 AND event_type = $3 AND state_key = $4 AND status = 'scheduled'" +
-	" AND NOT (localpart = $5 AND server_name = $6)"
+	" AND NOT (localpart = $5 AND server_name = $6) AND delayed_since_ts <= $7"
 
 const selectNextSendTSSQL = "" +
 	"SELECT MIN(send_ts) FROM userapi_delayed_events WHERE status = 'scheduled'"
@@ -271,10 +271,10 @@ func (s *delayedEventsStatements) FinalizeDelayedEvent(
 
 func (s *delayedEventsStatements) CancelDelayedStateEvents(
 	ctx context.Context, txn *sql.Tx, roomID, eventType, stateKey, exceptLocalpart string,
-	exceptServerName spec.ServerName, now spec.Timestamp,
+	exceptServerName spec.ServerName, publishedAt, now spec.Timestamp,
 ) error {
 	stmt := sqlutil.TxStmt(txn, s.cancelDelayedStateEventsStmt)
-	_, err := stmt.ExecContext(ctx, now, roomID, eventType, stateKey, exceptLocalpart, exceptServerName)
+	_, err := stmt.ExecContext(ctx, now, roomID, eventType, stateKey, exceptLocalpart, exceptServerName, publishedAt)
 	return err
 }
 

@@ -541,6 +541,9 @@ func (v *StateResolution) LoadStateAtSnapshotForStringTuples(
 	if err != nil {
 		return nil, err
 	}
+	if len(numericTuples) == 0 {
+		return nil, nil
+	}
 	return v.loadStateAtSnapshotForNumericTuples(ctx, stateNID, numericTuples)
 }
 

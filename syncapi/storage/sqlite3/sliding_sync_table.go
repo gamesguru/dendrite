@@ -46,8 +46,8 @@ const deleteOldConnectionsSQL = `
 
 // SQL statements for position management.
 const insertConnectionPositionSQL = `
-	INSERT INTO syncapi_sliding_sync_connection_positions (connection_key, created_ts)
-	VALUES ($1, $2)
+	INSERT INTO syncapi_sliding_sync_connection_positions (connection_key, created_ts, incomplete)
+	VALUES ($1, $2, 1)
 	RETURNING connection_position
 `
 
@@ -155,11 +155,19 @@ const selectConnectionStreamsByPositionSQL = `
 	WHERE connection_position = $1
 `
 
-// deleteOtherConnectionPositionsSQL removes all positions except the specified one
-// This is called when a client uses a position, to clean up old state (like Synapse).
+// deleteOtherConnectionPositionsSQL removes positions older than the
+// acknowledged one, and newer positions that never completed. Newer completed
+// positions may belong to overlapping responses and are kept.
 const deleteOtherConnectionPositionsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_positions
-	WHERE connection_key = $1 AND connection_position != $2
+	WHERE connection_key = $1
+	  AND (connection_position < $2 OR (connection_position > $2 AND incomplete = 1))
+`
+
+const markConnectionPositionCompleteSQL = `
+	UPDATE syncapi_sliding_sync_connection_positions
+	SET incomplete = 0
+	WHERE connection_key = $1 AND connection_position = $2
 `
 
 // SQL statements for list management.
@@ -191,7 +199,7 @@ const selectConnectionListWindowSQL = `
 
 const deleteOtherConnectionListWindowsSQL = `
 	DELETE FROM syncapi_sliding_sync_connection_list_windows
-	WHERE connection_key = $1 AND connection_position != $2
+	WHERE connection_key = $1 AND connection_position < $2
 `
 
 type slidingSyncStatements struct {
@@ -203,6 +211,7 @@ type slidingSyncStatements struct {
 	deleteOldConnectionsStmt              *sql.Stmt
 	insertConnectionPositionStmt          *sql.Stmt
 	selectConnectionPositionStmt          *sql.Stmt
+	markConnectionPositionCompleteStmt    *sql.Stmt
 	selectLatestConnectionPositionStmt    *sql.Stmt
 	insertRequiredStateStmt               *sql.Stmt
 	selectRequiredStateStmt               *sql.Stmt
@@ -236,6 +245,7 @@ func NewSqliteSlidingSyncTable(db *sql.DB) (tables.SlidingSync, error) {
 		{&s.deleteOldConnectionsStmt, deleteOldConnectionsSQL},
 		{&s.insertConnectionPositionStmt, insertConnectionPositionSQL},
 		{&s.selectConnectionPositionStmt, selectConnectionPositionSQL},
+		{&s.markConnectionPositionCompleteStmt, markConnectionPositionCompleteSQL},
 		{&s.selectLatestConnectionPositionStmt, selectLatestConnectionPositionSQL},
 		{&s.insertRequiredStateStmt, insertRequiredStateSQL},
 		{&s.selectRequiredStateStmt, selectRequiredStateSQL},
@@ -336,6 +346,14 @@ func (s *slidingSyncStatements) SelectConnectionPosition(
 		return nil, nil
 	}
 	return &pos, err
+}
+
+func (s *slidingSyncStatements) MarkConnectionPositionComplete(
+	ctx context.Context, txn *sql.Tx, connectionKey, connectionPosition int64,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.markConnectionPositionCompleteStmt)
+	_, err := stmt.ExecContext(ctx, connectionKey, connectionPosition)
+	return err
 }
 
 func (s *slidingSyncStatements) SelectLatestConnectionPosition(
@@ -574,7 +592,8 @@ func (s *slidingSyncStatements) SelectConnectionStreamsByPosition(
 	return result, rows.Err()
 }
 
-// DeleteOtherConnectionPositions removes all positions for a connection except the specified one
+// DeleteOtherConnectionPositions removes positions older than keepPosition, and
+// newer positions that never completed.
 // This is called when a client uses a position token, to clean up old state (like Synapse does).
 func (s *slidingSyncStatements) DeleteOtherConnectionPositions(
 	ctx context.Context, txn *sql.Tx, connectionKey int64, keepPosition int64,

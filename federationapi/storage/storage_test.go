@@ -424,14 +424,69 @@ func TestNotaryKeysRefreshSameMaterialAndHideExpiredResponses(t *testing.T) {
 			assert.Equal(t, spec.AsTimestamp(refreshedExpiry), keys[0].ValidUntilTS)
 		}
 
-		// A key ID cannot be rebound to different material, even by a newer response.
-		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(serverName, time.Now().Add(3*time.Hour), spec.Base64Bytes("different-key"))))
+		// A newer payload for the same key ID becomes the ordinary selection,
+		// while the earlier body remains authenticated evidence on its own.
+		newerExpiry := time.Now().Add(3 * time.Hour)
+		newMaterial := spec.Base64Bytes("different-key")
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(serverName, newerExpiry, newMaterial)))
 		keys, err = db.GetNotaryKeys(ctx, serverName, []gomatrixserverlib.KeyID{keyID})
 		assert.NoError(t, err)
 		if assert.Len(t, keys, 1) {
-			assert.Equal(t, spec.AsTimestamp(refreshedExpiry), keys[0].ValidUntilTS)
-			assert.Equal(t, keyMaterial, keys[0].VerifyKeys[keyID].Key)
+			assert.Equal(t, spec.AsTimestamp(newerExpiry), keys[0].ValidUntilTS)
+			assert.Equal(t, newMaterial, keys[0].VerifyKeys[keyID].Key)
 		}
+		history, _, err := db.GetNotaryKeyHistory(ctx, serverName, []gomatrixserverlib.KeyID{keyID}, 0, "")
+		assert.NoError(t, err)
+		// One anchor per body: the superseded refresh of the first body is pruned.
+		if assert.Len(t, history, 2) {
+			assert.Equal(t, newMaterial, history[0].VerifyKeys[keyID].Key)
+			assert.Equal(t, keyMaterial, history[1].VerifyKeys[keyID].Key)
+			assert.Equal(t, spec.AsTimestamp(refreshedExpiry), history[1].ValidUntilTS)
+		}
+		// Storing an identical response again does not duplicate it.
+		same := makeKeys(serverName, newerExpiry, newMaterial)
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, same))
+		history, _, err = db.GetNotaryKeyHistory(ctx, serverName, nil, 0, "")
+		assert.NoError(t, err)
+		assert.Len(t, history, 2)
+
+		// Trial verification sees notary payloads and directly stored bodies,
+		// grouped by server.
+		cached := gomatrixserverlib.PublicKeyLookupRequest{ServerName: "cached.example", KeyID: keyID}
+		for i, material := range []string{"cached-old", "cached-new"} {
+			assert.NoError(t, db.StoreKeys(ctx, map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult{
+				cached: {VerifyKey: gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes(material)}, ValidUntilTS: spec.Timestamp(100 + i)},
+			}))
+		}
+		notary := gomatrixserverlib.PublicKeyLookupRequest{ServerName: serverName, KeyID: keyID}
+		fetcher, ok := db.(gomatrixserverlib.KeyCandidateFetcher)
+		if assert.True(t, ok) {
+			candidates, err := fetcher.FetchKeyCandidates(ctx, map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp{notary: 0, cached: 0})
+			assert.NoError(t, err)
+			assert.Len(t, candidates[notary], 2)
+			assert.Len(t, candidates[cached], 2)
+			canceled, cancel := context.WithCancel(ctx) //nolint:forbidigo // canceled on purpose
+			cancel()
+			_, err = fetcher.FetchKeyCandidates(canceled, map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp{cached: 0})
+			assert.Error(t, err)
+		}
+
+		// A retired body listed as active again stays retired, with no validity.
+		retired := gomatrixserverlib.PublicKeyLookupRequest{ServerName: "retired.example", KeyID: keyID}
+		for _, result := range []gomatrixserverlib.PublicKeyLookupResult{
+			{VerifyKey: gomatrixserverlib.VerifyKey{Key: keyMaterial}, ExpiredTS: 50},
+			{VerifyKey: gomatrixserverlib.VerifyKey{Key: keyMaterial}, ValidUntilTS: 100},
+		} {
+			assert.NoError(t, db.StoreKeys(ctx, map[gomatrixserverlib.PublicKeyLookupRequest]gomatrixserverlib.PublicKeyLookupResult{retired: result}))
+		}
+		keyDB, ok := db.(gomatrixserverlib.KeyDatabase)
+		if !assert.True(t, ok) {
+			return
+		}
+		stored, err := keyDB.FetchKeys(ctx, map[gomatrixserverlib.PublicKeyLookupRequest]spec.Timestamp{retired: 0})
+		assert.NoError(t, err)
+		assert.Equal(t, spec.Timestamp(50), stored[retired].ExpiredTS)
+		assert.Equal(t, spec.Timestamp(0), stored[retired].ValidUntilTS)
 
 		expiredServer := spec.ServerName("expired.example")
 		assert.NoError(t, db.UpdateNotaryKeys(ctx, expiredServer, makeKeys(expiredServer, time.Now().Add(-time.Minute), keyMaterial)))
@@ -444,5 +499,53 @@ func TestNotaryKeysRefreshSameMaterialAndHideExpiredResponses(t *testing.T) {
 		keys, err = db.GetNotaryKeys(ctx, expiredServer, []gomatrixserverlib.KeyID{keyID})
 		assert.NoError(t, err)
 		assert.Empty(t, keys)
+	})
+}
+
+func TestNotaryHistoryCursorSurvivesBodyRefresh(t *testing.T) {
+	ctx := context.Background()
+	serverName := spec.ServerName("notary.example")
+	keyID := gomatrixserverlib.KeyID("ed25519:1")
+	olderKey := spec.Base64Bytes("older-key")
+	newerKey := spec.Base64Bytes("newer-key")
+	makeKeys := func(validUntil time.Time, material spec.Base64Bytes) gomatrixserverlib.ServerKeys {
+		fields := gomatrixserverlib.ServerKeyFields{
+			ServerName:   serverName,
+			ValidUntilTS: spec.AsTimestamp(validUntil),
+			VerifyKeys: map[gomatrixserverlib.KeyID]gomatrixserverlib.VerifyKey{
+				keyID: {Key: material},
+			},
+		}
+		raw, err := json.Marshal(fields)
+		assert.NoError(t, err)
+		return gomatrixserverlib.ServerKeys{Raw: raw, ServerKeyFields: fields}
+	}
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, closeDB := mustCreateFederationDatabase(t, dbType) //nolint:contextcheck // helper does not accept a context
+		defer closeDB()
+
+		now := time.Now()
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(now.Add(time.Hour), olderKey)))
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(now.Add(2*time.Hour), newerKey)))
+
+		first, cursor, err := db.GetNotaryKeyHistory(ctx, serverName, []gomatrixserverlib.KeyID{keyID}, 1, "")
+		assert.NoError(t, err)
+		if assert.Len(t, first, 1) {
+			assert.Equal(t, newerKey, first[0].VerifyKeys[keyID].Key)
+		}
+		if !assert.NotEmpty(t, cursor) {
+			return
+		}
+
+		// A refresh of the body named by the cursor must not invalidate it.
+		assert.NoError(t, db.UpdateNotaryKeys(ctx, serverName, makeKeys(now.Add(3*time.Hour), newerKey)))
+
+		second, next, err := db.GetNotaryKeyHistory(ctx, serverName, []gomatrixserverlib.KeyID{keyID}, 1, cursor)
+		assert.NoError(t, err)
+		if assert.Len(t, second, 1) {
+			assert.Equal(t, olderKey, second[0].VerifyKeys[keyID].Key)
+		}
+		assert.Empty(t, next)
 	})
 }

@@ -15,6 +15,17 @@
 *.so
 /dendrite
 /zendrite
+# Other binaries written by `make build-cmd`
+/create-account
+/dendrite-backfill-state-hamt
+/dendrite-migration-test
+/furl
+/generate-config
+/generate-keys
+/resolve-state
+
+# Recovery work directories (contain message content)
+/recovery*/
 
 # Folders
 /bin

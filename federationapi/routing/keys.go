@@ -9,6 +9,8 @@ package routing
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -199,6 +201,94 @@ func localKeys(cfg *config.FederationAPI, serverName spec.ServerName) (*gomatrix
 
 type NotaryKeysResponse struct {
 	ServerKeys []json.RawMessage `json:"server_keys"`
+	NextBatch  map[string]string `json:"next_batch,omitempty"`
+}
+
+func historicalFlag(criteria map[string]json.RawMessage) (bool, bool) {
+	value, found := false, false
+	for _, name := range []string{"include_historical", "tk.nutra.msc4499.include_historical"} {
+		raw, ok := criteria[name]
+		if !ok {
+			continue
+		}
+		var parsed bool
+		if json.Unmarshal(raw, &parsed) != nil {
+			continue
+		}
+		value, found = parsed, true
+	}
+	return value, found
+}
+
+// malformedHistoricalFlag reports whether either include_historical name is set
+// to something other than a boolean.
+func malformedHistoricalFlag(criteria map[string]json.RawMessage) bool {
+	for _, name := range []string{"include_historical", "tk.nutra.msc4499.include_historical"} {
+		if raw, ok := criteria[name]; ok {
+			var value *bool
+			if json.Unmarshal(raw, &value) != nil || value == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// conflictingHistoricalFlags reports whether a criteria object sets both the
+// stable and unstable include_historical names to different booleans.
+func conflictingHistoricalFlags(criteria map[string]json.RawMessage) bool {
+	stable, stableOK := criteria["include_historical"]
+	unstable, unstableOK := criteria["tk.nutra.msc4499.include_historical"]
+	if !stableOK || !unstableOK {
+		return false
+	}
+	var stableValue, unstableValue bool
+	if json.Unmarshal(stable, &stableValue) != nil || json.Unmarshal(unstable, &unstableValue) != nil {
+		return false
+	}
+	return stableValue != unstableValue
+}
+
+// historicalLimit reads the single overall page size for a server. Both the
+// stable and unstable field names are accepted, and they must agree if both
+// are present.
+func historicalLimit(criteria map[string]json.RawMessage) (int, bool, error) {
+	limit, found := 0, false
+	for _, name := range []string{"historical_limit", "tk.nutra.msc4499.historical_limit"} {
+		raw, ok := criteria[name]
+		if !ok {
+			continue
+		}
+		var value int
+		if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
+			return 0, true, fmt.Errorf("historical_limit must be a positive integer")
+		}
+		if found && value != limit {
+			return 0, true, fmt.Errorf("conflicting historical_limit values")
+		}
+		limit, found = value, true
+	}
+	return limit, found, nil
+}
+
+// historicalFrom reads the pagination cursor for a server.
+func historicalFrom(criteria map[string]json.RawMessage) (string, bool, error) {
+	cursor, found := "", false
+	for _, name := range []string{"historical_from", "tk.nutra.msc4499.historical_from"} {
+		raw, ok := criteria[name]
+		if !ok {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", true, fmt.Errorf("historical_from must be a string")
+		}
+		if found && value != cursor {
+			return "", true, fmt.Errorf("conflicting historical_from values")
+		}
+		cursor, found = value, true
+	}
+	return cursor, found, nil
 }
 
 func NotaryKeys(
@@ -218,6 +308,10 @@ func NotaryKeys(
 	// here, so that a zero reaching the federation API is one the requester
 	// sent explicitly.
 	now := spec.AsTimestamp(time.Now())
+	includeHistorical := make(map[spec.ServerName]bool)
+	historicalFlagSeen := make(map[spec.ServerName]bool)
+	historicalLimits := make(map[spec.ServerName]int)
+	historicalFroms := make(map[spec.ServerName]string)
 	if req == nil {
 		body, readErr := io.ReadAll(httpReq.Body)
 		if readErr != nil {
@@ -234,6 +328,57 @@ func NotaryKeys(
 		// The body decoded above, so a failure here only means a criteria
 		// value that is not an object; treat its minimum as omitted.
 		_ = json.Unmarshal(body, &sent)
+		for serverName, criteria := range sent.ServerKeys {
+			for _, rawCriteria := range criteria {
+				if malformedHistoricalFlag(rawCriteria) {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam("include_historical must be a boolean"),
+					}
+				}
+				if conflictingHistoricalFlags(rawCriteria) {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam("conflicting historical query flags"),
+					}
+				}
+				if value, found := historicalFlag(rawCriteria); found {
+					if historicalFlagSeen[serverName] && includeHistorical[serverName] != value {
+						return util.JSONResponse{Code: http.StatusBadRequest, JSON: spec.InvalidParam("conflicting include_historical values")}
+					}
+					includeHistorical[serverName] = value
+					historicalFlagSeen[serverName] = true
+				}
+				limit, hasLimit, err := historicalLimit(rawCriteria)
+				if err != nil {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam(err.Error()),
+					}
+				}
+				if hasLimit {
+					if existing, ok := historicalLimits[serverName]; !ok || limit < existing {
+						historicalLimits[serverName] = limit
+					}
+				}
+				from, hasFrom, err := historicalFrom(rawCriteria)
+				if err != nil {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam(err.Error()),
+					}
+				}
+				if hasFrom {
+					if existing, ok := historicalFroms[serverName]; ok && existing != from {
+						return util.JSONResponse{
+							Code: http.StatusBadRequest,
+							JSON: spec.InvalidParam("conflicting historical_from values"),
+						}
+					}
+					historicalFroms[serverName] = from
+				}
+			}
+		}
 		for serverName, criteria := range req.ServerKeys {
 			for keyID, criterion := range criteria {
 				if raw, ok := sent.ServerKeys[serverName][keyID]["minimum_valid_until_ts"]; !ok || string(raw) == "null" {
@@ -266,12 +411,31 @@ func NotaryKeys(
 			}
 		} else {
 			var resp federationAPI.QueryServerKeysResponse
+			limit := historicalLimits[serverName]
+			if limit == 0 {
+				limit = federationAPI.DefaultNotaryHistoricalLimit
+			}
 			err := fsAPI.QueryServerKeys(httpReq.Context(), &federationAPI.QueryServerKeysRequest{
-				ServerName:      serverName,
-				KeyIDToCriteria: kidToCriteria,
+				ServerName:        serverName,
+				KeyIDToCriteria:   kidToCriteria,
+				IncludeHistorical: includeHistorical[serverName],
+				HistoricalLimit:   limit,
+				HistoricalFrom:    historicalFroms[serverName],
 			}, &resp)
 			if err != nil {
+				if errors.Is(err, federationAPI.ErrUnknownHistoricalCursor) {
+					return util.JSONResponse{
+						Code: http.StatusBadRequest,
+						JSON: spec.InvalidParam("unknown historical_from cursor"),
+					}
+				}
 				return util.ErrorResponse(err)
+			}
+			if resp.NextHistoricalFrom != "" {
+				if response.NextBatch == nil {
+					response.NextBatch = make(map[string]string)
+				}
+				response.NextBatch[string(serverName)] = resp.NextHistoricalFrom
 			}
 			keyList = append(keyList, resp.ServerKeys...)
 		}

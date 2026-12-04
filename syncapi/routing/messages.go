@@ -56,6 +56,11 @@ const maxForwardBackfillRounds = 10
 // page whose cursor could pass that gap.
 const maxBackwardBackfillRounds = 3
 
+// adjacentExtremityDepth is how far above a backward cursor a gap may sit and
+// still be the one the cursor has just reached. The end token is decremented
+// from the last returned event.
+const adjacentExtremityDepth = 2
+
 // forwardBackfillBatch is the number of events requested per federation
 // backfill while closing a forward gap. It is independent of the page limit,
 // which can be as low as 10 and would need hundreds of round trips. It mirrors
@@ -75,6 +80,8 @@ const minBranchesForSelection = 2
 // far are stored, so retrying the same cursor makes progress.
 var errForwardBackfillIncomplete = errors.New("forward backfill did not close the history gap within one request")
 
+var errHistoryVisibilityUnavailable = errors.New("history visibility lookup failed")
+
 // errBackwardBackfillIncomplete is returned when a backward gap remains open
 // after maxBackwardBackfillRounds. The caller retries the same cursor after
 // the fetched batches have been stored.
@@ -90,15 +97,19 @@ var errBackwardBackfillFetch = errors.New("backward federation backfill failed")
 var errBackfillRecentlyFailed = errors.New("backfill recently found no events on any server")
 
 type messagesReq struct {
-	ctx                      context.Context
-	db                       storage.Database
-	snapshot                 storage.DatabaseTransaction
-	rsAPI                    api.SyncRoomserverAPI
-	cfg                      *config.SyncAPI
-	roomID                   string
-	from                     *types.TopologyToken
-	fromStream               *types.StreamingToken
-	fromTopologyToken        bool
+	ctx               context.Context
+	db                storage.Database
+	snapshot          storage.DatabaseTransaction
+	rsAPI             api.SyncRoomserverAPI
+	cfg               *config.SyncAPI
+	roomID            string
+	from              *types.TopologyToken
+	fromStream        *types.StreamingToken
+	fromTopologyToken bool
+	// leaveBound marks a backward from token placed at the user's leave event.
+	// It is a history bound, not a client cursor, so it must stay there when a
+	// later event raises the topology around it.
+	leaveBound               bool
 	to                       *types.TopologyToken
 	device                   *userapi.Device
 	deviceUserID             spec.UserID
@@ -383,6 +394,7 @@ func OnIncomingMessagesRequest(
 		wasToProvided = false
 	}
 
+	leaveBound := false
 	// If the user already left the room, grep events from before that
 	if membershipResp.Membership == spec.Leave {
 		var token types.TopologyToken
@@ -393,8 +405,30 @@ func OnIncomingMessagesRequest(
 			}
 		}
 		if backwardOrdering {
-			from = token
-			fromTopologyToken = false
+			// Bound the page by whichever is earlier: the client's cursor or
+			// the user's leave event. A cursor beyond the leave must not expose
+			// post-leave events, but an earlier cursor must not be widened to
+			// the leave event, which would replay events the client has
+			// already seen.
+			var afterLeave bool
+			if fromStream != nil {
+				// retrieveEvents uses this stream position directly, so compare
+				// it with the leave event's stream position as well as the
+				// resolved topology token.
+				afterLeave = fromStream.PDUPosition > token.PDUPosition
+			} else {
+				afterLeave = from.Depth > token.Depth ||
+					(from.Depth == token.Depth && from.PDUPosition > token.PDUPosition)
+			}
+			if afterLeave {
+				from = token
+				// The client token is no longer the active bound. Leaving it
+				// set would make retrieveEvents query by the stale stream
+				// position.
+				fromStream = nil
+				fromTopologyToken = false
+				leaveBound = true
+			}
 		}
 	}
 
@@ -408,6 +442,7 @@ func OnIncomingMessagesRequest(
 		from:              &from,
 		fromStream:        fromStream,
 		fromTopologyToken: fromTopologyToken,
+		leaveBound:        leaveBound,
 		to:                &to,
 		wasToProvided:     wasToProvided,
 		filter:            filter,
@@ -430,6 +465,13 @@ func OnIncomingMessagesRequest(
 		return util.JSONResponse{
 			Code: http.StatusTooManyRequests,
 			JSON: spec.LimitExceeded("History is still being fetched, retry shortly", forwardBackfillRetryAfterMS),
+		}
+	}
+	if errors.Is(err, errHistoryVisibilityUnavailable) {
+		util.GetLogger(req.Context()).WithError(err).Warn("mreq.retrieveEvents: history visibility lookup failed")
+		return util.JSONResponse{
+			Code: http.StatusTooManyRequests,
+			JSON: spec.LimitExceeded("History visibility is temporarily unavailable; retry shortly", forwardBackfillRetryAfterMS),
 		}
 	}
 	if err != nil {
@@ -679,23 +721,29 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 	// returns, so a gap left partly filled below them would be skipped for good;
 	// the fill therefore closes the gap before the page is served, and the page
 	// is read again to include the new events. Backfill is skipped when the
-	// client supplied a `to` bound, and for stream tokens, whose position is in
-	// stream order rather than topology order.
-	if !r.backwardOrdering && r.fromStream == nil && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
+	// client supplied a `to` bound. A forward page from a stream token is read
+	// by topology, so it is backfilled too.
+	if !r.backwardOrdering && !r.wasToProvided && (len(streamEvents) > 0 || topologyHadEvents) {
 		// A sender/type filter can remove every stored event of a non-empty
-		// range, including the event that marks a gap. The raw range end then
-		// bounds the fill, so the cursor cannot move past the marker.
+		// range, including the event that marks a gap. With no visible event to
+		// anchor the page end, fill the open gaps across the requested range so
+		// the client walks forward instead of retrying the same hidden range.
+		// A non-empty page is bounded by its raw end: later gaps belong to a
+		// later request and must not delay or fail this one.
 		firstPos := end
-		var fErr error
-		if len(streamEvents) > 0 {
-			firstPos, fErr = r.snapshot.EventPositionInTopology(ctx, streamEvents[0].EventID())
-			if errors.Is(fErr, sql.ErrNoRows) {
-				// No stored position: the wire depth is the best there is.
-				firstPos, fErr = types.TopologyToken{Depth: types.StreamPosition(streamEvents[0].Depth())}, nil
+		if !topologyHadEvents {
+			firstPos = types.TopologyToken{
+				Depth:       types.StreamPosition(math.MaxInt64),
+				PDUPosition: types.StreamPosition(math.MaxInt64),
 			}
-		}
-		if fErr != nil {
-			return []synctypes.ClientEvent{}, *r.from, emptyToken, fErr
+		} else if len(streamEvents) == 0 {
+			firstPos = types.TopologyToken{
+				Depth:       types.StreamPosition(math.MaxInt64),
+				PDUPosition: types.StreamPosition(math.MaxInt64),
+			}
+			if r.to != nil {
+				firstPos = *r.to
+			}
 		}
 		filled, fErr := r.fillForwardGap(ctx, firstPos)
 		if fErr != nil {
@@ -870,7 +918,7 @@ func (r *messagesReq) retrieveEvents(ctx context.Context, rsAPI api.SyncRoomserv
 	startTime := time.Now()
 	filteredEvents, err := internal.ApplyHistoryVisibilityFilter(r.ctx, r.snapshot, r.rsAPI, events, nil, r.deviceUserID, "messages") //nolint:contextcheck
 	if err != nil {
-		return []synctypes.ClientEvent{}, *r.from, *r.to, nil
+		return []synctypes.ClientEvent{}, *r.from, emptyToken, fmt.Errorf("%w: %w", errHistoryVisibilityUnavailable, err)
 	}
 	logrus.WithFields(logrus.Fields{
 		"duration":      time.Since(startTime),
@@ -949,21 +997,12 @@ func (r *messagesReq) filterByStreamToken(
 		switch {
 		case r.backwardOrdering:
 			// Backfilled events are stored after the token was issued, so their
-			// stream positions are above it, but they belong to older history
-			// (strictly shallower than the token's own position in the topology).
-			keep := ev.StreamPosition <= r.fromStream.PDUPosition
-			if !keep && ev.ExcludeFromSync {
-				if r.from == nil || r.from.Depth == 0 {
-					keep = true
-				} else {
-					evDepth, depthErr := r.topologyDepth(ctx, ev)
-					if depthErr != nil {
-						return nil, end, depthErr
-					}
-					keep = evDepth < int64(r.from.Depth)
-				}
-			}
-			if keep {
+			// stream positions are above it, but they belong to older history.
+			// GetEventsBeforeStreamPosition has already bounded them by depth, so
+			// the bound lives in one place: a second, narrower depth check here
+			// would drop history that the storage bound deliberately includes,
+			// such as the parents of a join that were stored after it.
+			if ev.StreamPosition <= r.fromStream.PDUPosition || ev.ExcludeFromSync {
 				filtered = append(filtered, ev)
 				droppedBackfilledSuffix = false
 			}
@@ -1048,25 +1087,37 @@ func (r *messagesReq) sortByTopology(events []*rstypes.HeaderedEvent) error {
 	return nil
 }
 
-// reanchorBackwardCursor resolves the anchor of a backward /messages topology
-// cursor again. Such a cursor is placed immediately before the event at
+// reanchorBackwardCursor resolves the anchor of a backward /messages cursor
+// again. Such a cursor is placed immediately before the event at
 // PDUPosition+1. A late-parent repair can lift that event in the topology
-// while keeping its stream position, so the depth in an old token may be stale.
-// A repair only ever raises a position, so the depth is only raised: a token
-// that does not follow that convention (a forward token used backwards, for
-// instance) resolves to some other event, and must not lower or sideline it.
-// A cursor at stream position 0 has no preceding event whose depth could be
-// stale: it deliberately sits before everything stored (the prev_batch of a
-// room joined over federation, or an arbitrary old token), so it is kept.
+// while keeping its stream position, and a stream position that falls in a gap
+// can resolve to an older topological segment; both leave the depth in the
+// token stale. A repair only ever raises a position, so the depth is only
+// raised: a token that does not follow that convention (a forward token used
+// backwards, for instance) resolves to some other event, and must not lower or
+// sideline it. A cursor at stream position 0 has no preceding event whose depth
+// could be stale: it deliberately sits before everything stored (the
+// prev_batch of a room joined over federation, or an arbitrary old token), so
+// it is kept.
+//
+// This applies to both topology tokens and stream tokens. A /sync prev_batch
+// is a stream token at the oldest visible event's stream position minus one.
+// When that position falls into a stream gap, StreamToTopologicalPosition
+// anchors it at the nearest older event instead of the event just ahead,
+// which can put the cursor below a live backward extremity and stop /messages
+// from filling the gap.
 func (r *messagesReq) reanchorBackwardCursor(ctx context.Context) error {
-	if !r.backwardOrdering || !r.fromTopologyToken {
+	if !r.backwardOrdering || r.leaveBound {
+		// A bound set by the departed-member leave path is anchored at the
+		// leave event itself. Re-anchoring it would move it past a later event
+		// and hide the history before the leave.
 		return nil
 	}
 	return reanchorBackwardTopologyToken(ctx, r.snapshot, r.roomID, r.from)
 }
 
 // reanchorBackwardTopologyToken applies the re-anchoring described on
-// reanchorBackwardCursor to a backward topology token, in place.
+// reanchorBackwardCursor to a backward cursor, in place.
 func reanchorBackwardTopologyToken(ctx context.Context, snapshot any, roomID string, from *types.TopologyToken) error {
 	if from.PDUPosition == 0 || from.PDUPosition >= types.StreamPosition(math.MaxInt64) {
 		return nil
@@ -1163,10 +1214,16 @@ func (r *messagesReq) reachableBackwardExtremities(
 // extremity is then at the cursor's depth with a later stream position, so the
 // same depth rule applies to any cursor that came from a stream token.
 func (r *messagesReq) extremityBeforeCursor(pos types.TopologyToken) bool {
+	if r.from == nil {
+		return true
+	}
 	if r.from.PDUPosition == 0 || r.fromStream != nil {
 		return pos.Depth <= r.from.Depth
 	}
-	return topologyTokenLess(pos, *r.from)
+	// A backward token excludes the event it points at, so an extremity at the
+	// cursor still has its missing parents on the next page. Treating it as
+	// passed leaves the gap unfilled and ends pagination over a hole.
+	return !topologyTokenLess(*r.from, pos)
 }
 
 // deepestExtremities keeps only the extremities at the greatest known depth.
@@ -1279,13 +1336,12 @@ func (r *messagesReq) forwardGapCandidates(ctx context.Context) (*forwardGapScan
 // extremity marker when it is written, so the first event after a hole is the
 // marker for that hole.
 //
-// Only extremities between the cursor and the page's first event are eligible:
-// the gap they mark is exactly the one the page would jump over. An extremity
-// deeper in the room belongs to a gap the walk has not reached yet, and filling
-// it here would store events newer than the page's own range. Extremities at or
-// behind the cursor are history the walk already passed.
-func (r *messagesReq) forwardGapExtremity(ctx context.Context, firstEventPosition types.TopologyToken) (string, []string, error) {
-	return r.forwardGapExtremitySkipping(ctx, firstEventPosition, nil)
+// Only extremities between the cursor and the page end are eligible. An
+// extremity deeper in the room belongs to a gap the walk has not reached yet,
+// and filling it here could make an unrelated later gap block this page.
+// Extremities at or behind the cursor are history the walk already passed.
+func (r *messagesReq) forwardGapExtremity(ctx context.Context, pageEndPosition types.TopologyToken) (string, []string, error) {
+	return r.forwardGapExtremitySkipping(ctx, pageEndPosition, nil)
 }
 
 // forwardGapExtremitySkipping is forwardGapExtremity that ignores extremities
@@ -1293,7 +1349,7 @@ func (r *messagesReq) forwardGapExtremity(ctx context.Context, firstEventPositio
 // gap already tried in this request, and not closed, does not hide a newer gap
 // behind it. The selector stays free of device and config state.
 func (r *messagesReq) forwardGapExtremitySkipping(
-	ctx context.Context, firstEventPosition types.TopologyToken, skip map[string]struct{},
+	ctx context.Context, pageEndPosition types.TopologyToken, skip map[string]struct{},
 ) (string, []string, error) {
 	scan, err := r.forwardGapCandidates(ctx)
 	if err != nil || scan == nil {
@@ -1311,7 +1367,7 @@ func (r *messagesReq) forwardGapExtremitySkipping(
 		if r.from != nil && !topologyTokenLess(*r.from, candidate.pos) {
 			continue
 		}
-		if topologyTokenLess(firstEventPosition, candidate.pos) {
+		if topologyTokenLess(pageEndPosition, candidate.pos) {
 			continue
 		}
 		if skip != nil {
@@ -1442,6 +1498,13 @@ func (r *messagesReq) fillForwardGap(ctx context.Context, firstEventPosition typ
 			return filled, bfErr
 		}
 		if len(pdus) == 0 {
+			// Every server answered with no events for this gap. Remember the
+			// answer so later requests move on to the next gap instead of asking
+			// about the same unfillable one forever.
+			defaultTerminalBackfillCache.recordFailure(terminalBackfillKey(
+				r.cfg.Matrix.ServerName, r.device.UserDomain(), r.roomID,
+				map[string][]string{extremityID: prevs},
+			))
 			continue
 		}
 		// Storing events moves or closes extremities, so the cached scan is
@@ -1523,6 +1586,64 @@ func (r *messagesReq) forwardGapAdvanced(
 	return extremitiesKey(map[string][]string{extremityID: prevs}) != extremitiesKey(map[string][]string{extremityID: nextPrevs})
 }
 
+// extremityAtCursor returns a synthetic backward extremity for the newest
+// stored event near the backward cursor that names a parent the sync timeline
+// does not have. It lets pagination fill a gap whose marker is missing instead
+// of treating it as the beginning of the room.
+func (r *messagesReq) extremityAtCursor() (map[string][]string, error) {
+	if r.from == nil {
+		return nil, nil
+	}
+	// The backward end token is decremented to sit before the last event on the
+	// previous page, and a late parent can lift that event above the token's
+	// depth. So look at a small window on each side of the cursor.
+	const cursorWindow = 200
+	filter := &synctypes.RoomEventFilter{Limit: cursorWindow}
+	end := types.TopologyToken{Depth: types.StreamPosition(math.MaxInt64), PDUPosition: types.StreamPosition(math.MaxInt64)}
+	above, _, _, err := r.snapshot.GetEventsInTopologicalRange(r.ctx, r.from, &end, r.roomID, filter, false)
+	if err != nil {
+		return nil, fmt.Errorf("read events above the cursor: %w", err)
+	}
+	below, _, _, err := r.snapshot.GetEventsInTopologicalRange(r.ctx, r.from, &types.TopologyToken{}, r.roomID, filter, true)
+	if err != nil {
+		return nil, fmt.Errorf("read events below the cursor: %w", err)
+	}
+	// Each window is nearest-first, so interleave them by distance from the
+	// cursor instead of exhausting one side before looking at the other.
+	events := make([]types.StreamEvent, 0, len(above)+len(below))
+	for i := 0; i < len(above) || i < len(below); i++ {
+		if i < len(above) {
+			events = append(events, above[i])
+		}
+		if i < len(below) {
+			events = append(events, below[i])
+		}
+	}
+	var parentIDs []string
+	for _, ev := range events {
+		parentIDs = append(parentIDs, ev.PrevEventIDs()...)
+	}
+	if len(parentIDs) == 0 {
+		return nil, nil
+	}
+	stored, err := r.snapshot.Events(r.ctx, util.UniqueStrings(parentIDs))
+	if err != nil {
+		return nil, fmt.Errorf("read parents of events at the cursor: %w", err)
+	}
+	have := make(map[string]struct{}, len(stored))
+	for _, storedEvent := range stored {
+		have[storedEvent.EventID()] = struct{}{}
+	}
+	for _, ev := range events {
+		for _, prevID := range ev.PrevEventIDs() {
+			if _, ok := have[prevID]; !ok {
+				return map[string][]string{ev.EventID(): ev.PrevEventIDs()}, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
 // handleEmptyEventsSlice handles the case where the initial request to the
 // database returned an empty slice of events. It does so by checking whether
 // the set is empty because we've reached a backward extremity, and if that is
@@ -1536,12 +1657,41 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 	events []*rstypes.HeaderedEvent, err error,
 ) {
 	backwardExtremities, err := r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
+	if err == nil && len(backwardExtremities) == 0 && r.backwardOrdering && r.from != nil {
+		// The cursor may sit exactly on an event whose parent was never stored
+		// even though its backward-extremity row is absent (for example after a
+		// cleanup raced the write). Look at the event at the cursor and keep the
+		// gap open rather than reporting the start of the room over it.
+		backwardExtremities, err = r.extremityAtCursor()
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Set when the only gap to fill is the one the cursor has just passed.
+	justAbove := false
 	if err == nil {
-		backwardExtremities = r.reachableBackwardExtremities(backwardExtremities)
+		recorded := backwardExtremities
+		backwardExtremities = r.reachableBackwardExtremities(recorded)
+		if len(backwardExtremities) == 0 {
+			// The history must not end over a gap the cursor has just paged
+			// past without the remote being asked for it again.
+			backwardExtremities, err = r.extremitiesJustAbove(recorded)
+			if err != nil {
+				return nil, err
+			}
+			justAbove = len(backwardExtremities) > 0
+		}
 	}
 
+	util.GetLogger(r.ctx).WithFields(logrus.Fields{
+		"room_id":     r.roomID,
+		"extremities": backwardExtremities,
+		"from":        r.from,
+		"backwards":   r.backwardOrdering,
+	}).Debug("handleEmptyEventsSlice: backward extremities")
 	// Check if we have backward extremities for this room.
-	if len(backwardExtremities) > 0 {
+	switch {
+	case len(backwardExtremities) > 0:
 		// If so, retrieve as much events as needed through backfilling.
 		var incomplete bool
 		events, incomplete, err = r.backfillBackwardUntilComplete(backwardExtremities, nil, r.filter.Limit)
@@ -1564,6 +1714,12 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		if incomplete {
 			return nil, errBackwardBackfillIncomplete
 		}
+		if justAbove && len(events) == 0 {
+			// Later requests end here without asking every server again.
+			defaultTerminalBackfillCache.recordFailure(terminalBackfillKey(
+				r.cfg.Matrix.ServerName, r.device.UserDomain(), r.roomID, backwardExtremities,
+			))
+		}
 		r.didBackfill = true
 		r.backfillHadEvents = len(events) > 0
 		if r.backfillHadEvents {
@@ -1576,13 +1732,74 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 		// Backfilled events come from federation and are not pre-filtered by the
 		// database query; apply the client's sender/type filter here.
 		events = filterHeaderedEvents(events, r.filter)
-	} else {
-		// If not, it means the slice was empty because we reached the room's
-		// creation, so return an empty slice.
+		// Successive backfill rounds can return the same event, for example when
+		// a concurrent import stores part of an earlier batch.
+		events = dedupeEvents(events)
+	default:
+		// No reachable marker or missing parent can make progress. Treat this
+		// empty window as the end of the history this server can currently
+		// provide, rather than retrying an unchanged cursor indefinitely.
 		events = []*rstypes.HeaderedEvent{}
 	}
 
 	return
+}
+
+// extremitiesJustAbove returns the open backward extremities directly above a
+// backward cursor. A backward token sits below the last event it returned, so a
+// gap under that event is no longer reachable by position, although nothing
+// older can be served without filling it. The end of history is reported only
+// after the remote has been asked for it and had nothing. Gaps further above
+// belong to history the walk already covered.
+func (r *messagesReq) extremitiesJustAbove(recorded map[string][]string) (map[string][]string, error) {
+	if !r.backwardOrdering || r.wasToProvided || r.from == nil || r.from.Depth == 0 {
+		return nil, nil
+	}
+	var positions map[string]types.TopologyToken
+	if batch, ok := r.snapshot.(interface {
+		EventPositionsInTopology(context.Context, []string) (map[string]types.TopologyToken, error)
+	}); ok {
+		ids := make([]string, 0, len(recorded))
+		for extremityID := range recorded {
+			ids = append(ids, extremityID)
+		}
+		var err error
+		if positions, err = batch.EventPositionsInTopology(r.ctx, ids); err != nil {
+			return nil, fmt.Errorf("positions of backward extremities: %w", err)
+		}
+	}
+	near := make(map[string][]string)
+	for extremityID, prevs := range recorded {
+		pos, found := positions[extremityID]
+		if positions == nil {
+			var err error
+			pos, err = r.snapshot.EventPositionInTopology(r.ctx, extremityID)
+			switch {
+			case err == nil:
+				found = true
+			case !errors.Is(err, sql.ErrNoRows):
+				// The gap cannot be ruled out, so let the client retry.
+				return nil, fmt.Errorf("position of backward extremity %s: %w", extremityID, err)
+			}
+		}
+		// A marker for an event with no position is not part of this history.
+		if found && pos.Depth >= r.from.Depth && pos.Depth-r.from.Depth <= adjacentExtremityDepth {
+			near[extremityID] = prevs
+		}
+	}
+	if len(near) == 0 {
+		return nil, nil
+	}
+	open, err := r.openBackwardExtremities(r.ctx, near)
+	if err != nil {
+		return nil, err
+	}
+	for extremityID := range near {
+		if _, ok := open[extremityID]; !ok {
+			delete(near, extremityID)
+		}
+	}
+	return near, nil
 }
 
 // isTerminalBackfillFailure reports whether attempted backfill servers
@@ -1759,6 +1976,10 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 	if err = r.sortByTopology(events); err != nil {
 		return nil, err
 	}
+	// A backfill batch can overlap events already stored locally, either because
+	// the remote returned them again or because a concurrent import stored them
+	// while this page was being assembled. Send each event only once.
+	events = dedupeEvents(events)
 
 	return
 }
@@ -1969,6 +2190,26 @@ func matchesGlob(pattern, name string) bool {
 	return ok
 }
 
+// dedupeEvents removes repeated event IDs, keeping the first occurrence. A
+// page can receive the same event from a local read and a backfill batch, which
+// must not make the client see it twice.
+func dedupeEvents(events []*rstypes.HeaderedEvent) []*rstypes.HeaderedEvent {
+	if len(events) == 0 {
+		return events
+	}
+	seen := make(map[string]struct{}, len(events))
+	deduped := events[:0]
+	for _, event := range events {
+		eventID := event.EventID()
+		if _, duplicate := seen[eventID]; duplicate {
+			continue
+		}
+		seen[eventID] = struct{}{}
+		deduped = append(deduped, event)
+	}
+	return deduped
+}
+
 // filterHeaderedEvents filters events by the sender and type constraints in
 // filter, mirroring the SQL filtering applied to locally stored events.
 // Used to apply client-specified filters to backfilled events from federation,
@@ -2170,6 +2411,16 @@ func backfillEvents(
 	if len(res.Events) > 0 {
 		defaultTerminalBackfillCache.forget(cacheKey)
 	}
+	if len(res.ExcludedEvents) > 0 {
+		// The events were stored but deliberately left out of the response.
+		// Clear their markers so the next page does not request the same
+		// unauthorized event forever. This is best-effort: a marker left behind
+		// is requested, excluded and purged again by a later backfill.
+		// retryBackwardExtremityCleanup cannot do it, as sync never stores these.
+		if err = db.PurgeBackwardExtremitiesForEvents(ctx, roomID, res.ExcludedEvents); err != nil {
+			util.GetLogger(ctx).WithError(err).Warn("Failed to purge backward extremities of excluded backfill events")
+		}
+	}
 	util.GetLogger(ctx).WithField("new_events", len(res.Events)).Info("Storing new events from backfill")
 
 	// TODO: we should only be inserting events into the database from the roomserver's JetStream output stream.
@@ -2199,6 +2450,8 @@ func backfillEvents(
 		if events[i].Visibility == "" {
 			events[i].Visibility = res.HistoryVisibility
 		}
+		// Best effort, as for events from the roomserver output stream.
+		internal.SetHistoricalPrevState(ctx, rsAPI, events[i])
 		_, err = db.WriteEvent(
 			ctx,
 			events[i],
@@ -2277,6 +2530,11 @@ func retryBackwardExtremityCleanup(ctx context.Context, db storage.Database, roo
 	for _, ev := range stored {
 		storedIDs = append(storedIDs, ev.EventID())
 	}
+	util.GetLogger(ctx).WithFields(logrus.Fields{
+		"room_id":    roomID,
+		"candidates": candidateIDs,
+		"stored":     storedIDs,
+	}).Debug("retryBackwardExtremityCleanup")
 	if len(storedIDs) == 0 {
 		return
 	}

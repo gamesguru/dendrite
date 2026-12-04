@@ -88,6 +88,10 @@ const bulkSelectStateAtEventByIDSQL = "" +
 	"SELECT event_type_nid, event_state_key_nid, event_nid, state_snapshot_nid, is_rejected FROM roomserver_events" +
 	" WHERE event_id IN ($1)"
 
+const bulkSelectBeforeStateSnapshotsForHistoryVisibilitySQL = "" +
+	"SELECT event_id, state_snapshot_nid, event_type_nid, event_state_key_nid FROM roomserver_events" +
+	" WHERE event_id IN ($1)"
+
 const updateEventStateSQL = "" +
 	"UPDATE roomserver_events SET state_snapshot_nid = $1 WHERE event_nid = $2"
 
@@ -127,13 +131,15 @@ const selectEventRejectedSQL = "" +
 
 const selectRoomsWithEventTypeNIDSQL = `SELECT DISTINCT room_nid FROM roomserver_events WHERE event_type_nid = $1`
 
-// selectEventIDsInRoomSQL returns the room's event set with resolved state.
-// Outliers have no state snapshot and rejected events are not part of the
-// reconciled set, so both are excluded. A state-less backfill entry is also
-// excluded until it gains state.
+// selectEventIDsInRoomSQL returns the room's reconcilable event set. Rejected
+// events are excluded. Outliers and events whose state snapshot has not been
+// computed yet are included: a join stores the room's state and auth chain as
+// outliers, and those events are part of the room even though they are not
+// timeline entries yet. Omitting them made a freshly joined server look almost
+// empty to MSC4521, so the cluster never agreed on a digest.
 const selectEventIDsInRoomSQL = "" +
 	"SELECT event_id FROM roomserver_events" +
-	" WHERE room_nid = $1 AND is_rejected = 0 AND state_snapshot_nid != 0" +
+	" WHERE room_nid = $1 AND is_rejected = 0" +
 	" ORDER BY event_nid"
 
 type eventStatements struct {
@@ -459,6 +465,47 @@ func (s *eventStatements) BulkSelectStateAtEventByID(
 		)
 	}
 	return results, err
+}
+
+func (s *eventStatements) BulkSelectStateAtEventByIDForHistoryVisibility(
+	ctx context.Context, txn *sql.Tx, eventIDs []string,
+) (map[string]types.StateAtEvent, error) {
+	result := make(map[string]types.StateAtEvent, len(eventIDs))
+	if len(eventIDs) == 0 {
+		return result, nil
+	}
+	iEventIDs := make([]any, len(eventIDs))
+	for i, eventID := range eventIDs {
+		iEventIDs[i] = eventID
+	}
+	query := strings.Replace(bulkSelectBeforeStateSnapshotsForHistoryVisibilitySQL, "($1)", sqlutil.QueryVariadic(len(iEventIDs)), 1)
+	prepared, err := s.db.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, prepared, "BulkSelectStateAtEventByIDForHistoryVisibility: stmt.close() failed")
+	rows, err := sqlutil.TxStmt(txn, prepared).QueryContext(ctx, iEventIDs...)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "BulkSelectStateAtEventByIDForHistoryVisibility: rows.close() failed")
+	for rows.Next() {
+		var eventID string
+		var snapshotNID types.StateSnapshotNID
+		var eventTypeNID types.EventTypeNID
+		var eventStateKeyNID types.EventStateKeyNID
+		if err = rows.Scan(&eventID, &snapshotNID, &eventTypeNID, &eventStateKeyNID); err != nil {
+			return nil, err
+		}
+		result[eventID] = types.StateAtEvent{
+			BeforeStateSnapshotNID: snapshotNID,
+			StateEntry: types.StateEntry{
+				EventTypeNID:     eventTypeNID,
+				EventStateKeyNID: eventStateKeyNID,
+			},
+		}
+	}
+	return result, rows.Err()
 }
 
 func (s *eventStatements) UpdateEventState(

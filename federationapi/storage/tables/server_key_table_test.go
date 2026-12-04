@@ -28,7 +28,7 @@ func mustCreateServerKeyDB(t *testing.T, dbType test.DBType) (tables.FederationS
 	var tab tables.FederationServerSigningKeys
 	switch dbType {
 	case test.DBTypePostgres:
-		tab, err = postgres.NewPostgresServerSigningKeysTable(db)
+		tab, err = postgres.NewPostgresServerSigningKeysTable(context.Background(), db)
 	case test.DBTypeSQLite:
 		tab, err = sqlite3.NewSQLiteServerSigningKeysTable(db)
 	}
@@ -59,6 +59,7 @@ func TestServerKeysTable(t *testing.T) {
 		}
 
 		// Insert the key
+		assert.NoError(t, tab.UpsertServerKeyBody(ctx, nil, req, res))
 		err := tab.UpsertServerKeys(ctx, nil, req, res)
 		assert.NoError(t, err)
 
@@ -78,6 +79,7 @@ func TestServerKeysTable(t *testing.T) {
 		res.ValidUntilTS = 0
 
 		// Update the key
+		assert.NoError(t, tab.UpsertServerKeyBody(ctx, nil, req, res))
 		err = tab.UpsertServerKeys(ctx, nil, req, res)
 		assert.NoError(t, err)
 
@@ -87,6 +89,21 @@ func TestServerKeysTable(t *testing.T) {
 		// The key should be expired
 		assert.NotNil(t, gotKeys[req])
 		assert.Equal(t, res, gotKeys[req])
+
+		// A new body admitted after the old binding expires must not inherit
+		// the previous body's expired_ts, and both bodies remain retained.
+		newBody := gomatrixserverlib.PublicKeyLookupResult{
+			VerifyKey:    gomatrixserverlib.VerifyKey{Key: spec.Base64Bytes{1, 2, 3}},
+			ValidUntilTS: spec.AsTimestamp(time.Now().Add(time.Hour)),
+		}
+		assert.NoError(t, tab.UpsertServerKeyBody(ctx, nil, req, newBody))
+		assert.NoError(t, tab.UpsertServerKeys(ctx, nil, req, newBody))
+		gotKeys, err = tab.BulkSelectServerKeys(ctx, nil, selectKeys)
+		assert.NoError(t, err)
+		assert.Equal(t, newBody, gotKeys[req])
+		gotBodies, err := tab.BulkSelectServerKeyBodies(ctx, nil, selectKeys)
+		assert.NoError(t, err)
+		assert.Len(t, gotBodies[req], 2)
 
 		// Upsert a different key to validate querying multiple keys
 		req2 := gomatrixserverlib.PublicKeyLookupRequest{
@@ -109,9 +126,9 @@ func TestServerKeysTable(t *testing.T) {
 		gotKeys, err = tab.BulkSelectServerKeys(ctx, nil, selectKeys)
 		assert.NoError(t, err)
 
-		// We now should receive two keys, one of which is expired
+		// We now should receive two keys, with the replacement body current.
 		assert.Equal(t, 2, len(gotKeys))
 		assert.Equal(t, res2, gotKeys[req2])
-		assert.Equal(t, res, gotKeys[req])
+		assert.Equal(t, newBody, gotKeys[req])
 	})
 }

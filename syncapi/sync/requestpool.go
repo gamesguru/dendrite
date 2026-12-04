@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -54,8 +55,10 @@ type RequestPool struct {
 	toDeviceBarrier func()
 
 	// v4 sliding sync per-connection state tracking
-	// Key: "{user_id}|{device_id}|{conn_id}" -> *V4ConnectionState
-	v4Connections *sync.Map
+	// Key: "{user_id}|{device_id}|{conn_id}". Guarded by v4ConnectionsMu.
+	v4Connections   map[string]*v4ConnectionGate
+	v4ConnectionsMu sync.Mutex
+	v4RequestSeq    atomic.Uint64
 }
 
 // SetSendToDeviceBarrier sets a function that waits for send-to-device messages
@@ -98,18 +101,17 @@ func NewRequestPoolWithContext(
 		)
 	}
 	rp := &RequestPool{
-		ctx:           ctx,
-		db:            db,
-		cfg:           cfg,
-		userAPI:       userAPI,
-		rsAPI:         rsAPI,
-		lastseen:      &sync.Map{},
-		presence:      &sync.Map{},
-		streams:       streams,
-		Notifier:      notifier,
-		producer:      producer,
-		consumer:      consumer,
-		v4Connections: &sync.Map{},
+		ctx:      ctx,
+		db:       db,
+		cfg:      cfg,
+		userAPI:  userAPI,
+		rsAPI:    rsAPI,
+		lastseen: &sync.Map{},
+		presence: &sync.Map{},
+		streams:  streams,
+		Notifier: notifier,
+		producer: producer,
+		consumer: consumer,
 	}
 	process.Go(ctx, rp.cleanLastSeen)
 	process.Go(ctx, func() { rp.cleanPresence(db, time.Minute*5) }) //nolint:mnd // Existing presence cleanup interval.
@@ -139,11 +141,20 @@ func (rp *RequestPool) cleanPresence(db storage.Presence, cleanupTime time.Durat
 				return true
 			}
 			if time.Since(p.LastActiveTS.Time()) > cleanupTime {
-				rp.updatePresence(db, types.PresenceUnavailable.String(), p.UserID)
-				rp.presence.Delete(key)
+				// p.Presence is what the client requested; ClientFields holds
+				// the effective value that was stored.
+				if p.ClientFields.Presence != types.PresenceUnavailable.String() {
+					rp.updatePresence(db, types.PresenceUnavailable.String(), p.UserID)
+				}
+				if current, ok := rp.presence.Load(key); ok {
+					if latest, ok := current.(types.PresenceInternal); ok && latest.Presence == p.Presence && latest.LastActiveTS == p.LastActiveTS {
+						rp.presence.CompareAndDelete(key, current)
+					}
+				}
 			}
 			return true
 		})
+		lastPresence.prune(cleanupTime, rp.presence)
 		if !process.Sleep(rp.ctx, cleanupTime) {
 			return
 		}
@@ -153,8 +164,51 @@ func (rp *RequestPool) cleanPresence(db storage.Presence, cleanupTime time.Durat
 // Set a unix timestamp of when it last saw the types.
 // This way it can filter based on time.
 type PresenceMap struct {
-	mu   sync.Mutex
-	seen map[string]map[types.Presence]time.Time
+	mu    sync.Mutex
+	seen  map[string]map[types.Presence]time.Time
+	users map[string]*userPresenceOrder
+}
+
+// userPresenceOrder orders the publishing of one user's presence updates.
+type userPresenceOrder struct {
+	// publish is held while an update is read, published and emitted.
+	publish sync.Mutex
+	// latest numbers the newest update. It is guarded by PresenceMap.mu.
+	latest   uint64
+	inFlight int
+}
+
+func (p *PresenceMap) prune(cleanupTime time.Duration, presence *sync.Map) {
+	p.mu.Lock()
+	users := make(map[string]*userPresenceOrder, len(p.users))
+	for userID, order := range p.users {
+		users[userID] = order
+	}
+	p.mu.Unlock()
+	now := time.Now()
+	for userID, order := range users {
+		if !order.publish.TryLock() {
+			continue
+		}
+		p.mu.Lock()
+		stale := p.users[userID] == order && order.inFlight == 0
+		if stale {
+			for _, seenAt := range p.seen[userID] {
+				if now.Sub(seenAt) <= cleanupTime {
+					stale = false
+					break
+				}
+			}
+		}
+		if stale {
+			if _, ok := presence.Load(userID); !ok {
+				delete(p.users, userID)
+				delete(p.seen, userID)
+			}
+		}
+		p.mu.Unlock()
+		order.publish.Unlock()
+	}
 }
 
 var lastPresence PresenceMap
@@ -182,10 +236,6 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		return
 	}
 
-	// lock the map to this thread
-	lastPresence.mu.Lock()
-	defer lastPresence.mu.Unlock()
-
 	if presence == "" {
 		presence = types.PresenceOnline.String()
 	}
@@ -201,6 +251,13 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		LastActiveTS: spec.AsTimestamp(time.Now()),
 	}
 
+	now := time.Now()
+
+	// Hold the global lock only for the in-memory presence bookkeeping. A database
+	// read, NATS publish or consumer emit below can block when the server is
+	// busy; keeping the mutex across them would stall every sync request on
+	// the server before it could even enter its response loop.
+	lastPresence.mu.Lock()
 	// make sure that the map is defined correctly as needed
 	if lastPresence.seen == nil {
 		lastPresence.seen = make(map[string]map[types.Presence]time.Time)
@@ -209,12 +266,12 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		lastPresence.seen[userID] = make(map[types.Presence]time.Time)
 	}
 
-	now := time.Now()
 	// update time for each presence
 	lastPresence.seen[userID][presenceID] = now
 
 	// Default to unknown presence
 	presenceToSet := types.PresenceUnknown
+	checkOfflineAgain := false
 	switch {
 	case explicit:
 		presenceToSet = presenceID
@@ -229,16 +286,45 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		// only set offline status if there is no known online devices
 		// clients may set offline to attempt to not alter the online status of the user
 		presenceToSet = types.PresenceOffline
+		checkOfflineAgain = checkAgain
+	}
+	if lastPresence.users == nil {
+		lastPresence.users = make(map[string]*userPresenceOrder)
+	}
+	order := lastPresence.users[userID]
+	if order == nil {
+		order = &userPresenceOrder{}
+		lastPresence.users[userID] = order
+	}
+	order.latest++
+	order.inFlight++
+	generation := order.latest
+	lastPresence.mu.Unlock()
 
-		if checkAgain {
-			// after a timeout, check presence again to make sure it gets set as offline sooner or later
-			process.Go(rp.ctx, func() {
-				if !process.Sleep(rp.ctx, presenceTimeout) {
-					return
-				}
-				rp.updatePresenceInternal(db, types.PresenceOffline.String(), userID, false, false)
-			})
-		}
+	if checkOfflineAgain {
+		// after a timeout, check presence again to make sure it gets set as offline sooner or later
+		process.Go(rp.ctx, func() {
+			if !process.Sleep(rp.ctx, presenceTimeout) {
+				return
+			}
+			rp.updatePresenceInternal(db, types.PresenceOffline.String(), userID, false, false)
+		})
+	}
+
+	// A slow older update must not overwrite a newer one, so publish one update
+	// per user at a time and drop any that were overtaken while waiting.
+	order.publish.Lock()
+	defer func() {
+		order.publish.Unlock()
+		lastPresence.mu.Lock()
+		order.inFlight--
+		lastPresence.mu.Unlock()
+	}()
+	lastPresence.mu.Lock()
+	superseded := generation != order.latest
+	lastPresence.mu.Unlock()
+	if superseded {
+		return
 	}
 
 	// ensure we also send the current status_msg to federated servers and not nil
@@ -260,6 +346,19 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 			return
 		}
 	}
+	// The in-memory cache only covers this Sync API process. In a multi-instance
+	// deployment another process may already have written the same effective
+	// state, so use the shared presence row to suppress redundant federation
+	// refreshes as well.
+	if err == nil && len(dbPresence) > 0 && dbPresence[0] != nil {
+		old := dbPresence[0]
+		statusUnchanged := equalPresenceStatus(old.ClientFields.StatusMsg, newPresence.ClientFields.StatusMsg)
+		nowTS := spec.AsTimestamp(time.Now())
+		if old.Presence == presenceToSet && statusUnchanged &&
+			(nowTS <= old.LastActiveTS || nowTS-old.LastActiveTS <= spec.Timestamp(time.Minute.Milliseconds())) {
+			return
+		}
+	}
 
 	if err := rp.producer.SendPresence(userID, presenceToSet, newPresence.ClientFields.StatusMsg); err != nil {
 		logrus.WithError(err).Error("Unable to publish presence message from sync")
@@ -272,6 +371,13 @@ func (rp *RequestPool) updatePresenceInternal(db storage.Presence, presence stri
 		rp.ctx, userID, presenceToSet, newPresence.ClientFields.StatusMsg,
 		spec.AsTimestamp(time.Now()), true,
 	)
+}
+
+func equalPresenceStatus(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func (rp *RequestPool) updateLastSeen(req *http.Request, device *userapi.Device) {

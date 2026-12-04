@@ -124,6 +124,15 @@ type DatabaseTransaction interface {
 	// before a stream position, for backward pagination from a stream token. When includeBackfilled
 	// is set, backfilled events excluded from sync are also returned, up to the token's position.
 	GetEventsBeforeStreamPosition(ctx context.Context, maxStreamPos types.StreamPosition, to *types.TopologyToken, roomID string, filter *synctypes.RoomEventFilter, includeBackfilled bool) (events []types.StreamEvent, start, end types.TopologyToken, err error)
+	// RoomLiveStartPosition returns the first delivered non-create state event's
+	// topological position, and false when the room has no such event.
+	RoomLiveStartPosition(ctx context.Context, roomID string) (types.StreamPosition, bool, error)
+	// LastExcludedEventAfterTopologyPosition returns the newest event excluded
+	// from sync after position and at or before through in the room's topology.
+	LastExcludedEventAfterTopologyPosition(ctx context.Context, roomID string, position, through types.TopologyToken) (types.TopologyToken, bool, error)
+	// ProspectiveEventPosition returns the topological position the event would
+	// receive from the stored positions of its prev events.
+	ProspectiveEventPosition(ctx context.Context, event *rstypes.HeaderedEvent) (types.StreamPosition, error)
 	// EventPositionInTopology returns the depth and stream position of the given event.
 	EventPositionInTopology(ctx context.Context, eventID string) (types.TopologyToken, error)
 	// EventPositionByStreamPosition resolves an event's current topology
@@ -178,6 +187,8 @@ type Database interface {
 	SlidingSync
 
 	NewDatabaseSnapshot(ctx context.Context) (*shared.DatabaseTransaction, error)
+	// NewDatabaseReader reads without holding a connection between queries.
+	NewDatabaseReader(ctx context.Context) *shared.DatabaseTransaction
 	NewDatabaseTransaction(ctx context.Context) (*shared.DatabaseTransaction, error)
 
 	// Events lookups a list of event by their event ID.
@@ -196,9 +207,28 @@ type Database interface {
 		addStateEventIDs []string, removeStateEventIDs []string, transactionID *api.TransactionID, excludeFromSync bool,
 		historyVisibility gomatrixserverlib.HistoryVisibility, purgePrevEventIDs ...string,
 	) (types.StreamPosition, error)
+	// WriteOldEvent classifies an old event inside the transaction that stores
+	// its stream and topology positions. The classifier runs again on retries.
+	// Classification failures are wrapped with tables.ErrEventSyncClassification
+	// and roll back the write. Like WriteEvent, it must be called serially.
+	WriteOldEvent(ctx context.Context, ev *rstypes.HeaderedEvent, historyVisibility gomatrixserverlib.HistoryVisibility,
+		classifier tables.EventSyncClassifier, purgePrevEventIDs ...string) (types.StreamPosition, error)
 	// UpdateEventJSON replaces the serialized event for an event already in the
 	// sync timeline, for example when backfill discovers its redaction later.
 	UpdateEventJSON(ctx context.Context, eventID string, event *rstypes.HeaderedEvent) error
+	// ReplaceEventJSON restores event content from a roomserver copy after the
+	// caller has checked its content hash. The roomserver copy's signatures are
+	// not necessarily verified; each sync row keeps its own unsigned metadata
+	// and signatures. In dry-run mode it performs no writes and returns the
+	// statuses and hashes that would be written. Statuses distinguish updated,
+	// would-update, missing, redacted, and skipped rows.
+	ReplaceEventJSON(ctx context.Context, eventID string, event *rstypes.HeaderedEvent, dryRun bool) (outputStatus, stateStatus, outputHash, stateHash string, err error)
+	// UpdateUnredactedEventJSON writes only if the stored JSON still matches
+	// expectedJSON and the stored event is not redacted.
+	UpdateUnredactedEventJSON(ctx context.Context, eventID string, expectedJSON []byte, event *rstypes.HeaderedEvent) (bool, error)
+	// SelectRoomEventsAfterID returns up to limit stored events of a room with a row id greater than
+	// afterID, in row id order, including events excluded from sync. limit must be positive.
+	SelectRoomEventsAfterID(ctx context.Context, roomID string, afterID types.StreamPosition, limit int) ([]types.StreamEvent, error)
 	// PurgeBackwardExtremitiesForEvent deletes any backward extremities in the room that cite prevEventID as the missing event.
 	PurgeBackwardExtremitiesForEvent(ctx context.Context, roomID, prevEventID string) error
 	// PurgeBackwardExtremitiesForEvents is PurgeBackwardExtremitiesForEvent for many events in one transaction.
@@ -272,7 +302,7 @@ type Database interface {
 	// PopulateRoomStateAfterResync populates the sync API's current_room_state table after a
 	// partial state resync completes (MSC3706). This is needed because state events stored as
 	// outliers don't go through the normal WriteEvent flow that populates this table.
-	PopulateRoomStateAfterResync(ctx context.Context, stateEvents []*rstypes.HeaderedEvent) (types.StreamPosition, error)
+	PopulateRoomStateAfterResync(ctx context.Context, stateEvents []*rstypes.HeaderedEvent, joinedUserIDs []string) (types.StreamPosition, error)
 }
 
 type Presence interface {
@@ -306,6 +336,9 @@ type SlidingSync interface {
 	CreateConnectionPosition(ctx context.Context, connectionKey int64) (connectionPosition int64, err error)
 	// ValidateConnectionPosition checks if a position token is valid for a connection
 	ValidateConnectionPosition(ctx context.Context, connectionPosition int64, expectedConnectionKey int64) error
+	// MarkConnectionPositionComplete records that a position was fully written
+	// and handed to the client.
+	MarkConnectionPositionComplete(ctx context.Context, connectionKey, connectionPosition int64) error
 
 	// ===== Stream Management (Delta Tracking) =====
 	// GetConnectionStreams retrieves all stream states for a connection (latest across all positions).
@@ -318,7 +351,8 @@ type SlidingSync interface {
 	GetConnectionStreamsByPosition(ctx context.Context, connectionPosition int64) (map[string]map[string]*types.SlidingSyncStreamState, error)
 	// UpdateConnectionStream stores stream state for a room at a position
 	UpdateConnectionStream(ctx context.Context, connectionPosition int64, roomID, stream, roomStatus, lastToken string) error
-	// DeleteOtherConnectionPositions removes all positions except the specified one (cleanup like Synapse)
+	// DeleteOtherConnectionPositions removes positions older than the acknowledged
+	// one, and newer positions that never completed.
 	DeleteOtherConnectionPositions(ctx context.Context, connectionKey int64, keepPosition int64) error
 	// DeleteConnectionReceipts removes all delivered receipt state for a connection
 	// This should be called on fresh sync (no pos token) to ensure receipts are re-delivered

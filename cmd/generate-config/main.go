@@ -109,6 +109,9 @@ func main() {
 			// Exercise MSC4521 reconciliation. The rezzy build enables the
 			// endpoints; a non-rezzy build does not register them.
 			cfg.FederationAPI.MSC4521Enabled = true
+			// Complement expects a server which was paused or cut off to catch up
+			// within seconds.
+			cfg.FederationAPI.MSC4521CatchUpInterval = time.Second
 			// Allow allow networks when running in CI, as otherwise connections
 			// to other servers might be blocked when running Complement/Sytest.
 			cfg.FederationAPI.DenyNetworkCIDRs = []string{}
@@ -128,10 +131,10 @@ func main() {
 			cfg.ClientAPI.RegistrationDisabled = false
 			cfg.ClientAPI.OpenRegistrationWithoutVerificationEnabled = true
 			cfg.ClientAPI.RegistrationSharedSecret = "complement"
-			cfg.Global.Presence = config.PresenceOptions{
-				EnableInbound:  true,
-				EnableOutbound: true,
-			}
+			// Set the flags only: replacing the struct would zero
+			// federation_interval, which the loader rejects.
+			cfg.Global.Presence.EnableInbound = true
+			cfg.Global.Presence.EnableOutbound = true
 			cfg.SyncAPI.Fulltext = config.Fulltext{
 				Enabled:   true,
 				IndexPath: config.Path(filepath.Join(*dirPath, "searchindex")),

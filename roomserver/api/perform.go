@@ -173,7 +173,11 @@ type PerformBackfillResponse struct {
 	Events []*types.HeaderedEvent `json:"events"`
 	// RedactedEvents carries redacted copies of targets that may already exist
 	// in the sync timeline but were not included in this backfill batch.
-	RedactedEvents    map[string]*types.HeaderedEvent     `json:"redacted_events,omitempty"`
+	RedactedEvents map[string]*types.HeaderedEvent `json:"redacted_events,omitempty"`
+	// ExcludedEvents are stored events that were deliberately left out of the
+	// response, for example because authorization failed. Sync must clear their
+	// backward-extremity markers so the backfill cursor can move past them.
+	ExcludedEvents    []string                            `json:"excluded_events,omitempty"`
 	HistoryVisibility gomatrixserverlib.HistoryVisibility `json:"history_visibility"`
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	federationAPI "codefloe.com/pat-s/zendrite/federationapi/api"
+	"codefloe.com/pat-s/zendrite/federationapi/producers"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
@@ -202,6 +203,7 @@ func SendJoin(
 	rsAPI api.FederationRoomserverAPI,
 	fsAPI federationAPI.ClientFederationAPI,
 	keys gomatrixserverlib.JSONVerifier,
+	producer *producers.SyncAPIProducer,
 	roomID spec.RoomID,
 	eventID string,
 ) util.JSONResponse {
@@ -361,6 +363,29 @@ func SendJoin(
 		}
 	}
 
+	// The roomserver has accepted the join before this response is sent, but
+	// the sync API projects roomserver output asynchronously. Wait for that
+	// projection so a client that observes the join immediately can read it
+	// through /messages. AlreadyJoined only means the user is currently in the
+	// room, so only wait for a repeated event when the roomserver already has
+	// that exact event and has not rejected it. This is best-effort: the join is
+	// already committed, so a sync API timeout must not fail the request.
+	if producer != nil {
+		waitForVisibility := !response.AlreadyJoined
+		if !waitForVisibility && joinEventIsCurrentMembership(
+			httpReq.Context(), rsAPI, roomID, response.JoinEvent.SenderID(), eventID,
+		) {
+			waitForVisibility = true
+		}
+		if waitForVisibility {
+			if err := producer.WaitForEventVisibility(httpReq.Context(), eventID); err != nil {
+				util.GetLogger(httpReq.Context()).WithError(err).
+					WithField("event_id", eventID).
+					Warn("send_join: join accepted but not yet visible to the sync API")
+			}
+		}
+	}
+
 	// sort events deterministically by depth (lower is earlier)
 	// We also do this because sytest's basic federation server isn't good at using the correct
 	// state if these lists are randomized, resulting in flakey tests. :(
@@ -399,6 +424,22 @@ func SendJoin(
 			ServersInRoom:  serversInRoom,
 		},
 	}
+}
+
+// joinEventIsCurrentMembership reports whether the repeated event is the
+// sender's current join event. AlreadyJoined alone only says that the sender
+// has a current join; a stored outlier or a different new join is insufficient.
+func joinEventIsCurrentMembership(
+	ctx context.Context, rsAPI api.FederationRoomserverAPI, roomID spec.RoomID,
+	senderID spec.SenderID, eventID string,
+) bool {
+	var membership api.QueryMembershipForUserResponse
+	if err := rsAPI.QueryMembershipForSenderID(ctx, roomID, senderID, &membership); err != nil {
+		util.GetLogger(ctx).WithError(err).WithField("event_id", eventID).
+			Debug("send_join: failed to check whether the repeated join is current membership")
+		return false
+	}
+	return membership.IsInRoom && membership.Membership == spec.Join && membership.EventID == eventID
 }
 
 // partialSendJoinState keeps non-membership state and, for unnamed rooms, up to

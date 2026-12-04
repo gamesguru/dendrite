@@ -15,6 +15,7 @@ import (
 	"github.com/matrix-org/util"
 
 	"codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/syncapi/internal"
 	"codefloe.com/pat-s/zendrite/syncapi/storage"
 	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
 	"codefloe.com/pat-s/zendrite/syncapi/types"
@@ -71,8 +72,18 @@ func GetMemberships(
 		}
 	}
 
+	atToken, atErr := parseMembershipAtToken(at)
+	// Without a usable "at", a user who left gets the members as of leaving.
+	atLeave := atErr != nil && !queryRes.IsInRoom
+	if atLeave {
+		// The sync API may not have the leave event yet. Wait before taking the
+		// snapshot, which might never see it.
+		internal.WaitForMembershipInTopology(req.Context(), syncDB, queryRes.EventID)
+	}
+
 	db, err := syncDB.NewDatabaseSnapshot(req.Context())
 	if err != nil {
+		util.GetLogger(req.Context()).WithError(err).Error("syncDB.NewDatabaseSnapshot failed")
 		return util.JSONResponse{
 			Code: http.StatusInternalServerError,
 			JSON: spec.InternalServerError{},
@@ -80,10 +91,9 @@ func GetMemberships(
 	}
 	defer db.Rollback() //nolint:errcheck
 
-	atToken, err := parseMembershipAtToken(at)
-	if err != nil {
+	if atErr != nil {
 		atToken = types.TopologyToken{Depth: math.MaxInt64, PDUPosition: math.MaxInt64}
-		if queryRes.HasBeenInRoom && !queryRes.IsInRoom {
+		if atLeave {
 			// If you have left the room then this will be the members of the room when you left.
 			atToken, err = db.EventPositionInTopology(req.Context(), queryRes.EventID)
 			if err != nil {

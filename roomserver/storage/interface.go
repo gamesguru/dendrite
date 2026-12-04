@@ -25,6 +25,8 @@ import (
 type Database interface {
 	UserRoomKeys
 	ReportedEvents
+	// HasValidatedRedactionForEvent reports whether any redaction of the event is validated.
+	HasValidatedRedactionForEvent(ctx context.Context, eventID string) (bool, error)
 	// SetUserErased marks a local user as erased (MSC4025), or clears the
 	// mark when the account is reactivated.
 	SetUserErased(ctx context.Context, userID string, erased bool) error
@@ -124,10 +126,11 @@ type Database interface {
 	// Lookup the event IDs for a batch of event numeric IDs.
 	// Returns an error if the retrieval went wrong.
 	EventIDs(ctx context.Context, eventNIDs []types.EventNID) (map[types.EventNID]string, error)
-	// EventIDsInRoom returns the room's non-rejected timeline event IDs with
-	// a state snapshot, excluding outliers. Events still waiting for state
-	// (for example a backfill entry with no snapshot yet) are omitted until
-	// they gain one. This is the event set MSC4521 reconciles.
+	// EventIDsInRoom returns the room's non-rejected event IDs, including
+	// outliers and events still waiting for a state snapshot. A join stores
+	// the room's state and auth chain as outliers, and those events are part
+	// of the room even though they are not timeline entries yet. This is the
+	// event set MSC4521 reconciles.
 	EventIDsInRoom(ctx context.Context, roomNID types.RoomNID) ([]string, error)
 	// Opens and returns a room updater, which locks the room and opens a transaction.
 	// The GetRoomUpdater must have Commit or Rollback called on it if this doesn't return an error.
@@ -274,13 +277,24 @@ type Database interface {
 	// we did, as opposed to those listed in the state we joined with, and all the users
 	// currently joined to it.
 	GetMembersJoinedAfterPartialJoin(ctx context.Context, roomNID types.RoomNID) (later, joined []string, err error)
-	// ClearRoomPartialState removes the partial state flag from a room after state has been fully synced
+	// ClearRoomPartialState removes the partial state flag from a room
 	// Returns the device list stream ID that was stored at join time for device list replay
 	ClearRoomPartialState(ctx context.Context, roomNID types.RoomNID) (deviceListStreamID int64, err error)
+	// ResyncStateNID returns the state snapshot recorded after the room's last
+	// partial state resync, or 0 if the room has never been resynced. A nonzero
+	// value means events received during the partial window can still hold
+	// before-state snapshots that the resync could not recompute.
+	ResyncStateNID(ctx context.Context, roomNID types.RoomNID) (types.StateSnapshotNID, error)
+	// StateSnapshotsIncomplete reports whether local event snapshots may include
+	// incomplete state from a partial-state period, even after that period ends.
+	StateSnapshotsIncomplete(ctx context.Context, roomNID types.RoomNID) (bool, error)
 	// GetPartialStateDeviceListStreamID returns the device list stream ID for a partial state room
 	GetPartialStateDeviceListStreamID(ctx context.Context, roomNID types.RoomNID) (int64, error)
 	// GetAllPartialStateRooms returns all rooms that currently have partial state
 	GetAllPartialStateRooms(ctx context.Context) ([]types.RoomNID, error)
+	// GetPartialStateRoomIDs returns the IDs of all rooms that currently have
+	// partial state, using a fixed number of queries rather than one per room.
+	GetPartialStateRoomIDs(ctx context.Context) ([]string, error)
 	// RoomIDFromNID returns the room ID for a given room NID
 	RoomIDFromNID(ctx context.Context, roomNID types.RoomNID) (string, error)
 }
@@ -305,6 +319,8 @@ type UserRoomKeys interface {
 type RoomDatabase interface {
 	EventDatabase
 	UserRoomKeys
+	// HasValidatedRedactionForEvent reports whether any redaction of the event is validated.
+	HasValidatedRedactionForEvent(ctx context.Context, eventID string) (bool, error)
 	AssignRoomNID(ctx context.Context, roomID spec.RoomID, roomVersion gomatrixserverlib.RoomVersion) (roomNID types.RoomNID, err error)
 	// RoomInfo returns room information for the given room ID, or nil if there is no room.
 	RoomInfo(ctx context.Context, roomID string) (*types.RoomInfo, error)

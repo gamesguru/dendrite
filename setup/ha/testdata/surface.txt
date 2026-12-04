@@ -20,6 +20,7 @@ column federationsender_notary_server_keys_metadata | key_id | text | NO |
 column federationsender_notary_server_keys_metadata | notary_id | bigint | NO |
 column federationsender_notary_server_keys_metadata | server_name | text | NO |
 column federationsender_notary_server_keys_retention | corroborated | boolean | NO |
+column federationsender_notary_server_keys_retention | event_backed | boolean | NO | false
 column federationsender_notary_server_keys_retention | expired_ts | bigint | NO |
 column federationsender_notary_server_keys_retention | key_id | text | NO |
 column federationsender_notary_server_keys_retention | server_name | text | NO |
@@ -43,6 +44,12 @@ column federationsender_relay_servers | server_name | text | NO |
 column federationsender_retry_state | failure_count | integer | NO | 0
 column federationsender_retry_state | retry_until | bigint | NO | 0
 column federationsender_retry_state | server_name | text | NO |
+column keydb_server_key_bodies | expired_ts | bigint | NO |
+column keydb_server_key_bodies | server_key | text | NO |
+column keydb_server_key_bodies | server_key_id | text | NO |
+column keydb_server_key_bodies | server_name | text | NO |
+column keydb_server_key_bodies | server_name_and_key_id | text | NO |
+column keydb_server_key_bodies | valid_until_ts | bigint | NO |
 column keydb_server_keys | expired_ts | bigint | NO |
 column keydb_server_keys | server_key | text | NO |
 column keydb_server_keys | server_key_id | text | NO |
@@ -197,6 +204,7 @@ column roomserver_rooms | room_id | text | NO |
 column roomserver_rooms | room_nid | bigint | NO | nextval('roomserver_room_nid_seq'::regclass)
 column roomserver_rooms | room_version | text | NO |
 column roomserver_rooms | state_snapshot_nid | bigint | NO | 0
+column roomserver_rooms | state_snapshots_incomplete | boolean | NO | false
 column roomserver_state_block | event_nids | ARRAY | NO |
 column roomserver_state_block | state_block_hash | bytea | YES |
 column roomserver_state_block | state_block_nid | bigint | NO | nextval('roomserver_state_block_nid_seq'::regclass)
@@ -317,6 +325,7 @@ column syncapi_sliding_sync_connection_lists | room_ids | text | NO |
 column syncapi_sliding_sync_connection_positions | connection_key | bigint | NO |
 column syncapi_sliding_sync_connection_positions | connection_position | bigint | NO | nextval('syncapi_sliding_sync_connection_positio_connection_position_seq'::regclass)
 column syncapi_sliding_sync_connection_positions | created_ts | bigint | NO |
+column syncapi_sliding_sync_connection_positions | incomplete | boolean | NO | false
 column syncapi_sliding_sync_connection_receipts | connection_key | bigint | NO |
 column syncapi_sliding_sync_connection_receipts | last_delivered_event_id | text | NO |
 column syncapi_sliding_sync_connection_receipts | last_delivered_ts | bigint | NO |
@@ -457,12 +466,31 @@ column userapi_key_backups | version | text | NO |
 column userapi_login_tokens | token | text | NO |
 column userapi_login_tokens | token_expires_at | timestamp without time zone | NO |
 column userapi_login_tokens | user_id | text | NO |
+column userapi_notification_depth_checkpoints | event_id | text | NO |
+column userapi_notification_depth_checkpoints | room_depth | bigint | NO |
+column userapi_notification_depth_checkpoints | room_id | text | NO |
+column userapi_notification_depth_checkpoints | updated_ts | bigint | NO |
+column userapi_notification_depth_walks | event_id | text | NO |
+column userapi_notification_depth_walks | progress_json | text | NO |
+column userapi_notification_depth_walks | room_id | text | NO |
+column userapi_notification_depth_walks | updated_ts | bigint | NO |
 column userapi_notification_events | event_id | text | NO |
 column userapi_notification_events | notification_id | bigint | NO |
+column userapi_notification_events | origin_ts | bigint | NO | 0
+column userapi_notification_events | room_depth | bigint | NO | '-1'::integer
 column userapi_notification_events | room_id | text | NO |
 column userapi_notification_events | stream_pos | bigint | NO |
 column userapi_notification_events | thread_id | text | NO |
 column userapi_notification_receipt_locks | room_id | text | NO |
+column userapi_notification_receipt_positions | localpart | text | NO |
+column userapi_notification_receipt_positions | notification_id | bigint | NO |
+column userapi_notification_receipt_positions | origin_ts | bigint | NO |
+column userapi_notification_receipt_positions | receipt_event_id | text | NO | ''::text
+column userapi_notification_receipt_positions | room_depth | bigint | NO | '-1'::integer
+column userapi_notification_receipt_positions | room_id | text | NO |
+column userapi_notification_receipt_positions | server_name | text | NO |
+column userapi_notification_receipt_positions | stream_pos | bigint | NO | 0
+column userapi_notification_receipt_positions | thread_id | text | NO |
 column userapi_notifications | event_id | text | NO |
 column userapi_notifications | highlight | boolean | NO |
 column userapi_notifications | id | bigint | NO | nextval('userapi_notifications_id_seq'::regclass)
@@ -539,6 +567,7 @@ index federationsender_inbound_peeks | federationsender_inbound_peeks_room_id_se
 index federationsender_joined_hosts | federatonsender_joined_hosts_event_id_idx | CREATE UNIQUE INDEX federatonsender_joined_hosts_event_id_idx ON public.federationsender_joined_hosts USING btree (event_id)
 index federationsender_joined_hosts | federatonsender_joined_hosts_room_id_idx | CREATE INDEX federatonsender_joined_hosts_room_id_idx ON public.federationsender_joined_hosts USING btree (room_id)
 index federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_pkey1 | CREATE UNIQUE INDEX federationsender_notary_server_keys_json_pkey1 ON public.federationsender_notary_server_keys_json USING btree (notary_id)
+index federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_server_name_idx | CREATE INDEX federationsender_notary_server_keys_json_server_name_idx ON public.federationsender_notary_server_keys_json USING btree (server_name)
 index federationsender_notary_server_keys_metadata | federationsender_notary_server_keys_meta_server_name_key_id_key | CREATE UNIQUE INDEX federationsender_notary_server_keys_meta_server_name_key_id_key ON public.federationsender_notary_server_keys_metadata USING btree (server_name, key_id)
 index federationsender_notary_server_keys_retention | federationsender_notary_server_keys_rete_server_name_key_id_key | CREATE UNIQUE INDEX federationsender_notary_server_keys_rete_server_name_key_id_key ON public.federationsender_notary_server_keys_retention USING btree (server_name, key_id)
 index federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | CREATE UNIQUE INDEX federationsender_outbound_peeks_room_id_server_name_peek_id_key ON public.federationsender_outbound_peeks USING btree (room_id, server_name, peek_id)
@@ -552,6 +581,8 @@ index federationsender_queue_pdus | federationsender_queue_pdus_server_name_idx 
 index federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | CREATE UNIQUE INDEX federationsender_relay_server_server_name_relay_server_name_key ON public.federationsender_relay_servers USING btree (server_name, relay_server_name)
 index federationsender_relay_servers | federationsender_relay_servers_server_name_idx | CREATE INDEX federationsender_relay_servers_server_name_idx ON public.federationsender_relay_servers USING btree (server_name)
 index federationsender_retry_state | federationsender_retry_state_pkey | CREATE UNIQUE INDEX federationsender_retry_state_pkey ON public.federationsender_retry_state USING btree (server_name)
+index keydb_server_key_bodies | keydb_server_key_bodies_name_and_key_id | CREATE INDEX keydb_server_key_bodies_name_and_key_id ON public.keydb_server_key_bodies USING btree (server_name_and_key_id)
+index keydb_server_key_bodies | keydb_server_key_bodies_pkey | CREATE UNIQUE INDEX keydb_server_key_bodies_pkey ON public.keydb_server_key_bodies USING btree (server_name, server_key_id, server_key)
 index keydb_server_keys | keydb_server_keys_unique | CREATE UNIQUE INDEX keydb_server_keys_unique ON public.keydb_server_keys USING btree (server_name, server_key_id)
 index keydb_server_keys | keydb_server_name_and_key_id | CREATE INDEX keydb_server_name_and_key_id ON public.keydb_server_keys USING btree (server_name_and_key_id)
 index keyserver_cross_signing_keys | keyserver_cross_signing_keys_pkey | CREATE UNIQUE INDEX keyserver_cross_signing_keys_pkey ON public.keyserver_cross_signing_keys USING btree (user_id, key_type)
@@ -717,9 +748,13 @@ index userapi_key_backups | userapi_key_backups_idx | CREATE UNIQUE INDEX userap
 index userapi_key_backups | userapi_key_backups_versions_idx | CREATE INDEX userapi_key_backups_versions_idx ON public.userapi_key_backups USING btree (user_id, version)
 index userapi_login_tokens | userapi_login_tokens_expiration_idx | CREATE INDEX userapi_login_tokens_expiration_idx ON public.userapi_login_tokens USING btree (token_expires_at)
 index userapi_login_tokens | userapi_login_tokens_pkey | CREATE UNIQUE INDEX userapi_login_tokens_pkey ON public.userapi_login_tokens USING btree (token)
+index userapi_notification_depth_checkpoints | userapi_notification_depth_checkpoints_pkey | CREATE UNIQUE INDEX userapi_notification_depth_checkpoints_pkey ON public.userapi_notification_depth_checkpoints USING btree (room_id, event_id)
+index userapi_notification_depth_walks | userapi_notification_depth_walks_pkey | CREATE UNIQUE INDEX userapi_notification_depth_walks_pkey ON public.userapi_notification_depth_walks USING btree (room_id, event_id)
 index userapi_notification_events | userapi_notification_events_pkey | CREATE UNIQUE INDEX userapi_notification_events_pkey ON public.userapi_notification_events USING btree (room_id, event_id)
 index userapi_notification_events | userapi_notification_events_thread_idx | CREATE INDEX userapi_notification_events_thread_idx ON public.userapi_notification_events USING btree (room_id, thread_id)
 index userapi_notification_receipt_locks | userapi_notification_receipt_locks_pkey | CREATE UNIQUE INDEX userapi_notification_receipt_locks_pkey ON public.userapi_notification_receipt_locks USING btree (room_id)
+index userapi_notification_receipt_positions | userapi_notification_receipt_positions_pkey | CREATE UNIQUE INDEX userapi_notification_receipt_positions_pkey ON public.userapi_notification_receipt_positions USING btree (room_id, localpart, server_name, thread_id)
+index userapi_notification_receipt_positions | userapi_notification_receipt_positions_room_idx | CREATE INDEX userapi_notification_receipt_positions_room_idx ON public.userapi_notification_receipt_positions USING btree (room_id, thread_id, origin_ts)
 index userapi_notifications | userapi_notification_localpart_id_idx | CREATE INDEX userapi_notification_localpart_id_idx ON public.userapi_notifications USING btree (localpart, server_name, id)
 index userapi_notifications | userapi_notification_localpart_room_id_event_id_idx | CREATE INDEX userapi_notification_localpart_room_id_event_id_idx ON public.userapi_notifications USING btree (localpart, server_name, room_id, event_id)
 index userapi_notifications | userapi_notification_localpart_room_id_id_idx | CREATE INDEX userapi_notification_localpart_room_id_id_idx ON public.userapi_notifications USING btree (localpart, server_name, room_id, id)
@@ -750,6 +785,7 @@ constraint federationsender_notary_server_keys_retention | federationsender_nota
 constraint federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | UNIQUE (room_id, server_name, peek_id)
 constraint federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | UNIQUE (server_name, relay_server_name)
 constraint federationsender_retry_state | federationsender_retry_state_pkey | PRIMARY KEY (server_name)
+constraint keydb_server_key_bodies | keydb_server_key_bodies_pkey | PRIMARY KEY (server_name, server_key_id, server_key)
 constraint keydb_server_keys | keydb_server_keys_unique | UNIQUE (server_name, server_key_id)
 constraint keyserver_cross_signing_keys | keyserver_cross_signing_keys_pkey | PRIMARY KEY (user_id, key_type)
 constraint keyserver_cross_signing_sigs | keyserver_cross_signing_sigs_pkey | PRIMARY KEY (origin_user_id, origin_key_id, target_user_id, target_key_id)
@@ -844,8 +880,11 @@ constraint userapi_delayed_events | userapi_delayed_events_pkey | PRIMARY KEY (d
 constraint userapi_devices | userapi_devices_pkey | PRIMARY KEY (access_token)
 constraint userapi_external_ids | userapi_external_ids_pkey | PRIMARY KEY (provider_id, external_id)
 constraint userapi_login_tokens | userapi_login_tokens_pkey | PRIMARY KEY (token)
+constraint userapi_notification_depth_checkpoints | userapi_notification_depth_checkpoints_pkey | PRIMARY KEY (room_id, event_id)
+constraint userapi_notification_depth_walks | userapi_notification_depth_walks_pkey | PRIMARY KEY (room_id, event_id)
 constraint userapi_notification_events | userapi_notification_events_pkey | PRIMARY KEY (room_id, event_id)
 constraint userapi_notification_receipt_locks | userapi_notification_receipt_locks_pkey | PRIMARY KEY (room_id)
+constraint userapi_notification_receipt_positions | userapi_notification_receipt_positions_pkey | PRIMARY KEY (room_id, localpart, server_name, thread_id)
 constraint userapi_notifications | userapi_notifications_pkey | PRIMARY KEY (id)
 constraint userapi_openid_tokens | userapi_openid_tokens_pkey | PRIMARY KEY (token)
 constraint userapi_pending_notification_receipts | userapi_pending_notification_receipts_pkey | PRIMARY KEY (room_id, event_id, localpart, server_name, thread_id)
@@ -887,7 +926,9 @@ sequence userapi_device_session_id_seq | bigint | 1
 sequence userapi_key_backup_versions_seq | bigint | 1
 sequence userapi_notifications_id_seq | bigint | 1
 sequence userapi_pushers_id_seq | bigint | 1
+migration federationapi: add event_backed to notary key retention
 migration federationapi: add expiresat column
+migration federationapi: backfill retained server key bodies
 migration federationsender: drop federationsender_rooms
 migration keyserver: cross signing signature indexes
 migration keyserver: refactor key changes
@@ -895,6 +936,7 @@ migration mediaapi: add unused_expires_ts for asynchronous uploads
 migration roomserver: add device_lists_stream_id to partial state rooms
 migration roomserver: add forgotten column
 migration roomserver: add resync_state_nid to rooms
+migration roomserver: add state_snapshots_incomplete to rooms
 migration roomserver: backfill annotations
 migration roomserver: drop column reference_sha from roomserver_events
 migration roomserver: drop column reference_sha from roomserver_prev_events
@@ -910,6 +952,7 @@ migration syncapi: create sliding sync room metadata tables
 migration syncapi: create sliding sync tables
 migration syncapi: drop sent_by_token
 migration syncapi: fix sequences
+migration syncapi: mark unfinished sliding sync positions
 migration syncapi: notification thread counts
 migration syncapi: rename dupe index (output_room_events)
 migration syncapi: restore event IDs of redacted output events
@@ -925,7 +968,13 @@ migration userapi: add is active
 migration userapi: add last_seen_ts
 migration userapi: add refresh tokens
 migration userapi: case-fold email 3PIDs
+migration userapi: notification depth checkpoints
+migration userapi: notification depth walk progress
+migration userapi: notification event origin timestamp
 migration userapi: notification event threads
+migration userapi: notification receipt positions
+migration userapi: notification room order
+migration userapi: notification room order recovery
 migration userapi: pending notification refreshes
 migration userapi: rename tables
 migration userapi: server names

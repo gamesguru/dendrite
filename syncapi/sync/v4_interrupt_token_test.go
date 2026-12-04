@@ -73,6 +73,10 @@ func (acknowledgeDB) UpdateConnectionListWindow(context.Context, int64, string, 
 	return nil
 }
 
+func (acknowledgeDB) MarkConnectionPositionComplete(context.Context, int64, int64) error {
+	return nil
+}
+
 func (acknowledgeDB) GetOrCreateRequiredStateID(context.Context, int64, string) (int64, error) {
 	return 1, nil
 }

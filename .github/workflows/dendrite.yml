@@ -178,8 +178,14 @@ jobs:
         with:
           # Optional: pass GITHUB_TOKEN to avoid rate limiting.
           token: ${{ secrets.GITHUB_TOKEN }}
-      - run: go test -json -v ./... 2>&1 | gotestfmt -hide all
+      # pipefail keeps a go test failure from being masked by gotestfmt.
+      # gotestfmt 2.5.0 panics on Go's JSON build-output events, so build
+      # output stays plain text, on stderr, outside the pipe.
+      - run: |
+          set -o pipefail
+          go test -json -v ./... | gotestfmt -hide all
         env:
+          GODEBUG: gotestjsonbuildtext=1
           POSTGRES_HOST: localhost
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -278,8 +284,12 @@ jobs:
           key: ${{ runner.os }}-go-stable-test-race-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-stable-test-race-
-      - run: go test -race -json -v -coverpkg=./... -coverprofile=cover.out $(go list ./... | grep -v /cmd/dendrite*) 2>&1 | gotestfmt -hide all
+      # See the unit test step for pipefail and GODEBUG.
+      - run: |
+          set -o pipefail
+          go test -race -json -v -coverpkg=./... -coverprofile=cover.out $(go list ./... | grep -v /cmd/dendrite*) | gotestfmt -hide all
         env:
+          GODEBUG: gotestjsonbuildtext=1
           POSTGRES_HOST: localhost
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -352,21 +362,15 @@ jobs:
       - name: Checkout Rezzy submodule
         run: git -C dendrite submodule update --init --depth 1 rezzy
 
-      # Run the Complement suite from the fork's MSC4521 branch at a pinned
-      # commit: it merges dev, which carries Zendrite's Complement fixes, and
-      # adds the MSC4521 tests, so one checkout runs both.
+      # Run the Complement suite from the head of the fork's MSC4521 branch.
       - name: Checkout complement
         shell: bash
         run: |
           set -euo pipefail
-          COMPLEMENT_COMMIT=aab262f
           git init complement
-          # The pinned MSC4521 merge is on GitLab; the GitHub mirror's branch
-          # does not contain this commit.
           git -C complement remote add origin https://gitlab.com/gamesguru/complement.git
-          git -C complement fetch --depth=100 origin guru/feat/msc4521-libminisketch-set-recon
-          commit=$(git -C complement rev-parse "${COMPLEMENT_COMMIT}^{commit}")
-          git -C complement checkout --detach "$commit"
+          git -C complement fetch origin
+          git -C complement checkout --detach origin/guru/feat/msc4521-libminisketch-set-recon
           test -f complement/go.mod
       # Build initial Dendrite image
       - name: Set up Docker Buildx
@@ -385,18 +389,18 @@ jobs:
             -f build/scripts/Complement${{ matrix.postgres }}.Dockerfile \
             -t complement-dendrite:${{ matrix.image }} .
 
-      # Run Complement. Only the MSC4521 cases that test this server's inbound
-      # endpoints run; the rest expect the homeserver to initiate reconciliation
-      # itself, which is not implemented yet, and tests/linkproxy checks that too.
+      # Run Complement. tests/msc4521 has its own command below, deliberately
+      # without -run: a name filter silently drops groups it does not list.
+      # tests/linkproxy is not run here.
       - run: |
           set -o pipefail &&
-          (go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
+          (set +e; \
+           go test -v -json -timeout 1h -tags zendrite_blacklist $(go list ./tests/... | grep -vE '(^|/)(msc(3389|4429|4500|4521)|linkproxy)$'); test_status=$?; \
            go test -v -json -timeout 1h -tags zendrite_blacklist -run '^TestMSC3389RedactionStripsRelationInOlderVersions$' ./tests/msc3389; target_status=$?; \
-           go test -v -json -timeout 45m -tags zendrite_blacklist -run 'TestMSC4521/(Primitives|Compatibility)' ./tests/msc4521/...; msc_status=$?; \
-           go test -v -json -timeout 15m -tags zendrite_blacklist -run 'TestMSC4521/(Convergence|Adversarial)/(ActiveRoom|NonMembersAndACLBlocked)' ./tests/msc4521/...; msc_status2=$?; \
+           go test -v -json -timeout 1h -tags zendrite_blacklist ./tests/msc4521/...; msc_status=$?; \
            if [ $test_status -ne 0 ]; then exit $test_status; fi; \
            if [ $target_status -ne 0 ]; then exit $target_status; fi; \
-           if [ $msc_status -ne 0 ]; then exit $msc_status; fi; exit $msc_status2) 2>&1 | gotestfmt -hide all
+           exit $msc_status) 2>&1 | gotestfmt -hide all
         shell: bash
         name: Run Complement Tests
         env:

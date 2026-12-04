@@ -26,6 +26,7 @@ type Database interface {
 
 	GetJoinedHosts(ctx context.Context, roomID string) ([]types.JoinedHost, error)
 	GetAllJoinedHosts(ctx context.Context) ([]spec.ServerName, error)
+	GetRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error)
 	// GetJoinedHostsForRooms returns the complete set of servers in the rooms given.
 	GetJoinedHostsForRooms(ctx context.Context, roomIDs []string, excludeSelf, excludeBlacklisted bool) ([]spec.ServerName, error)
 
@@ -88,6 +89,16 @@ type Database interface {
 	// GetNotaryKeysIncludingExpired is GetNotaryKeys without the check that a
 	// response's valid_until_ts is still in the future.
 	GetNotaryKeysIncludingExpired(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID) ([]gomatrixserverlib.ServerKeys, error)
+	// GetNotaryKeyHistory returns one page of retained responses for the server
+	// that contain one of optKeyIDs, including payloads superseded in metadata.
+	// An empty optKeyIDs matches every retained response, and limit <= 0 returns
+	// all remaining payloads. from is an opaque cursor returned by an earlier
+	// page; it remains valid when a payload is re-signed with a later
+	// valid_until_ts, and a plain canonical payload digest is accepted as a
+	// legacy cursor. The returned cursor is empty when no further payloads
+	// remain.
+	// Returns api.ErrUnknownHistoricalCursor when from is not a usable cursor.
+	GetNotaryKeyHistory(ctx context.Context, serverName spec.ServerName, optKeyIDs []gomatrixserverlib.KeyID, limit int, from string) ([]gomatrixserverlib.ServerKeys, string, error)
 	// DeleteExpiredEDUs cleans up expired EDUs
 	DeleteExpiredEDUs(ctx context.Context) error
 

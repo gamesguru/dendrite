@@ -8,14 +8,13 @@ Docker images for Dendrite are available from:
 ## Dockerfile
 
 The `Dockerfile` is a multistage file which can build Dendrite.
-From the root of the Dendrite repository, initialize the Rezzy submodule and
-ensure the hooked gomatrixserverlib checkout is at `../gmsl`, then run:
+From the root of the Dendrite repository, initialize the Rezzy submodule, then
+run:
 
 ```bash
 git submodule update --init rezzy
 docker buildx build --load \
   --build-context rezzy=./rezzy \
-  --build-context gmsl=../gmsl \
   -t pats22/dendrite:latest .
 ```
 
@@ -34,7 +33,6 @@ image:
 git submodule update --init rezzy
 docker buildx build --load \
   --build-context rezzy=./rezzy \
-  --build-context gmsl=../gmsl \
   -f build/scripts/ComplementRezzy.Dockerfile \
   -t complement-dendrite:rezzy .
 ```
@@ -50,22 +48,9 @@ wget -O - "https://github.com/gamesguru/complement/archive/refs/heads/${COMPLEME
 cd /tmp/complement-msc4521
 ```
 
-Zendrite implements the responder side and an explicit admin trigger, but not
-periodic outbound reconciliation yet. Run the responder-side tests with:
-
-```bash
-COMPLEMENT_BASE_IMAGE=complement-dendrite:rezzy \
-  go test -tags zendrite_blacklist -v -timeout 45m \
-  -run 'TestMSC4521/(Primitives|Compatibility)' ./tests/msc4521/...
-COMPLEMENT_BASE_IMAGE=complement-dendrite:rezzy \
-  go test -tags zendrite_blacklist -v -timeout 15m \
-  -run 'TestMSC4521/(Convergence|Adversarial)/(ActiveRoom|NonMembersAndACLBlocked)' \
-  ./tests/msc4521/...
-```
-
-The remaining convergence and adversarial tests expect the homeserver to
-initiate exchanges and will fail until outbound scheduling exists. Run them
-with:
+Zendrite implements both sides of the exchange: the responder endpoints, an
+explicit admin trigger, and a periodic outbound worker that reconciles every
+room with joined hosts. Run the whole suite with:
 
 ```bash
 COMPLEMENT_BASE_IMAGE=complement-dendrite:rezzy \

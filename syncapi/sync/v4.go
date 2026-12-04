@@ -8,6 +8,9 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +36,20 @@ import (
 )
 
 const maxSlidingSyncRequestEntries = 100
+
+// v4RequestHash fingerprints the semantic request content so retries can be
+// compared without logging room IDs, filters, or tokens. The long-poll timeout
+// is excluded: a retry that only shortens its deadline is still the same
+// question.
+func v4RequestHash(req types.SlidingSyncRequest) string {
+	req.Timeout = 0
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
+}
 
 // mustAwaitFullState checks if a required_state configuration requires full room state.
 // Returns true if the subscription should be skipped for partial state rooms.
@@ -285,14 +302,14 @@ func roomLeaveIsNew(
 
 // logV4Response logs full response body at trace level (sensitive data)
 // Enable with logging.*.level: trace in config.
-func logV4Response(response any, userID, deviceID string, statusCode int) {
+func logV4Response(response any, userID, deviceID string) {
 	responseBodyJSON, err := json.Marshal(response)
 	if err == nil {
 		logrus.WithFields(logrus.Fields{
 			"timestamp":     time.Now().Format(time.RFC3339),
 			"user_id":       userID,
 			"device_id":     deviceID,
-			"status":        statusCode,
+			"status":        http.StatusOK,
 			"response_body": string(responseBodyJSON),
 		}).Trace("[V4_SYNC_DEBUG] Full response")
 	}
@@ -460,6 +477,19 @@ func abandonV4Sync(ctx context.Context, since *types.SlidingSyncStreamToken, con
 	}
 }
 
+// completeConnectionPosition records that a position was fully written before
+// its response is handed to the client. A canceled request leaves its position
+// incomplete so later cleanup can remove it safely.
+func (rp *RequestPool) completeConnectionPosition(ctx context.Context, connectionKey, position int64) {
+	if position == 0 || ctx.Err() != nil {
+		return
+	}
+	if err := rp.db.MarkConnectionPositionComplete(ctx, connectionKey, position); err != nil {
+		logrus.WithError(err).WithField("connection_position", position).
+			Warn("[V4_SYNC] Failed to mark connection position complete")
+	}
+}
+
 // recordDeliveredReceipts marks receipts as delivered on this connection, in a
 // write transaction separate from the response's read-only snapshot.
 //
@@ -521,6 +551,7 @@ func (rp *RequestPool) recordDeliveredReceipts(ctx context.Context, connectionKe
 //
 //nolint:gocyclo
 func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userapi.Device) util.JSONResponse {
+	requestStarted := time.Now()
 	// Create a root span for tracing the entire sync request
 	trace, ctx := internal.StartTask(req.Context(), "SlidingSync.V4")
 	defer trace.EndTask()
@@ -565,10 +596,38 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 	trace.SetTag("conn_id", connID)
 	trace.SetTag("is_initial", v4Req.Pos == "")
 	trace.SetTag("num_lists", len(v4Req.Lists))
+	requestID := fmt.Sprintf("v4-%d", rp.v4RequestSeq.Add(1))
+	requestHash := v4RequestHash(v4Req)
+	connectionCtx, releaseConnection, waitDuration, gateErr := rp.acquireV4Connection(
+		ctx, device.UserID+"|"+device.ID+"|"+connID, requestID, requestHash,
+	)
+	if gateErr != nil {
+		return util.JSONResponse{Code: http.StatusOK, JSON: types.SlidingSyncResponse{
+			Pos: v4Req.Pos, Lists: map[string]types.SlidingList{},
+			Rooms: map[string]types.SlidingRoomData{}, Extensions: &types.ExtensionResponse{},
+		}}
+	}
+	ctx = context.WithValue(connectionCtx, v4RequestIDContextKey{}, requestID)
+	req = req.WithContext(ctx)
+	defer func() {
+		endReason := "completed"
+		if ctx.Err() != nil {
+			endReason = "canceled"
+		}
+		logrus.WithFields(logrus.Fields{
+			"request_id": requestID, "user_id": device.UserID, "device_id": device.ID,
+			"conn_id": connID, "incoming_pos": v4Req.Pos,
+			"request_hash": requestHash,
+			"wait_ms":      waitDuration.Milliseconds(), "elapsed_ms": time.Since(requestStarted).Milliseconds(),
+			"canceled": ctx.Err() != nil, "end_reason": endReason,
+		}).Info("[V4_SYNC] Request finished")
+		releaseConnection()
+	}()
 
 	// DEBUG: Log incoming request details
 	logrus.WithFields(logrus.Fields{
 		"user_id":        device.UserID,
+		"request_id":     requestID,
 		"device_id":      device.ID,
 		"conn_id":        connID,
 		"pos":            v4Req.Pos,
@@ -618,6 +677,8 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 		}
 	}
 
+	setupStarted := time.Now()
+
 	// Validate position token if provided
 	if since != nil {
 		// Validate that the position exists and belongs to this connection
@@ -638,9 +699,10 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			}
 		}
 
-		// Clean up old positions (like Synapse does)
-		// Now that the client has used this position, we can delete all other positions
-		// This prevents old state from accumulating and bleeding into new sessions
+		// Retire acknowledged positions older than this token, and newer ones
+		// that never completed. Newer completed positions may belong to
+		// overlapping responses and must remain valid until the client
+		// advances past them.
 		if cleanupErr := rp.db.DeleteOtherConnectionPositions(ctx, connectionKey, since.ConnectionPosition); cleanupErr != nil {
 			logrus.WithError(cleanupErr).WithFields(logrus.Fields{
 				"connection_key": connectionKey,
@@ -648,6 +710,10 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			}).Warn("Failed to clean up old connection positions")
 			// Non-fatal - continue with the sync
 		}
+		logrus.WithFields(logrus.Fields{
+			"request_id": requestID, "conn_id": connID,
+			"incoming_position": since.ConnectionPosition,
+		}).Debug("[V4_SYNC] Cleaned old connection positions")
 	}
 
 	// Phase 10: Load previous stream states and room configs for delta computation
@@ -732,6 +798,26 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 		"num_rooms_sent": numRoomsSent,
 	}).Debug("[V4_SYNC] Connection state loaded")
 
+	// One absolute deadline for the whole long poll. The timeout used to be
+	// decremented once per loop iteration, which let a request that kept
+	// waking up wait far longer than the client asked for.
+	var longPollDeadline time.Time
+	if since != nil && v4Req.Timeout > 0 {
+		longPollDeadline = time.Now().Add(time.Duration(v4Req.Timeout) * time.Millisecond)
+	}
+
+	// Read snapshots opened by an iteration are released through this
+	// registry instead of with defer inside the loop, which would keep one
+	// callback alive per iteration until the handler returned.
+	var iterationCleanups []func()
+	runIterationCleanups := func() {
+		for _, cleanup := range iterationCleanups {
+			cleanup()
+		}
+		iterationCleanups = iterationCleanups[:0]
+	}
+	defer runIterationCleanups()
+
 	// Update presence and last seen (reuse existing v3 logic)
 	rp.updateLastSeen(req, device)
 	rp.updatePresenceExplicit(rp.db, v4Req.SetPresence, device.UserID)
@@ -747,6 +833,13 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 	if rp.toDeviceBarrier != nil && v4Req.Extensions != nil &&
 		v4Req.Extensions.ToDevice != nil && v4Req.Extensions.ToDevice.Enabled {
 		rp.toDeviceBarrier()
+	}
+	if elapsed := time.Since(setupStarted); elapsed > time.Second {
+		// Everything between the request arriving and this point is database
+		// and notifier setup that runs before the response loop. A long time
+		// here means a sync can appear frozen even though the loop is fine.
+		logrus.WithField("elapsed_ms", elapsed.Milliseconds()).
+			Warn("[V4_SYNC] Slow request setup before response loop")
 	}
 
 	// Main sync loop - similar to v3 sync
@@ -767,61 +860,81 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 		}).Info("[V4_SYNC] Long polling check")
 
 		if since != nil && v4Req.Timeout > 0 {
-			logrus.WithField("timeout_ms", v4Req.Timeout).Info("[V4_SYNC] Entering long poll wait")
-			// Incremental sync with timeout - wait for new events
-			timeout := time.Duration(v4Req.Timeout) * time.Millisecond
-
-			// Wait for changes using the notifier
-			timer := time.NewTimer(timeout)
-			defer timer.Stop()
-
-			// Create a minimal sync request for the notifier
-			syncReq := &types.SyncRequest{
-				Context:       ctx,
-				Device:        device,
-				Since:         since.StreamToken,
-				Timeout:       timeout,
-				WantFullState: false,
+			// Always wait only up to the request's absolute deadline, not for
+			// a fresh timeout on every iteration.
+			waitFor := time.Duration(v4Req.Timeout) * time.Millisecond
+			if !longPollDeadline.IsZero() {
+				waitFor = time.Until(longPollDeadline)
 			}
+			if waitFor <= 0 {
+				// The deadline passed while this request was still being
+				// prepared. Do not wait again, but continue through the normal
+				// response build so updates that arrived meanwhile are not
+				// dropped in favor of an interrupt response.
+				logrus.Info("[V4_SYNC] Long poll deadline expired before waiting; building a response without waiting")
+			} else {
+				logrus.WithField("timeout_ms", waitFor.Milliseconds()).Info("[V4_SYNC] Entering long poll wait")
+				// Incremental sync with timeout - wait for new events
+				timer := time.NewTimer(waitFor)
 
-			userStream := rp.Notifier.GetListener(*syncReq)
-			defer userStream.Close()
+				// Create a minimal sync request for the notifier
+				syncReq := &types.SyncRequest{
+					Context:       ctx,
+					Device:        device,
+					Since:         since.StreamToken,
+					Timeout:       waitFor,
+					WantFullState: false,
+				}
 
-			select {
-			case <-userStream.GetNotifyChannel(since.StreamToken):
-				// New events arrived, continue processing
-				logrus.Info("[V4_SYNC] User stream notified - events may be available")
-				currentPos = rp.Notifier.CurrentPosition()
-				currentPos.ApplyUpdates(userStream.GetSyncPosition())
-				logrus.WithFields(logrus.Fields{
-					"old_pos": since.StreamToken.String(),
-					"new_pos": currentPos.String(),
-				}).Info("[V4_SYNC] Position updated after notification")
-			case <-timer.C:
-				// Timeout - return current position without changes
-				logrus.Info("[V4_SYNC] Timeout expired with no changes")
-				timeoutResp := rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "timeout")
-				logV4Response(*timeoutResp, device.UserID, device.ID, http.StatusOK)
-				return util.JSONResponse{
-					Code: http.StatusOK,
-					JSON: timeoutResp,
+				userStream := rp.Notifier.GetListener(*syncReq)
+				// Release the timer and the listener as soon as this wait ends.
+				// Deferring them kept every listener of every loop iteration
+				// registered until the whole request returned.
+				stopWaiting := func() {
+					timer.Stop()
+					userStream.Close()
 				}
-			case <-process.Quiescing(ctx):
-				// A planned handover answers as if the timeout had been
-				// reached, so the next request reaches the successor.
-				logrus.Info("[V4_SYNC] Answering early for a planned handover")
-				return util.JSONResponse{
-					Code: http.StatusOK,
-					JSON: rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "timeout"),
-				}
-			case <-ctx.Done():
-				// Client disconnected
-				logrus.Info("[V4_SYNC] Client disconnected during wait")
-				disconnectResp := rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "disconnect")
-				logV4Response(*disconnectResp, device.UserID, device.ID, http.StatusOK)
-				return util.JSONResponse{
-					Code: http.StatusOK,
-					JSON: disconnectResp,
+
+				select {
+				case <-userStream.GetNotifyChannel(since.StreamToken):
+					// New events arrived, continue processing
+					stopWaiting()
+					logrus.Info("[V4_SYNC] User stream notified - events may be available")
+					currentPos = rp.Notifier.CurrentPosition()
+					currentPos.ApplyUpdates(userStream.GetSyncPosition())
+					logrus.WithFields(logrus.Fields{
+						"old_pos": since.StreamToken.String(),
+						"new_pos": currentPos.String(),
+					}).Info("[V4_SYNC] Position updated after notification")
+				case <-timer.C:
+					// Timeout - return current position without changes
+					stopWaiting()
+					logrus.Info("[V4_SYNC] Timeout expired with no changes")
+					timeoutResp := rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "timeout")
+					logV4Response(*timeoutResp, device.UserID, device.ID)
+					return util.JSONResponse{
+						Code: http.StatusOK,
+						JSON: timeoutResp,
+					}
+				case <-process.Quiescing(ctx):
+					// A planned handover answers as if the timeout had been
+					// reached, so the next request reaches the successor.
+					stopWaiting()
+					logrus.Info("[V4_SYNC] Answering early for a planned handover")
+					return util.JSONResponse{
+						Code: http.StatusOK,
+						JSON: rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "timeout"),
+					}
+				case <-ctx.Done():
+					// Client disconnected
+					stopWaiting()
+					logrus.Info("[V4_SYNC] Client disconnected during wait")
+					disconnectResp := rp.buildInterruptResponse(ctx, &v4Req, device, connState, since, currentPos, connectionKey, "disconnect")
+					logV4Response(*disconnectResp, device.UserID, device.ID)
+					return util.JSONResponse{
+						Code: http.StatusOK,
+						JSON: disconnectResp,
+					}
 				}
 			}
 		}
@@ -980,7 +1093,11 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			if subSnapshotErr != nil {
 				logrus.WithError(subSnapshotErr).Error("[V4_SYNC] Failed to create snapshot for subscription filtering")
 			} else {
-				defer func() { _ = subSnapshot.Rollback() }()
+				// Keep the read transaction open only for this iteration's
+				// subscription queries.
+				iterationCleanups = append(iterationCleanups, func() {
+					_ = subSnapshot.Rollback()
+				})
 
 				// Get list of kicked rooms (leave where sender != user) to allow those subscriptions
 				kickedRoomIDs, kickedErr := subSnapshot.KickedRoomIDs(ctx, device.UserID)
@@ -996,7 +1113,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				// Get ignored users for invite filtering
 				ignoredUsers := make(map[string]bool)
 				ignoresData, ignoresErr := subSnapshot.IgnoresForUser(ctx, device.UserID)
-				if ignoresErr != nil {
+				if ignoresErr != nil && !errors.Is(ignoresErr, sql.ErrNoRows) {
 					logrus.WithError(ignoresErr).Warn("[V4_SYNC] Failed to get ignored users")
 				} else if ignoresData != nil && ignoresData.List != nil {
 					for userID := range ignoresData.List {
@@ -1101,7 +1218,9 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 					JSON: spec.InternalServerError{},
 				}
 			}
-			defer func() { _ = filterSnapshot.Rollback() }()
+			iterationCleanups = append(iterationCleanups, func() {
+				_ = filterSnapshot.Rollback()
+			})
 
 			// Get list of all candidate room IDs
 			candidateRoomIDs := make([]string, 0, len(roomsToPopulate))
@@ -1225,48 +1344,40 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				// Preserve subscription handling for rooms whose previous config
 				// was not loaded into the connection snapshot.
 				if len(v4Req.RoomSubscriptions) > 0 {
-					subscriptionRoomIDs := make([]string, 0, len(v4Req.RoomSubscriptions))
-					for roomID := range v4Req.RoomSubscriptions {
-						subscriptionRoomIDs = append(subscriptionRoomIDs, roomID)
-					}
-
-					prevConfigs, batchErr := rp.db.GetLatestRoomConfigsBatch(ctx, connState.ConnectionKey, subscriptionRoomIDs)
-					if batchErr != nil {
-						logrus.WithError(batchErr).Debug("[V4_SYNC] Failed to batch get previous room configs")
-					} else {
-						for roomID, subConfig := range v4Req.RoomSubscriptions {
-							prevConfig := prevConfigs[roomID]
-							if prevConfig != nil {
-								// Room was sent before - check if timeline_limit expanded
-								if subConfig.TimelineLimit > prevConfig.TimelineLimit || rp.requiredStateChanged(ctx, subConfig.RequiredState, prevConfig.RequiredStateID) {
-									roomsToKeep[roomID] = true
-									reason := fmt.Sprintf("timeline_expanded:%d->%d", prevConfig.TimelineLimit, subConfig.TimelineLimit)
-									if roomKeepReasons[roomID] != "" {
-										roomKeepReasons[roomID] += "," + reason
-									} else {
-										roomKeepReasons[roomID] = reason
-									}
-									logrus.WithFields(logrus.Fields{
-										"room_id":    roomID,
-										"prev_limit": prevConfig.TimelineLimit,
-										"new_limit":  subConfig.TimelineLimit,
-									}).Info("[V4_SYNC] Timeline limit expanded - resending room data")
+					// PreviousRoomConfigs was loaded from since.ConnectionPosition;
+					// do not consult a newer saved response when resolving a fallback.
+					for roomID, subConfig := range v4Req.RoomSubscriptions {
+						prevConfig := connState.PreviousRoomConfigs[roomID]
+						if prevConfig != nil {
+							// Room was sent before - check if timeline_limit expanded
+							if subConfig.TimelineLimit > prevConfig.TimelineLimit || rp.requiredStateChanged(ctx, subConfig.RequiredState, prevConfig.RequiredStateID) {
+								roomsToKeep[roomID] = true
+								reason := fmt.Sprintf("timeline_expanded:%d->%d", prevConfig.TimelineLimit, subConfig.TimelineLimit)
+								if roomKeepReasons[roomID] != "" {
+									roomKeepReasons[roomID] += "," + reason
+								} else {
+									roomKeepReasons[roomID] = reason
 								}
-							} else {
-								// Room was never sent before via subscription - include it
-								// (This handles new room subscriptions)
-								if !roomsToKeep[roomID] {
-									roomsToKeep[roomID] = true
-									if roomKeepReasons[roomID] != "" {
-										roomKeepReasons[roomID] += ",new_subscription"
-									} else {
-										roomKeepReasons[roomID] = "new_subscription"
-									}
-									logrus.WithFields(logrus.Fields{
-										"room_id":        roomID,
-										"timeline_limit": subConfig.TimelineLimit,
-									}).Info("[V4_SYNC] New room subscription - including room data")
+								logrus.WithFields(logrus.Fields{
+									"room_id":    roomID,
+									"prev_limit": prevConfig.TimelineLimit,
+									"new_limit":  subConfig.TimelineLimit,
+								}).Info("[V4_SYNC] Timeline limit expanded - resending room data")
+							}
+						} else {
+							// Room was never sent before via subscription - include it
+							// (This handles new room subscriptions)
+							if !roomsToKeep[roomID] {
+								roomsToKeep[roomID] = true
+								if roomKeepReasons[roomID] != "" {
+									roomKeepReasons[roomID] += ",new_subscription"
+								} else {
+									roomKeepReasons[roomID] = "new_subscription"
 								}
+								logrus.WithFields(logrus.Fields{
+									"room_id":        roomID,
+									"timeline_limit": subConfig.TimelineLimit,
+								}).Info("[V4_SYNC] New room subscription - including room data")
 							}
 						}
 					}
@@ -1315,13 +1426,14 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				JSON: spec.InternalServerError{},
 			}
 		}
+		roomSnapshot := newResyncMemoSnapshot(snapshot)
 		var succeeded bool
-		defer func() {
+		iterationCleanups = append(iterationCleanups, func() {
 			if succeeded {
 				_ = snapshot.Commit() // Best effort
 			}
 			_ = snapshot.Rollback() // No-op if already committed
-		}()
+		})
 
 		logrus.WithFields(logrus.Fields{
 			"num_rooms_to_populate": len(roomsToPopulate),
@@ -1408,7 +1520,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			if previous := connState.PreviousRoomConfigs[roomID]; previous != nil {
 				requiredStateExpanded = rp.requiredStateChanged(ctx, config.RequiredState, previous.RequiredStateID)
 			}
-			roomData, buildErr := rp.BuildRoomData(ctx, snapshot, roomID, device.UserID, config.TimelineLimit, roomState, currentPos, fromPosPtr, requiredStateConfig, timelineExpanded, requiredStateExpanded)
+			roomData, buildErr := rp.BuildRoomData(ctx, roomSnapshot, roomID, device.UserID, config.TimelineLimit, roomState, currentPos, fromPosPtr, requiredStateConfig, timelineExpanded, requiredStateExpanded)
 			if buildErr != nil {
 				if ctx.Err() != nil {
 					break populate
@@ -1665,10 +1777,14 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 
 		// DEBUG: Log final response summary
 		logrus.WithFields(logrus.Fields{
-			"new_pos":   response.Pos,
-			"num_lists": len(response.Lists),
-			"num_rooms": len(response.Rooms),
-			"has_ext":   response.Extensions != nil,
+			"request_id":         requestID,
+			"new_pos":            response.Pos,
+			"incoming_pos":       v4Req.Pos,
+			"connection_wait_ms": waitDuration.Milliseconds(),
+			"elapsed_ms":         time.Since(requestStarted).Milliseconds(),
+			"num_lists":          len(response.Lists),
+			"num_rooms":          len(response.Rooms),
+			"has_ext":            response.Extensions != nil,
 		}).Info("[V4_SYNC] Returning response")
 
 		// Log room IDs in response
@@ -1699,23 +1815,41 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 		// If no updates and timeout remaining, loop again with bumped position
 		// This handles the case where global position advanced but there are no user-specific changes
 		if !hasUpdates && v4Req.Timeout > 0 && since != nil {
+			// Release this iteration's read snapshots before looping. A request
+			// that keeps waking up opens a fresh set on every iteration, so
+			// holding them until the handler returned would starve the shared
+			// database connection pool.
+			runIterationCleanups()
+
 			// Bump since to current position
 			since = types.NewSlidingSyncStreamToken(connState.ConnectionPosition, currentPos)
-			// Reduce timeout by elapsed time
-			elapsed := time.Since(startTime)
-			v4Req.Timeout = int(time.Duration(v4Req.Timeout)*time.Millisecond-elapsed) / int(time.Millisecond)
-			if v4Req.Timeout < 0 {
-				v4Req.Timeout = 0
+
+			// Do not start another iteration past the request's deadline.
+			// Building a response after the client has given up only piles more
+			// work onto an already loaded server.
+			remaining := time.Until(longPollDeadline)
+			if remaining <= 0 {
+				logrus.WithField("elapsed_ms", time.Since(startTime).Milliseconds()).
+					Info("[V4_SYNC] Timeout expired after building response, returning without updates")
+				logV4Response(response, device.UserID, device.ID)
+				rp.completeConnectionPosition(ctx, connState.ConnectionKey, connState.ConnectionPosition)
+				return util.JSONResponse{
+					Code: http.StatusOK,
+					JSON: response,
+				}
 			}
+
+			v4Req.Timeout = int(remaining / time.Millisecond)
 			logrus.WithFields(logrus.Fields{
-				"elapsed_ms":  elapsed.Milliseconds(),
+				"elapsed_ms":  time.Since(startTime).Milliseconds(),
 				"new_timeout": v4Req.Timeout,
 			}).Info("[V4_SYNC] No updates, looping again with reduced timeout")
 			continue
 		}
 
 		// Return response (either has updates or timeout expired or first sync)
-		logV4Response(response, device.UserID, device.ID, http.StatusOK)
+		logV4Response(response, device.UserID, device.ID)
+		rp.completeConnectionPosition(ctx, connState.ConnectionKey, connState.ConnectionPosition)
 		return util.JSONResponse{
 			Code: http.StatusOK,
 			JSON: response,
@@ -2224,6 +2358,7 @@ func (rp *RequestPool) buildInterruptResponse(
 					"num_rooms":     len(roomsInLists),
 					"response_type": responseType,
 				}).Debug("[V4_SYNC] Populating room data for interrupt response")
+				roomSnapshot := newResyncMemoSnapshot(snapshot)
 
 				for roomID, config := range roomsInLists {
 					if ctx.Err() != nil {
@@ -2252,7 +2387,7 @@ func (rp *RequestPool) buildInterruptResponse(
 						fromPosPtr = &since.StreamToken
 					}
 
-					roomData, buildErr := rp.BuildRoomData(ctx, snapshot, roomID, device.UserID, config.TimelineLimit, roomState, since.StreamToken, fromPosPtr, requiredStateConfig, false, false)
+					roomData, buildErr := rp.BuildRoomData(ctx, roomSnapshot, roomID, device.UserID, config.TimelineLimit, roomState, since.StreamToken, fromPosPtr, requiredStateConfig, false, false)
 					if buildErr != nil {
 						if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
 							return
@@ -2492,6 +2627,7 @@ func (rp *RequestPool) acknowledgeInterruptLists(
 		return
 	}
 	resp.Pos = types.NewSlidingSyncStreamToken(position, since.StreamToken).String()
+	rp.completeConnectionPosition(ctx, connState.ConnectionKey, position)
 }
 
 // committedPDUPosition returns the later of pos and the highest PDU stream

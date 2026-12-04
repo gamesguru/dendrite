@@ -76,6 +76,7 @@ type OutputRoomEventConsumer struct {
 	topicPresence string
 	sticky        *stickyTracker
 	devices       *DeviceListerHolder
+	observeRoom   func(string)
 }
 
 var errRetryRoomEvent = errors.New("retry room event after federation delivery failure")
@@ -105,6 +106,12 @@ func NewOutputRoomEventConsumer(
 		sticky:        newStickyTracker(),
 		devices:       devices,
 	}
+}
+
+// SetRoomObserver registers a callback for the room of each event this server
+// sends, used to wake outbound MSC4521 reconciliation. Call it before Start.
+func (s *OutputRoomEventConsumer) SetRoomObserver(observer func(string)) {
+	s.observeRoom = observer
 }
 
 // Start consuming from room servers.
@@ -187,6 +194,13 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 				"del":        output.NewRoomEvent.RemovesStateEventIDs,
 				log.ErrorKey: err,
 			}).Panicf("roomserver output log: write room event failure")
+		}
+
+		// Only events this server sends are reported. Events received over
+		// federation, including reconciled ones, wait for the catch-up sweep.
+		sendAs := output.NewRoomEvent.SendAsServer
+		if s.observeRoom != nil && sendAs != "" && sendAs != api.DoNotSendToOtherServers {
+			s.observeRoom(ev.RoomID().String())
 		}
 
 	case api.OutputTypeNewInboundPeek:
@@ -554,7 +568,13 @@ func (s *OutputRoomEventConsumer) sendDeviceLists(roomID, userID string, addedJo
 func (s *OutputRoomEventConsumer) sendPresence(roomID string, addedJoined []types.JoinedHost) {
 	joined := make([]spec.ServerName, 0, len(addedJoined))
 	for _, added := range addedJoined {
-		joined = append(joined, added.ServerName)
+		if !s.cfg.Matrix.IsLocalServerName(added.ServerName) {
+			joined = append(joined, added.ServerName)
+		}
+	}
+	// SendEDU drops local destinations, so there is nobody to tell.
+	if len(joined) == 0 || s.cfg.Matrix.DisableFederation {
+		return
 	}
 
 	// get our locally joined users
@@ -618,7 +638,13 @@ func (s *OutputRoomEventConsumer) sendPresence(roomID string, addedJoined []type
 	}
 	if err := s.queues.SendEDU(edu, s.cfg.Matrix.ServerName, joined); err != nil {
 		log.WithError(err).Error("failed to send EDU")
+		return
 	}
+	log.WithFields(log.Fields{
+		"room_id":                roomID,
+		"users":                  len(content.Push),
+		"requested_destinations": len(joined),
+	}).Info("Passed room-join presence EDU to the outgoing queues")
 }
 
 // roomPurged reports whether the roomserver no longer knows about roomID, which
