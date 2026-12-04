@@ -54,6 +54,9 @@ func simulateLegacyResync(ctx context.Context, t *testing.T, db storage.Database
 	}
 	require.NoError(t, updater.SetLatestEvents(roomInfo.RoomNID, latest, lastEventNID, resyncStateNID))
 	require.NoError(t, updater.UpdateResyncStateNID(roomInfo.RoomNID, resyncStateNID))
+	// Clear the flag the trigger set, as UpdateStateAfterResync does, so only
+	// the migration's backfill can flag the room.
+	require.NoError(t, updater.ClearResyncRepairPending(roomInfo.RoomNID))
 	require.NoError(t, updater.Commit())
 }
 

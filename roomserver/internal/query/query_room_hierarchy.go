@@ -105,7 +105,15 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 			encryptionTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomEncryption, StateKey: ""}
 			stateEvents, err := currentStateEvents(ctx, querier, queuedRoom.RoomID, createTuple, encryptionTuple)
 			if err != nil {
-				return discoveredRooms, inaccessible, nil, fmt.Errorf("query hierarchy room state for %s: %w", queuedRoom.RoomID, err)
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					// This room was popped but not returned. Put it back and make
+					// it eligible for the next page attempt.
+					delete(processed, queuedRoom.RoomID)
+					unvisited = append(unvisited, queuedRoom)
+					break
+				}
+				// The metadata is optional, as in childReferences; MSC3266 fields are omitted.
+				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Warn("failed to query hierarchy room state")
 			}
 			create = stateEvents[createTuple]
 			encryption = stateEvents[encryptionTuple]

@@ -401,15 +401,11 @@ func (d *DelayedEvents) Update(
 	switch {
 	case finalizedAs(event, action):
 		return util.JSONResponse{Code: http.StatusOK, JSON: struct{}{}}
-	case stable && event != nil && event.Status == userapi.DelayedEventFinalized:
+	case stable && event != nil:
+		// Finalized, or still being sent: either way it is no longer scheduled.
 		return util.JSONResponse{
 			Code: http.StatusConflict,
 			JSON: spec.Unknown(fmt.Sprintf("The delayed event cannot be %s: it is no longer scheduled", action.pastTense())),
-		}
-	case stable && event != nil:
-		return util.JSONResponse{
-			Code: http.StatusServiceUnavailable,
-			JSON: spec.Unknown("The delayed event is being processed; retry the action"),
 		}
 	}
 	// The unstable form reports a conflict as 404, as Synapse, which forgets
