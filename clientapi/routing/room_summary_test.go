@@ -770,9 +770,10 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 // room ID. The embedded interface is nil; only PerformDirectoryLookup is used.
 type roomSummaryTestFederationAPI struct {
 	federationAPI.FederationInternalAPI
-	roomID    string
-	gotAlias  string
-	gotServer spec.ServerName
+	roomID      string
+	serverNames []spec.ServerName
+	gotAlias    string
+	gotServer   spec.ServerName
 }
 
 func (f *roomSummaryTestFederationAPI) PerformDirectoryLookup(
@@ -783,6 +784,7 @@ func (f *roomSummaryTestFederationAPI) PerformDirectoryLookup(
 	f.gotAlias = req.RoomAlias
 	f.gotServer = req.ServerName
 	res.RoomID = f.roomID
+	res.ServerNames = f.serverNames
 	return nil
 }
 
@@ -790,9 +792,12 @@ func (f *roomSummaryTestFederationAPI) PerformDirectoryLookup(
 // roomserver, which is what testmatrix's #element-web:matrix.org check needs.
 func TestParseRoomIDOrAliasRemote(t *testing.T) {
 	rsAPI := newRoomSummaryTestRoomserverAPI(t)
-	fsAPI := &roomSummaryTestFederationAPI{roomID: "!remote:example.org"}
+	fsAPI := &roomSummaryTestFederationAPI{
+		roomID:      "!remote:example.org",
+		serverNames: []spec.ServerName{"matrix.org", "other.example"},
+	}
 
-	roomID, _, jsonErr := parseRoomIDOrAlias(
+	roomID, aliasServers, jsonErr := parseRoomIDOrAlias(
 		context.Background(), "#element-web:matrix.org", rsAPI, fsAPI, "test",
 	)
 	if jsonErr != nil {
@@ -800,6 +805,9 @@ func TestParseRoomIDOrAliasRemote(t *testing.T) {
 	}
 	if roomID != "!remote:example.org" {
 		t.Fatalf("expected remote room ID, got %q", roomID)
+	}
+	if !reflect.DeepEqual(aliasServers, fsAPI.serverNames) {
+		t.Fatalf("expected alias directory servers %v as vias, got %v", fsAPI.serverNames, aliasServers)
 	}
 	if fsAPI.gotAlias != "#element-web:matrix.org" || fsAPI.gotServer != "matrix.org" {
 		t.Fatalf("unexpected directory lookup: alias=%q server=%q", fsAPI.gotAlias, fsAPI.gotServer)
