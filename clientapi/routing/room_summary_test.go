@@ -18,6 +18,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	federationAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	rsapi "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
@@ -748,7 +749,7 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			roomID, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI)
+			roomID, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI, nil, "test")
 			if tc.expectError {
 				if jsonErr == nil {
 					t.Errorf("expected error, got roomID: %s", roomID)
@@ -762,6 +763,46 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// roomSummaryTestFederationAPI records directory lookups and returns a fixed
+// room ID. The embedded interface is nil; only PerformDirectoryLookup is used.
+type roomSummaryTestFederationAPI struct {
+	federationAPI.FederationInternalAPI
+	roomID    string
+	gotAlias  string
+	gotServer spec.ServerName
+}
+
+func (f *roomSummaryTestFederationAPI) PerformDirectoryLookup(
+	ctx context.Context,
+	req *federationAPI.PerformDirectoryLookupRequest,
+	res *federationAPI.PerformDirectoryLookupResponse,
+) error {
+	f.gotAlias = req.RoomAlias
+	f.gotServer = req.ServerName
+	res.RoomID = f.roomID
+	return nil
+}
+
+// A remote alias is resolved through federation when it is not in the local
+// roomserver, which is what testmatrix's #element-web:matrix.org check needs.
+func TestParseRoomIDOrAliasRemote(t *testing.T) {
+	rsAPI := newRoomSummaryTestRoomserverAPI(t)
+	fsAPI := &roomSummaryTestFederationAPI{roomID: "!remote:example.org"}
+
+	roomID, jsonErr := parseRoomIDOrAlias(
+		context.Background(), "#element-web:matrix.org", rsAPI, fsAPI, "test",
+	)
+	if jsonErr != nil {
+		t.Fatalf("unexpected error: %v", jsonErr)
+	}
+	if roomID != "!remote:example.org" {
+		t.Fatalf("expected remote room ID, got %q", roomID)
+	}
+	if fsAPI.gotAlias != "#element-web:matrix.org" || fsAPI.gotServer != "matrix.org" {
+		t.Fatalf("unexpected directory lookup: alias=%q server=%q", fsAPI.gotAlias, fsAPI.gotServer)
 	}
 }
 
