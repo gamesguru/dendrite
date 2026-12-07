@@ -749,7 +749,7 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			roomID, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI, nil, "test")
+			roomID, _, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI, nil, "test")
 			if tc.expectError {
 				if jsonErr == nil {
 					t.Errorf("expected error, got roomID: %s", roomID)
@@ -792,7 +792,7 @@ func TestParseRoomIDOrAliasRemote(t *testing.T) {
 	rsAPI := newRoomSummaryTestRoomserverAPI(t)
 	fsAPI := &roomSummaryTestFederationAPI{roomID: "!remote:example.org"}
 
-	roomID, jsonErr := parseRoomIDOrAlias(
+	roomID, _, jsonErr := parseRoomIDOrAlias(
 		context.Background(), "#element-web:matrix.org", rsAPI, fsAPI, "test",
 	)
 	if jsonErr != nil {
