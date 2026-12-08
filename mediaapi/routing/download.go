@@ -29,16 +29,28 @@ import (
 	"github.com/matrix-org/util"
 	log "github.com/sirupsen/logrus"
 
+	"codefloe.com/pat-s/zendrite/clientapi/auth"
+	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage/filestore"
 	"codefloe.com/pat-s/zendrite/mediaapi/thumbnailer"
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
+	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
-const mediaIDCharacters = "A-Za-z0-9_=-"
+const (
+	mediaIDCharacters = "A-Za-z0-9_=-"
+
+	// mediaFallbackMaxCandidates bounds how many room peers a failed origin
+	// fetch may consult.
+	mediaFallbackMaxCandidates = 5
+	// mediaFallbackTimeout bounds the whole peer fallback attempt.
+	mediaFallbackTimeout = 5 * time.Second
+)
 
 // Note: unfortunately regex.MustCompile() cannot be assigned to a const.
 var mediaIDRegex = regexp.MustCompile("^[" + mediaIDCharacters + "]+$")
@@ -129,6 +141,9 @@ func Download(
 	isThumbnailRequest bool,
 	customFilename string,
 	federationRequest bool,
+	roomserverAPI rsAPI.ClientRoomserverAPI,
+	federationAPI fsAPI.FederationInternalAPI,
+	userAPI userapi.MediaUserAPI,
 ) {
 	// This happens if we call Download for a federation request
 	if federationRequest && origin == "" {
@@ -198,6 +213,9 @@ func Download(
 			dReq.jsonErrorResponse(w, httputil.LimitExceededResponse("Too many thumbnails are being generated", time.Second))
 			return
 		}
+		if dReq.tryRoomMediaFallback(req, w, client, roomserverAPI, federationAPI, userAPI) {
+			return
+		}
 		// If the file is not found, don't send the details to the client, be more generic.
 		if errors.Is(err, filestore.ErrNotFound) {
 			dReq.Logger.WithError(err).Error("failed to open file")
@@ -222,6 +240,112 @@ func Download(
 		})
 		return
 	}
+}
+
+// tryRoomMediaFallback tries to serve a failed remote download from a server
+// which was in a room where the requesting user can see the exact mxc URI.
+// It returns true when the response has been written.
+func (r *downloadRequest) tryRoomMediaFallback(
+	req *http.Request,
+	w http.ResponseWriter,
+	client *fclient.Client,
+	roomserverAPI rsAPI.ClientRoomserverAPI,
+	federationAPI fsAPI.FederationInternalAPI,
+	userAPI userapi.MediaUserAPI,
+) bool {
+	if r.IsThumbnailRequest || roomserverAPI == nil || federationAPI == nil || userAPI == nil || client == nil {
+		return false
+	}
+	if r.origin == r.MediaMetadata.Origin {
+		return false
+	}
+	if strings.EqualFold(req.URL.Query().Get("allow_remote"), "false") {
+		return false
+	}
+
+	// Fallback is only authorised for a user who can see a room containing
+	// the reference; an unauthenticated request has no such user.
+	device, jsonErr := auth.VerifyUserFromRequest(req, userAPI)
+	if jsonErr != nil || device == nil {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(req.Context(), mediaFallbackTimeout)
+	defer cancel()
+
+	mediaURI := fmt.Sprintf("mxc://%s/%s", r.MediaMetadata.Origin, r.MediaMetadata.MediaID)
+	var references rsAPI.QueryMediaReferencesResponse
+	if err := roomserverAPI.QueryMediaReferences(ctx, &rsAPI.QueryMediaReferencesRequest{
+		MediaURI: mediaURI,
+		UserID:   device.UserID,
+	}, &references); err != nil {
+		r.Logger.WithError(err).Warn("Failed to query rooms referencing media")
+		return false
+	}
+
+	candidates := make([]spec.ServerName, 0, mediaFallbackMaxCandidates)
+	seen := make(map[spec.ServerName]struct{})
+	for _, roomID := range references.RoomIDs {
+		var joined fsAPI.QueryJoinedHostServerNamesInRoomResponse
+		if err := federationAPI.QueryJoinedHostServerNamesInRoom(ctx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
+			RoomID: roomID,
+		}, &joined); err != nil {
+			continue
+		}
+		for _, candidate := range joined.ServerNames {
+			if candidate == r.origin || candidate == r.MediaMetadata.Origin {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			candidates = append(candidates, candidate)
+			if len(candidates) >= mediaFallbackMaxCandidates {
+				break
+			}
+		}
+		if len(candidates) >= mediaFallbackMaxCandidates {
+			break
+		}
+	}
+
+	for _, candidate := range candidates {
+		downloadURL := fmt.Sprintf(
+			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=true",
+			candidate,
+			url.PathEscape(string(r.MediaMetadata.Origin)),
+			url.PathEscape(string(r.MediaMetadata.MediaID)),
+		)
+		peerReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.DoHTTPRequest(ctx, peerReq)
+		if err != nil || resp == nil {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			continue
+		}
+		if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		if disposition := resp.Header.Get("Content-Disposition"); disposition != "" {
+			w.Header().Set("Content-Disposition", disposition)
+		}
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+		}
+		_ = resp.Body.Close()
+		return true
+	}
+	return false
 }
 
 func (r *downloadRequest) jsonErrorResponse(w http.ResponseWriter, res util.JSONResponse) {

@@ -37,7 +37,7 @@ func TestCallGuestMediaAccess(t *testing.T) {
 	// database behind the handlers.
 	cfg.ClientAPI.RateLimiting = config.RateLimiting{Enabled: true, Threshold: 0, CooloffMS: 1000}
 	routers := httputil.NewRouters()
-	Setup(routers, cfg, nil, nil, callGuestTokenAPI{}, nil, nil, nil)
+	Setup(routers, cfg, nil, nil, callGuestTokenAPI{}, nil, nil, nil, nil, nil)
 
 	do := func(router http.Handler, method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)

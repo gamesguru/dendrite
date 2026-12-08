@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -1136,6 +1137,94 @@ func (r *Queryer) QueryRoomsForUser(ctx context.Context, userID spec.UserID, des
 		roomIDs[i] = *roomID
 	}
 	return roomIDs, nil
+}
+
+// QueryMediaReferences returns the rooms UserID is joined to which contain an
+// event referencing MediaURI exactly. This is the room-scoped authorisation
+// for room-aware remote media fallback.
+//
+// The lookup scans locally persisted events. A production implementation
+// should index media references at ingest time instead; this path bounds the
+// work per query so a failed download cannot walk an unbounded room history.
+func (r *Queryer) QueryMediaReferences(
+	ctx context.Context,
+	req *api.QueryMediaReferencesRequest,
+	res *api.QueryMediaReferencesResponse,
+) error {
+	const maxEventsScanned = 50_000
+
+	if req.MediaURI == "" || req.UserID == "" {
+		return nil
+	}
+	userID, err := spec.NewUserID(req.UserID, true)
+	if err != nil {
+		return nil
+	}
+	roomIDs, err := r.DB.GetRoomsByMembership(ctx, *userID, "join")
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(roomIDs))
+	scanned := 0
+	for _, roomID := range roomIDs {
+		if ctx.Err() != nil || scanned >= maxEventsScanned {
+			break
+		}
+		roomInfo, err := r.DB.RoomInfo(ctx, roomID)
+		if err != nil || roomInfo == nil {
+			continue
+		}
+		eventIDs, err := r.DB.EventIDsInRoom(ctx, roomInfo.RoomNID)
+		if err != nil || len(eventIDs) == 0 {
+			continue
+		}
+		if remaining := maxEventsScanned - scanned; len(eventIDs) > remaining {
+			eventIDs = eventIDs[:remaining]
+		}
+		scanned += len(eventIDs)
+		events, err := r.DB.EventsFromIDs(ctx, roomInfo, eventIDs)
+		if err != nil {
+			continue
+		}
+		for _, event := range events {
+			if eventJSONReferencesMediaURI(event.JSON(), req.MediaURI) {
+				if _, ok := seen[roomID]; !ok {
+					seen[roomID] = struct{}{}
+					res.RoomIDs = append(res.RoomIDs, roomID)
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func eventJSONReferencesMediaURI(eventJSON []byte, mediaURI string) bool {
+	var content any
+	if err := json.Unmarshal(eventJSON, &content); err != nil {
+		return false
+	}
+	return valueReferencesMediaURI(content, mediaURI)
+}
+
+func valueReferencesMediaURI(value any, mediaURI string) bool {
+	switch v := value.(type) {
+	case string:
+		return v == mediaURI
+	case []any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Queryer) QueryKnownUsers(ctx context.Context, req *api.QueryKnownUsersRequest, res *api.QueryKnownUsersResponse) error {

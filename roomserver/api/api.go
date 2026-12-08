@@ -146,6 +146,11 @@ type QueryBulkStateContentAPI interface {
 	QueryBulkStateContent(ctx context.Context, req *QueryBulkStateContentRequest, res *QueryBulkStateContentResponse) error
 }
 
+// QueryMediaReferences asks which joined rooms reference an exact mxc:// URI.
+type QueryMediaReferencesAPI interface {
+	QueryMediaReferences(ctx context.Context, req *QueryMediaReferencesRequest, res *QueryMediaReferencesResponse) error
+}
+
 type QueryEventsAPI interface {
 	// QueryEventsByID queries a list of events by event ID for one room. If no room is specified, it will try to determine
 	// which room to use by querying the first events roomID.
@@ -283,6 +288,7 @@ type ClientRoomserverAPI interface {
 	InputRoomEventsAPI
 	QueryLatestEventsAndStateAPI
 	QueryBulkStateContentAPI
+	QueryMediaReferencesAPI
 	QueryEventsAPI
 	QuerySenderIDAPI
 	UserRoomPrivateKeyCreator

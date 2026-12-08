@@ -342,6 +342,18 @@ type QueryBulkStateContentResponse struct {
 	Rooms map[string]map[gomatrixserverlib.StateKeyTuple]string
 }
 
+// QueryMediaReferencesRequest asks which rooms a user can see that contain an
+// event referencing the exact mxc:// URI.
+type QueryMediaReferencesRequest struct {
+	MediaURI string `json:"media_uri"`
+	UserID   string `json:"user_id"`
+}
+
+type QueryMediaReferencesResponse struct {
+	// RoomIDs are the rooms the user is joined to which reference MediaURI.
+	RoomIDs []string `json:"room_ids"`
+}
+
 type QueryCurrentStateRequest struct {
 	RoomID         string
 	AllowWildcards bool

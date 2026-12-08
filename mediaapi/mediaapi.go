@@ -13,12 +13,14 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/sirupsen/logrus"
 
+	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
 	"codefloe.com/pat-s/zendrite/internal/ownership"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/mediaapi/routing"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage/filestore"
+	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
@@ -33,6 +35,8 @@ func AddPublicRoutes(
 	fedClient fclient.FederationClient,
 	keyRing gomatrixserverlib.JSONVerifier,
 	owner ownership.Owner,
+	rsAPI rsAPI.ClientRoomserverAPI,
+	fsAPI fsAPI.FederationInternalAPI,
 	contexts ...context.Context,
 ) {
 	ctx := context.Background()
@@ -58,6 +62,6 @@ func AddPublicRoutes(
 	go routing.SweepExpiredPendingMedia(ctx, mediaDB)
 
 	routing.Setup(
-		routers, cfg, mediaDB, fileStore, userAPI, client, fedClient, keyRing, ctx,
+		routers, cfg, mediaDB, fileStore, userAPI, client, fedClient, keyRing, rsAPI, fsAPI, ctx,
 	)
 }
