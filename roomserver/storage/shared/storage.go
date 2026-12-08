@@ -520,6 +520,10 @@ func (d *EventDatabase) EventIDsInRoom(ctx context.Context, roomNID types.RoomNI
 	return d.EventsTable.SelectEventIDsInRoom(ctx, nil, roomNID)
 }
 
+func (d *EventDatabase) LatestEventIDsInRoom(ctx context.Context, roomNID types.RoomNID, limit int) ([]string, error) {
+	return d.EventsTable.SelectLatestEventIDsInRoom(ctx, nil, roomNID, limit)
+}
+
 func (d *EventDatabase) EventsFromIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]types.Event, error) {
 	return d.eventsFromIDs(ctx, nil, roomInfo, eventIDs, NoFilter)
 }

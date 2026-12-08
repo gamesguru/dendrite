@@ -132,6 +132,9 @@ type Database interface {
 	// of the room even though they are not timeline entries yet. This is the
 	// event set MSC4521 reconciles.
 	EventIDsInRoom(ctx context.Context, roomNID types.RoomNID) ([]string, error)
+	// LatestEventIDsInRoom returns at most limit non-rejected event IDs of
+	// the room, newest first, without loading the whole room.
+	LatestEventIDsInRoom(ctx context.Context, roomNID types.RoomNID, limit int) ([]string, error)
 	// Opens and returns a room updater, which locks the room and opens a transaction.
 	// The GetRoomUpdater must have Commit or Rollback called on it if this doesn't return an error.
 	// If this returns an error then no further action is required.

@@ -48,7 +48,8 @@ const (
 	// mediaFallbackMaxCandidates bounds how many room peers a failed origin
 	// fetch may consult.
 	mediaFallbackMaxCandidates = 5
-	// mediaFallbackTimeout bounds the whole peer fallback attempt.
+	// mediaFallbackTimeout bounds finding a peer which answers (reference
+	// lookup plus waiting for response headers), not the body transfer.
 	mediaFallbackTimeout = 5 * time.Second
 )
 
@@ -242,6 +243,14 @@ func Download(
 	}
 }
 
+// mediaContentSecurityPolicy is sent with every media response so that
+// uploaded content cannot run script on the homeserver origin.
+const mediaContentSecurityPolicy = "default-src 'none';" +
+	" script-src 'none';" +
+	" plugin-types application/pdf;" +
+	" style-src 'unsafe-inline';" +
+	" object-src 'self';"
+
 // tryRoomMediaFallback tries to serve a failed remote download from a server
 // which was in a room where the requesting user can see the exact mxc URI.
 // It returns true when the response has been written.
@@ -317,35 +326,74 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			url.PathEscape(string(r.MediaMetadata.Origin)),
 			url.PathEscape(string(r.MediaMetadata.MediaID)),
 		)
-		peerReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+		// The fallback deadline bounds finding a peer that answers, not the
+		// transfer: once headers arrive the body streams under the request's
+		// own context, so a slow but healthy copy is not truncated.
+		peerCtx, peerCancel := context.WithCancel(req.Context())
+		stopDeadline := context.AfterFunc(ctx, peerCancel)
+		peerReq, err := http.NewRequestWithContext(peerCtx, http.MethodGet, downloadURL, nil)
 		if err != nil {
+			stopDeadline()
+			peerCancel()
 			continue
 		}
-		resp, err := client.DoHTTPRequest(ctx, peerReq)
+		resp, err := client.DoHTTPRequest(peerCtx, peerReq)
 		if err != nil || resp == nil {
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
+			stopDeadline()
+			peerCancel()
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
+			stopDeadline()
+			peerCancel()
 			continue
 		}
-		if contentType := resp.Header.Get("Content-Type"); contentType != "" {
-			w.Header().Set("Content-Type", contentType)
+		if !stopDeadline() {
+			// The lookup deadline expired as the headers arrived, so the
+			// body is already canceled. Don't start a truncated response.
+			_ = resp.Body.Close()
+			peerCancel()
+			continue
 		}
-		if disposition := resp.Header.Get("Content-Disposition"); disposition != "" {
-			w.Header().Set("Content-Disposition", disposition)
-		}
+
+		r.writeFallbackHeaders(w, resp)
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.Copy(w, resp.Body); err != nil {
 			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
 		}
 		_ = resp.Body.Close()
+		peerCancel()
 		return true
 	}
 	return false
+}
+
+// writeFallbackHeaders sets the response headers for media relayed from a
+// room peer. The peer is not trusted to choose how a browser treats the
+// bytes, so this applies the same policy as media served from our own store:
+// a default content type, a disposition derived from that type, the caller's
+// requested filename, and the restrictive Content-Security-Policy. The
+// response is private because it was authorised by the requester's room
+// membership and must not be reused by a shared cache for other users.
+func (r *downloadRequest) writeFallbackHeaders(w http.ResponseWriter, resp *http.Response) {
+	contentType := types.ContentType(defaultContentType)
+	if parsed, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil {
+		contentType = types.ContentType(parsed)
+	}
+	metadata := &types.MediaMetadata{ContentType: contentType}
+	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil {
+		metadata.UploadName = types.Filename(params["filename"])
+	}
+	w.Header().Set("Content-Type", string(responseContentType(metadata)))
+	if err := r.addDownloadFilenameToHeaders(w, metadata); err != nil {
+		w.Header().Set("Content-Disposition", contentDispositionFor(metadata.ContentType))
+	}
+	w.Header().Set("Content-Security-Policy", mediaContentSecurityPolicy)
+	w.Header().Set("Cache-Control", "private, no-store")
 }
 
 func (r *downloadRequest) jsonErrorResponse(w http.ResponseWriter, res util.JSONResponse) {
@@ -582,11 +630,7 @@ func (r *downloadRequest) respondFromStore(
 	contentType := responseContentType(responseMetadata)
 	w.Header().Set("Content-Type", string(contentType))
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(responseMetadata.FileSizeBytes), 10))
-	contentSecurityPolicy := "default-src 'none';" +
-		" script-src 'none';" +
-		" plugin-types application/pdf;" +
-		" style-src 'unsafe-inline';" +
-		" object-src 'self';"
+	contentSecurityPolicy := mediaContentSecurityPolicy
 
 	if !r.multipartResponse {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)

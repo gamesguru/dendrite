@@ -142,6 +142,13 @@ const selectEventIDsInRoomSQL = "" +
 	" WHERE room_nid = $1 AND is_rejected = 0" +
 	" ORDER BY event_nid"
 
+// selectLatestEventIDsInRoomSQL is selectEventIDsInRoomSQL newest-first with a
+// row limit, for callers which only need a bounded recent window.
+const selectLatestEventIDsInRoomSQL = "" +
+	"SELECT event_id FROM roomserver_events" +
+	" WHERE room_nid = $1 AND is_rejected = 0" +
+	" ORDER BY event_nid DESC LIMIT $2"
+
 type eventStatements struct {
 	db                                            *sql.DB
 	insertEventStmt                               *sql.Stmt
@@ -159,6 +166,7 @@ type eventStatements struct {
 	bulkSelectEventIDStmt                         *sql.Stmt
 	selectEventRejectedStmt                       *sql.Stmt
 	selectRoomsWithEventTypeNIDStmt               *sql.Stmt
+	selectLatestEventIDsInRoomStmt                *sql.Stmt
 	selectEventIDsInRoomStmt                      *sql.Stmt
 	// bulkSelectEventNIDStmt               *sql.Stmt
 	// bulkSelectUnsentEventNIDStmt         *sql.Stmt
@@ -220,6 +228,7 @@ func PrepareEventsTable(db *sql.DB) (tables.Events, error) {
 		{&s.selectEventRejectedStmt, selectEventRejectedSQL},
 		{&s.selectRoomsWithEventTypeNIDStmt, selectRoomsWithEventTypeNIDSQL},
 		{&s.selectEventIDsInRoomStmt, selectEventIDsInRoomSQL},
+		{&s.selectLatestEventIDsInRoomStmt, selectLatestEventIDsInRoomSQL},
 	}.Prepare(db)
 }
 
@@ -745,6 +754,27 @@ func (s *eventStatements) SelectRoomNIDsForEventNIDs(
 		result[eventNID] = roomNID
 	}
 	return result, rows.Err()
+}
+
+func (s *eventStatements) SelectLatestEventIDsInRoom(
+	ctx context.Context, txn *sql.Tx, roomNID types.RoomNID, limit int,
+) ([]string, error) {
+	stmt := sqlutil.TxStmt(txn, s.selectLatestEventIDsInRoomStmt)
+	rows, err := stmt.QueryContext(ctx, roomNID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectLatestEventIDsInRoom: rows.close() failed")
+
+	var eventIDs []string
+	var eventID string
+	for rows.Next() {
+		if err := rows.Scan(&eventID); err != nil {
+			return nil, err
+		}
+		eventIDs = append(eventIDs, eventID)
+	}
+	return eventIDs, rows.Err()
 }
 
 func (s *eventStatements) SelectEventIDsInRoom(

@@ -90,6 +90,9 @@ type Events interface {
 	// NID order, including outliers and events whose state has not been
 	// computed yet.
 	SelectEventIDsInRoom(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) ([]string, error)
+	// SelectLatestEventIDsInRoom returns at most limit of the room's
+	// non-rejected event IDs, newest first.
+	SelectLatestEventIDsInRoom(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID, limit int) ([]string, error)
 }
 
 type Rooms interface {
