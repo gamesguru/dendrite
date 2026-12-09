@@ -502,10 +502,12 @@ func TestMSC3861SSOCompat_RedirectDiscoversEndpoints(t *testing.T) {
 		case "/.well-known/openid-configuration":
 			atomic.AddInt32(&discoveryHits, 1)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"authorization_endpoint": "https://auth.example.com/discovery/auth",
 				"token_endpoint":         "https://auth.example.com/discovery/token",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode discovery response: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -589,12 +591,14 @@ func TestMSC3861SSOCompat_CallbackSuccess(t *testing.T) {
 			}
 
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  accessToken,
 				"refresh_token": refreshToken,
 				"token_type":    "Bearer",
 				"expires_in":    3600,
-			})
+			}); err != nil {
+				t.Errorf("failed to encode token response: %v", err)
+			}
 		case "/introspect":
 			atomic.AddInt32(&introspectionHits, 1)
 			if err := r.ParseForm(); err != nil {
@@ -604,12 +608,14 @@ func TestMSC3861SSOCompat_CallbackSuccess(t *testing.T) {
 				t.Errorf("expected token %s, got %s", accessToken, r.Form.Get("token"))
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"active":   true,
 				"sub":      "alice-oidc-sub",
 				"username": "alice",
 				"scope":    "openid urn:matrix:client:api:* urn:matrix:client:device:SSODEVDEVICE1",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode introspection response: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -789,9 +795,11 @@ func TestMSC3861SSOCompat_CallbackTokenExchangeFailure(t *testing.T) {
 	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"error": "invalid_client",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode response: %v", err)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -832,15 +840,19 @@ func TestMSC3861SSOCompat_CallbackInactiveToken(t *testing.T) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"access_token": accessToken,
 				"token_type":   "Bearer",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode response: %v", err)
+			}
 		case "/introspect":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"active": false,
-			})
+			}); err != nil {
+				t.Errorf("failed to encode response: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -892,20 +904,24 @@ func TestMSC3861SSOCompat_CallbackClientSecretPost(t *testing.T) {
 		}
 		receivedClientSecret = r.Form.Get("client_secret")
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"access_token": accessToken,
 			"token_type":   "Bearer",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode response: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 
 	mockIntrospect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"active":   true,
 			"sub":      "bob",
 			"username": "bob",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode response: %v", err)
+		}
 	}))
 	defer mockIntrospect.Close()
 
@@ -947,17 +963,21 @@ func TestMSC3861SSOCompat_CallbackReusesExistingUser(t *testing.T) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"access_token": accessToken,
 				"token_type":   "Bearer",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode response: %v", err)
+			}
 		case "/introspect":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"active":   true,
 				"sub":      "existing-user-sub",
 				"username": "existinguser",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode response: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1433,10 +1453,12 @@ func TestSSOCompatHandlerDiscoveryCache(t *testing.T) {
 		}
 		atomic.AddInt32(&discoveryHits, 1)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"authorization_endpoint": "https://auth.example.com/discovery/auth",
 			"token_endpoint":         "https://auth.example.com/discovery/token",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode response: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 
@@ -1519,11 +1541,13 @@ func TestMSC3861SSOCompat_ClientSecretBasicSendsRawCredentials(t *testing.T) {
 			t.Errorf("expected raw basic auth credentials, got ok=%v user=%q pass=%q", ok, user, pass)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "new-access-token",
 			"token_type":   "Bearer",
 			"expires_in":   3600,
-		})
+		}); err != nil {
+			t.Errorf("failed to encode response: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 

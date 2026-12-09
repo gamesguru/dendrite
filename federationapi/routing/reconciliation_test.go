@@ -186,7 +186,10 @@ func TestRoomDigestAndDiff(t *testing.T) {
 		if res.Code != 200 {
 			t.Fatalf("status = %d: %v", res.Code, res.JSON)
 		}
-		encoded, _ := json.Marshal(res.JSON)
+		encoded, err := json.Marshal(res.JSON)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
 		var parsed struct {
 			SketchStatus string `json:"sketch_status"`
 			Truncated    bool   `json:"truncated"`
