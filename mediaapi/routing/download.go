@@ -357,6 +357,10 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		maxSize := int64(0)
 		if cfg != nil {
 			maxSize = int64(cfg.MaxFileSizeBytes)
+			if maxSize > 0 && maxSize+1 <= 0 {
+				// Leave room for the extra byte used to detect an overrun.
+				maxSize = int64(config.DefaultMaxFileSizeBytes)
+			}
 		}
 		if maxSize > 0 && resp.ContentLength > maxSize {
 			r.Logger.Warnf("Fallback media from %s is %d bytes, over the %d byte limit", candidate, resp.ContentLength, maxSize)
