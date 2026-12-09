@@ -45,11 +45,11 @@ import (
 const (
 	mediaIDCharacters = "A-Za-z0-9_=-"
 
-	// mediaFallbackMaxCandidates bounds how many room peers a failed origin
-	// fetch may consult.
+	// The number of room peers a failed origin fetch may consult is capped by
+	// mediaFallbackMaxCandidates.
 	mediaFallbackMaxCandidates = 5
-	// mediaFallbackTimeout bounds finding a peer which answers (reference
-	// lookup plus waiting for response headers), not the body transfer.
+	// Finding a peer which answers (reference lookup plus waiting
+	// for response headers) is bounded by mediaFallbackTimeout, not the body transfer.
 	mediaFallbackTimeout = 5 * time.Second
 )
 
@@ -214,7 +214,7 @@ func Download(
 			dReq.jsonErrorResponse(w, httputil.LimitExceededResponse("Too many thumbnails are being generated", time.Second))
 			return
 		}
-		if dReq.tryRoomMediaFallback(req, w, client, roomserverAPI, federationAPI, userAPI) {
+		if dReq.tryRoomMediaFallback(req, w, cfg, client, roomserverAPI, federationAPI, userAPI) {
 			return
 		}
 		// If the file is not found, don't send the details to the client, be more generic.
@@ -257,6 +257,7 @@ const mediaContentSecurityPolicy = "default-src 'none';" +
 func (r *downloadRequest) tryRoomMediaFallback(
 	req *http.Request,
 	w http.ResponseWriter,
+	cfg *config.MediaAPI,
 	client *fclient.Client,
 	roomserverAPI rsAPI.ClientRoomserverAPI,
 	federationAPI fsAPI.FederationInternalAPI,
@@ -272,7 +273,7 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		return false
 	}
 
-	// Fallback is only authorised for a user who can see a room containing
+	// Fallback is only authorized for a user who can see a room containing
 	// the reference; an unauthenticated request has no such user.
 	device, jsonErr := auth.VerifyUserFromRequest(req, userAPI)
 	if jsonErr != nil || device == nil {
@@ -329,7 +330,8 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		// The fallback deadline bounds finding a peer that answers, not the
 		// transfer: once headers arrive the body streams under the request's
 		// own context, so a slow but healthy copy is not truncated.
-		peerCtx, peerCancel := context.WithCancel(req.Context())
+		peerCtx, peerCancelCause := context.WithCancelCause(req.Context())
+		peerCancel := func() { peerCancelCause(nil) }
 		stopDeadline := context.AfterFunc(ctx, peerCancel)
 		peerReq, err := http.NewRequestWithContext(peerCtx, http.MethodGet, downloadURL, nil)
 		if err != nil {
@@ -352,6 +354,17 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			peerCancel()
 			continue
 		}
+		maxSize := int64(0)
+		if cfg != nil {
+			maxSize = int64(cfg.MaxFileSizeBytes)
+		}
+		if maxSize > 0 && resp.ContentLength > maxSize {
+			r.Logger.Warnf("Fallback media from %s is %d bytes, over the %d byte limit", candidate, resp.ContentLength, maxSize)
+			_ = resp.Body.Close()
+			stopDeadline()
+			peerCancel()
+			continue
+		}
 		if !stopDeadline() {
 			// The lookup deadline expired as the headers arrived, so the
 			// body is already canceled. Don't start a truncated response.
@@ -362,11 +375,23 @@ func (r *downloadRequest) tryRoomMediaFallback(
 
 		r.writeFallbackHeaders(w, resp)
 		w.WriteHeader(http.StatusOK)
-		if _, err := io.Copy(w, resp.Body); err != nil {
-			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+		var body io.Reader = resp.Body
+		if maxSize > 0 {
+			// Read one byte past the limit so an overrun is detectable.
+			body = io.LimitReader(resp.Body, maxSize+1)
 		}
+		n, err := io.Copy(w, body)
 		_ = resp.Body.Close()
 		peerCancel()
+		if err != nil {
+			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+		}
+		if maxSize > 0 && n > maxSize {
+			// Headers are already sent; abort the connection so the client
+			// sees a failed transfer instead of an oversized "success".
+			r.Logger.Warnf("Fallback media from %s exceeded the %d byte limit", candidate, maxSize)
+			panic(http.ErrAbortHandler)
+		}
 		return true
 	}
 	return false
@@ -377,10 +402,10 @@ func (r *downloadRequest) tryRoomMediaFallback(
 // bytes, so this applies the same policy as media served from our own store:
 // a default content type, a disposition derived from that type, the caller's
 // requested filename, and the restrictive Content-Security-Policy. The
-// response is private because it was authorised by the requester's room
+// response is private because it was authorized by the requester's room
 // membership and must not be reused by a shared cache for other users.
 func (r *downloadRequest) writeFallbackHeaders(w http.ResponseWriter, resp *http.Response) {
-	contentType := types.ContentType(defaultContentType)
+	contentType := defaultContentType
 	if parsed, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil {
 		contentType = types.ContentType(parsed)
 	}

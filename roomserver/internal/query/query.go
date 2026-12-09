@@ -1243,19 +1243,39 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 	if err != nil {
 		return false, err
 	}
-	for _, eventID := range eventIDs {
-		visibility := gomatrixserverlib.HistoryVisibilityShared
-		state, err := r.DB.GetHistoryVisibilityState(ctx, roomInfo, eventID, string(userID.Domain()))
-		if err != nil {
-			return false, err
+	// Events sharing a state snapshot share the same history visibility, so
+	// read the state once per distinct snapshot rather than once per event.
+	snapshots, err := r.DB.BulkSelectSnapshotsFromEventIDs(ctx, eventIDs)
+	if err != nil {
+		return false, err
+	}
+	snapshotOf := make(map[string]types.StateSnapshotNID, len(eventIDs))
+	for nid, ids := range snapshots {
+		for _, id := range ids {
+			snapshotOf[id] = nid
 		}
-		for _, stateEvent := range state {
-			if stateEvent.Type() == spec.MRoomHistoryVisibility {
-				visibility, err = stateEvent.HistoryVisibility()
-				if err != nil {
-					return false, err
+	}
+	visibilityBySnapshot := make(map[types.StateSnapshotNID]gomatrixserverlib.HistoryVisibility, len(snapshots))
+	for _, eventID := range eventIDs {
+		nid, haveSnapshot := snapshotOf[eventID]
+		visibility, cached := visibilityBySnapshot[nid]
+		if !haveSnapshot || !cached {
+			visibility = gomatrixserverlib.HistoryVisibilityShared
+			state, err := r.DB.GetHistoryVisibilityState(ctx, roomInfo, eventID, string(userID.Domain()))
+			if err != nil {
+				return false, err
+			}
+			for _, stateEvent := range state {
+				if stateEvent.Type() == spec.MRoomHistoryVisibility {
+					visibility, err = stateEvent.HistoryVisibility()
+					if err != nil {
+						return false, err
+					}
+					break
 				}
-				break
+			}
+			if haveSnapshot {
+				visibilityBySnapshot[nid] = visibility
 			}
 		}
 		membership := spec.Leave
