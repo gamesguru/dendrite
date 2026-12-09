@@ -389,6 +389,9 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		peerCancel()
 		if err != nil {
 			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+			// Headers are already sent, so a mid-transfer failure must not
+			// look like a complete 200 response: abort the connection.
+			panic(http.ErrAbortHandler)
 		}
 		if maxSize > 0 && n > maxSize {
 			// Headers are already sent; abort the connection so the client
