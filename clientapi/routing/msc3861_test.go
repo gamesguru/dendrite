@@ -279,7 +279,7 @@ func TestMSC3861_AuthMetadataDiscoversEndpoints(t *testing.T) {
 		case "/.well-known/openid-configuration":
 			discoveryHits++
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck,errchkjson // test handler
 				"issuer":                 "http://" + r.Host,
 				"jwks_uri":               "http://" + r.Host + "/.well-known/jwks.json",
 				"authorization_endpoint": "http://" + r.Host + "/oauth2/auth",
@@ -578,7 +578,7 @@ func TestMSC3861_DiscoveryCacheExpiry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck,errchkjson // test handler
 			"issuer":         "http://" + r.Host,
 			"token_endpoint": "http://" + r.Host + "/oauth2/token",
 		})
@@ -616,7 +616,7 @@ func TestMSC3861_DiscoveryIssuerMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck,errchkjson // test handler
 			"issuer":         "https://attacker.example.org",
 			"token_endpoint": "https://attacker.example.org/oauth2/token",
 		})
