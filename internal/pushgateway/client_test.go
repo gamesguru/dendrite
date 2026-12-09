@@ -29,7 +29,9 @@ func TestNotify(t *testing.T) {
 		}
 
 		// happy path
-		_ = json.NewEncoder(w).Encode(wantResponse)
+		if err := json.NewEncoder(w).Encode(wantResponse); err != nil {
+			t.Errorf("failed to encode response: %v", err)
+		}
 	}))
 	defer svr.Close()
 

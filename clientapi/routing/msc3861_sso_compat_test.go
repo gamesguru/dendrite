@@ -231,12 +231,14 @@ func TestMSC3861SSOCompat_RefreshSuccess(t *testing.T) {
 			t.Errorf("expected basic auth test-client-id:test-client-secret, got ok=%v user=%s pass=%s", ok, user, pass)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  "new-access-token",
 			"refresh_token": "rotated-refresh-token",
 			"token_type":    "Bearer",
 			"expires_in":    3600,
-		})
+		}); err != nil {
+			t.Errorf("failed to encode token response: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 
@@ -277,11 +279,13 @@ func TestMSC3861SSOCompat_RefreshKeepsUnrotatedToken(t *testing.T) {
 
 	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "new-access-token",
 			"token_type":   "Bearer",
 			"expires_in":   3600,
-		})
+		}); err != nil {
+			t.Errorf("failed to encode token response: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 
@@ -317,10 +321,12 @@ func TestMSC3861SSOCompat_RefreshRejectedByProvider(t *testing.T) {
 	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"error":             "invalid_grant",
 			"error_description": "refresh token expired",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode token error: %v", err)
+		}
 	}))
 	defer mockProvider.Close()
 
