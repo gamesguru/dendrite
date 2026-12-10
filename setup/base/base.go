@@ -116,7 +116,8 @@ func ConfigureAdminEndpoints(processContext *process.ProcessContext, routers htt
 			}{
 				Warnings: reasons,
 			}); err != nil {
-				logrus.WithError(err).Error("Failed to encode health response")
+				// A failed write is usually a probe that disconnected, not a server fault.
+				logrus.WithError(err).Debug("Failed to write health response")
 			}
 			return
 		}
