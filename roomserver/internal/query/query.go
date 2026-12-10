@@ -1171,6 +1171,9 @@ func (r *Queryer) QueryMediaReferences(
 	seen := make(map[string]struct{}, len(roomIDs))
 	scanned := 0
 	for _, roomID := range roomIDs {
+		if req.MaxRooms > 0 && len(res.RoomIDs) >= req.MaxRooms {
+			break
+		}
 		if ctx.Err() != nil || scanned >= maxEventsScanned {
 			break
 		}

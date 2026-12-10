@@ -347,6 +347,8 @@ type QueryBulkStateContentResponse struct {
 type QueryMediaReferencesRequest struct {
 	MediaURI string `json:"media_uri"`
 	UserID   string `json:"user_id"`
+	// MaxRooms stops the scan once this many rooms are found; 0 means no limit.
+	MaxRooms int `json:"max_rooms,omitempty"`
 }
 
 type QueryMediaReferencesResponse struct {

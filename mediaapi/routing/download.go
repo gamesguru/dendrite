@@ -51,6 +51,11 @@ const (
 	// Finding a peer which answers (reference lookup plus waiting
 	// for response headers) is bounded by mediaFallbackTimeout, not the body transfer.
 	mediaFallbackTimeout = 5 * time.Second
+	// The time allowed to find which rooms reference the media and which
+	// servers are in them.
+	mediaFallbackLookupTimeout = 20 * time.Second
+	// The number of referencing rooms to look for before asking their peers.
+	mediaFallbackMaxRooms = 3
 )
 
 // Note: unfortunately regex.MustCompile() cannot be assigned to a const.
@@ -280,14 +285,18 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(req.Context(), mediaFallbackTimeout)
-	defer cancel()
+	// Finding the referencing rooms scans local history and can be slow on a
+	// busy server, so it gets its own budget. The peer deadline below starts
+	// only once there are candidates to ask.
+	lookupCtx, cancelLookup := context.WithTimeout(req.Context(), mediaFallbackLookupTimeout)
+	defer cancelLookup()
 
 	mediaURI := fmt.Sprintf("mxc://%s/%s", r.MediaMetadata.Origin, r.MediaMetadata.MediaID)
 	var references rsAPI.QueryMediaReferencesResponse
-	if err := roomserverAPI.QueryMediaReferences(ctx, &rsAPI.QueryMediaReferencesRequest{
+	if err := roomserverAPI.QueryMediaReferences(lookupCtx, &rsAPI.QueryMediaReferencesRequest{
 		MediaURI: mediaURI,
 		UserID:   device.UserID,
+		MaxRooms: mediaFallbackMaxRooms,
 	}, &references); err != nil {
 		r.Logger.WithError(err).Warn("Failed to query rooms referencing media")
 		return false
@@ -297,7 +306,7 @@ func (r *downloadRequest) tryRoomMediaFallback(
 	seen := make(map[spec.ServerName]struct{})
 	for _, roomID := range references.RoomIDs {
 		var joined fsAPI.QueryJoinedHostServerNamesInRoomResponse
-		if err := federationAPI.QueryJoinedHostServerNamesInRoom(ctx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
+		if err := federationAPI.QueryJoinedHostServerNamesInRoom(lookupCtx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
 			RoomID: roomID,
 		}, &joined); err != nil {
 			continue
@@ -320,6 +329,9 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		}
 	}
 
+	// The deadline bounds finding a peer that answers, not the transfer.
+	ctx, cancel := context.WithTimeout(req.Context(), mediaFallbackTimeout)
+	defer cancel()
 	for _, candidate := range candidates {
 		downloadURL := fmt.Sprintf(
 			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=true",
