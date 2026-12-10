@@ -237,6 +237,12 @@ func (r *RoomserverInternalAPI) SetFederationAPI(fsAPI fsAPI.RoomserverFederatio
 		RSAPI: r,
 	}
 
+	// Repair legacy resync state before starting the input consumer. Otherwise
+	// new events could be authorized against a damaged extremity snapshot while
+	// the repair races in the background.
+	if err := r.RepairResyncedRooms(r.ProcessContext.Context()); err != nil {
+		logrus.WithError(err).Panic("failed to repair resynced room state before input startup")
+	}
 	if err := r.Start(); err != nil {
 		logrus.WithError(err).Panic("failed to start roomserver input API")
 	}
@@ -495,6 +501,18 @@ func (r *RoomserverInternalAPI) QueryAdminRoomReports(
 	ctx context.Context, from, limit uint64, backwards bool, userID, roomID string,
 ) ([]api.QueryAdminRoomReportsResponse, int64, error) {
 	return r.DB.QueryAdminRoomReports(ctx, from, limit, backwards, userID, roomID)
+}
+
+// InsertReportedUser stores a user report (MSC4260).
+func (r *RoomserverInternalAPI) InsertReportedUser(ctx context.Context, targetUserID, reportingUserID, reason string) (int64, error) {
+	return r.DB.InsertReportedUser(ctx, targetUserID, reportingUserID, reason)
+}
+
+// QueryAdminUserReports lists user reports for the admin API (MSC4260).
+func (r *RoomserverInternalAPI) QueryAdminUserReports(
+	ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string,
+) ([]api.QueryAdminUserReportsResponse, int64, error) {
+	return r.DB.QueryAdminUserReports(ctx, from, limit, backwards, userID, targetUserID)
 }
 
 // MSC3706 Partial State Join methods.

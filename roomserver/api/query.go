@@ -342,6 +342,18 @@ type QueryBulkStateContentResponse struct {
 	Rooms map[string]map[gomatrixserverlib.StateKeyTuple]string
 }
 
+// QueryMediaReferencesRequest asks which rooms a user can see that contain an
+// event referencing the exact mxc:// URI.
+type QueryMediaReferencesRequest struct {
+	MediaURI string `json:"media_uri"`
+	UserID   string `json:"user_id"`
+}
+
+type QueryMediaReferencesResponse struct {
+	// RoomIDs are the rooms the user is joined to which reference MediaURI.
+	RoomIDs []string `json:"room_ids"`
+}
+
 type QueryCurrentStateRequest struct {
 	RoomID         string
 	AllowWildcards bool
@@ -400,6 +412,16 @@ type QueryAdminRoomReportsResponse struct {
 	CanonicalAlias string         `json:"canonical_alias"`
 	RoomName       string         `json:"name"`
 	ReceivedTS     spec.Timestamp `json:"received_ts"`
+}
+
+// QueryAdminUserReportsResponse is a user report (MSC4260) in the shape of
+// the room reports admin API.
+type QueryAdminUserReportsResponse struct {
+	ID           int64          `json:"id"`
+	TargetUserID string         `json:"target_user_id"` // the user being reported
+	UserID       string         `json:"user_id"`        // the user reporting them
+	Reason       string         `json:"reason"`
+	ReceivedTS   spec.Timestamp `json:"received_ts"`
 }
 
 type QueryAdminEventReportResponse struct {

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -1136,6 +1137,196 @@ func (r *Queryer) QueryRoomsForUser(ctx context.Context, userID spec.UserID, des
 		roomIDs[i] = *roomID
 	}
 	return roomIDs, nil
+}
+
+// QueryMediaReferences returns the rooms UserID is joined to which contain an
+// event referencing MediaURI exactly and which the user can see under the
+// event's history visibility rules. This is the room-scoped authorisation for
+// room-aware remote media fallback.
+//
+// The lookup scans the newest locally persisted events of each room, newest
+// first, within a fixed total budget. A production implementation should
+// index media references at ingest time instead.
+func (r *Queryer) QueryMediaReferences(
+	ctx context.Context,
+	req *api.QueryMediaReferencesRequest,
+	res *api.QueryMediaReferencesResponse,
+) error {
+	const (
+		maxEventsScanned = 50_000
+		eventsChunkSize  = 500 // stays well under SQLite's bound-variable limit
+	)
+
+	if req.MediaURI == "" || req.UserID == "" {
+		return nil
+	}
+	userID, err := spec.NewUserID(req.UserID, true)
+	if err != nil {
+		return nil
+	}
+	roomIDs, err := r.DB.GetRoomsByMembership(ctx, *userID, "join")
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(roomIDs))
+	scanned := 0
+	for _, roomID := range roomIDs {
+		if ctx.Err() != nil || scanned >= maxEventsScanned {
+			break
+		}
+		roomInfo, err := r.DB.RoomInfo(ctx, roomID)
+		if err != nil {
+			util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to load room")
+			continue
+		}
+		if roomInfo == nil {
+			continue
+		}
+		eventIDs, err := r.DB.LatestEventIDsInRoom(ctx, roomInfo.RoomNID, maxEventsScanned-scanned)
+		if err != nil {
+			util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to list room events")
+			continue
+		}
+		scanned += len(eventIDs)
+	chunks:
+		for start := 0; start < len(eventIDs); start += eventsChunkSize {
+			end := min(start+eventsChunkSize, len(eventIDs))
+			events, err := r.DB.EventsFromIDs(ctx, roomInfo, eventIDs[start:end])
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to load room events")
+				break
+			}
+			var matchingEventIDs []string
+			for _, event := range events {
+				if eventJSONReferencesMediaURI(event.JSON(), req.MediaURI) {
+					matchingEventIDs = append(matchingEventIDs, event.EventID())
+				}
+			}
+			if len(matchingEventIDs) == 0 {
+				continue
+			}
+			visible, err := r.mediaReferencesVisibleToUser(ctx, roomInfo, roomID, *userID, matchingEventIDs)
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to check event visibility")
+				continue
+			}
+			if visible {
+				if _, ok := seen[roomID]; !ok {
+					seen[roomID] = struct{}{}
+					res.RoomIDs = append(res.RoomIDs, roomID)
+				}
+				break chunks
+			}
+		}
+	}
+	return nil
+}
+
+// mediaReferencesVisibleToUser applies the history visibility rules to exact
+// media-reference events. QueryMediaReferences has already established that
+// the user is currently joined to the room.
+func (r *Queryer) mediaReferencesVisibleToUser(
+	ctx context.Context, roomInfo *types.RoomInfo, roomID string, userID spec.UserID, eventIDs []string,
+) (bool, error) {
+	parsedRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return false, err
+	}
+	senderID, err := r.QuerySenderIDForUser(ctx, *parsedRoomID, userID)
+	if err != nil {
+		return false, err
+	}
+	if senderID == nil {
+		return false, nil
+	}
+	memberships, err := r.QueryMembershipAtEvent(ctx, *parsedRoomID, eventIDs, *senderID)
+	if err != nil {
+		return false, err
+	}
+	// Events sharing a state snapshot share the same history visibility, so
+	// read the state once per distinct snapshot rather than once per event.
+	snapshots, err := r.DB.BulkSelectSnapshotsFromEventIDs(ctx, eventIDs)
+	if err != nil {
+		return false, err
+	}
+	snapshotOf := make(map[string]types.StateSnapshotNID, len(eventIDs))
+	for nid, ids := range snapshots {
+		for _, id := range ids {
+			snapshotOf[id] = nid
+		}
+	}
+	visibilityBySnapshot := make(map[types.StateSnapshotNID]gomatrixserverlib.HistoryVisibility, len(snapshots))
+	for _, eventID := range eventIDs {
+		nid, haveSnapshot := snapshotOf[eventID]
+		visibility, cached := visibilityBySnapshot[nid]
+		if !haveSnapshot || !cached {
+			visibility = gomatrixserverlib.HistoryVisibilityShared
+			state, err := r.DB.GetHistoryVisibilityState(ctx, roomInfo, eventID, string(userID.Domain()))
+			if err != nil {
+				return false, err
+			}
+			for _, stateEvent := range state {
+				if stateEvent.Type() == spec.MRoomHistoryVisibility {
+					visibility, err = stateEvent.HistoryVisibility()
+					if err != nil {
+						return false, err
+					}
+					break
+				}
+			}
+			if haveSnapshot {
+				visibilityBySnapshot[nid] = visibility
+			}
+		}
+		membership := spec.Leave
+		if membershipEvent := memberships[eventID]; membershipEvent != nil && membershipEvent.PDU != nil {
+			membership, err = membershipEvent.Membership()
+			if err != nil {
+				return false, err
+			}
+		}
+		switch visibility {
+		case gomatrixserverlib.HistoryVisibilityWorldReadable, gomatrixserverlib.HistoryVisibilityShared:
+			return true, nil
+		case gomatrixserverlib.HistoryVisibilityJoined:
+			if membership == spec.Join {
+				return true, nil
+			}
+		case gomatrixserverlib.HistoryVisibilityInvited:
+			if membership == spec.Join || membership == spec.Invite {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func eventJSONReferencesMediaURI(eventJSON []byte, mediaURI string) bool {
+	var content any
+	if err := json.Unmarshal(eventJSON, &content); err != nil {
+		return false
+	}
+	return valueReferencesMediaURI(content, mediaURI)
+}
+
+func valueReferencesMediaURI(value any, mediaURI string) bool {
+	switch v := value.(type) {
+	case string:
+		return v == mediaURI
+	case []any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Queryer) QueryKnownUsers(ctx context.Context, req *api.QueryKnownUsersRequest, res *api.QueryKnownUsersResponse) error {

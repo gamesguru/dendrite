@@ -35,7 +35,7 @@ func TestIntrospectToken_Active(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{
 			"active":   true,
 			"sub":      "opaque-uuid-alice",
 			"scope":    "openid urn:matrix:org.matrix.msc2967.client:api:*",
@@ -70,7 +70,7 @@ func TestIntrospectToken_Inactive(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"active": false}) //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{"active": false})
 	}))
 	defer srv.Close()
 
@@ -101,7 +101,7 @@ func TestIntrospectToken_ClientSecretPost(t *testing.T) {
 		gotClientID = r.FormValue("client_id")
 		gotClientSecret = r.FormValue("client_secret")
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"active": true, "sub": "uuid-alice", "username": "alice"}) //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{"active": true, "sub": "uuid-alice", "username": "alice"})
 	}))
 	defer srv.Close()
 
@@ -161,7 +161,7 @@ func TestIntrospectToken_DefaultEndpoint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestedPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"active": false}) //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{"active": false})
 	}))
 	defer srv.Close()
 
@@ -193,7 +193,7 @@ func TestIntrospectToken_UserinfoFallback(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		case "/.well-known/openid-configuration":
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{
 				"userinfo_endpoint": "http://" + r.Host + "/userinfo",
 			})
 		case "/userinfo":
@@ -204,7 +204,7 @@ func TestIntrospectToken_UserinfoFallback(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{
 				"sub":                "fallback-sub",
 				"preferred_username": "fallback-user",
 			})
@@ -309,7 +309,7 @@ func TestIntrospectToken_BasicAuth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUser, gotPass, gotBasicAuth = r.BasicAuth()
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"active": false}) //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{"active": false})
 	}))
 	defer srv.Close()
 
@@ -383,7 +383,7 @@ func TestIntrospectToken_ClientSecretPostSurvivesRedirect(t *testing.T) {
 		gotClientID = r.FormValue("client_id")
 		gotClientSecret = r.FormValue("client_secret")
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"active": true, "sub": "uuid-redirect"}) //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{"active": true, "sub": "uuid-redirect"})
 	}))
 	defer srv.Close()
 
@@ -422,7 +422,7 @@ func TestIntrospectToken_RejectedCredentialsFallBackLoudly(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 		case "/userinfo":
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{
 				"sub":                "rejected-creds-sub",
 				"preferred_username": "rejecteduser",
 			})
@@ -659,7 +659,7 @@ func TestIntrospectToken_EmailVerified(t *testing.T) {
 					body["email_verified"] = tc.emailVerified
 				}
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(body) //nolint:errcheck
+				writeTestJSON(t, w, body)
 			}))
 			defer srv.Close()
 
@@ -704,7 +704,7 @@ func TestIntrospectToken_UserinfoEmailVerified(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				case "/userinfo":
 					w.Header().Set("Content-Type", "application/json")
-					json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+					writeTestJSON(t, w, map[string]any{
 						"sub":            "userinfo-email-sub",
 						"email":          "alice@example.com",
 						"email_verified": tc.emailVerified,
@@ -752,7 +752,7 @@ func TestDiscoverIntrospectionEndpoint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{
 				"introspection_endpoint": "https://auth.example.com/oauth2/introspect",
 			})
 			return
@@ -782,7 +782,7 @@ func TestDiscoverIntrospectionEndpoint_PerIssuerCache(t *testing.T) {
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"introspection_endpoint": "https://a.example.com/introspect"}) //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{"introspection_endpoint": "https://a.example.com/introspect"})
 			return
 		}
 		http.NotFound(w, r)
@@ -792,7 +792,7 @@ func TestDiscoverIntrospectionEndpoint_PerIssuerCache(t *testing.T) {
 	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"introspection_endpoint": "https://b.example.com/introspect"}) //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{"introspection_endpoint": "https://b.example.com/introspect"})
 			return
 		}
 		http.NotFound(w, r)
@@ -868,7 +868,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("InactiveToken", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{"active": false}) //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{"active": false})
 			}))
 			defer srv.Close()
 
@@ -888,7 +888,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("ActiveToken", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-alice",
 					"scope":    "openid",
@@ -919,7 +919,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("EmailPreferredAndDomainStripped", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":         true,
 					"sub":            "01HULID000000000000000000",
 					"scope":          "openid",
@@ -951,7 +951,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("UnverifiedEmailDoesNotClaimLocalpart", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active": true,
 					"sub":    "opaque-uuid-unverified",
 					"scope":  "openid",
@@ -983,7 +983,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("ExpiredToken", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-expired",
 					"scope":    "openid",
@@ -1009,7 +1009,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("AdminScope", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-adminuser",
 					"scope":    "openid urn:synapse:admin:*",
@@ -1037,7 +1037,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("AutoProvision", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-newuser",
 					"scope":    "openid",
@@ -1075,7 +1075,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("DeviceIDFromScope", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-devicetest",
 					"scope":    "openid urn:matrix:org.matrix.msc2967.client:device:MYDEVICE",
@@ -1104,7 +1104,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 			sub := "opaque-uuid-persist-test"
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      sub,
 					"scope":    "openid",
@@ -1140,7 +1140,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("EmptySub", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "",
 					"scope":    "openid",
@@ -1165,7 +1165,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("NoUsernameFallsBackToSub", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active": true,
 					"sub":    "opaque-uuid-nousername",
 					"scope":  "openid",
@@ -1198,7 +1198,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 			t.Helper()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      sub,
 					"scope":    "openid",
@@ -1328,7 +1328,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("DeactivatedAccountRejected", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-deact",
 					"scope":    "openid",
@@ -1367,7 +1367,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("SuspendedAccountFlagged", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-suspended",
 					"scope":    "openid",
@@ -1405,7 +1405,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("DeviceNotRecreatedForSameToken", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-session",
 					"scope":    "openid urn:matrix:org.matrix.msc2967.client:device:MYDEV",
@@ -1464,7 +1464,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("DeviceReusedAcrossTokenRotation", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-rotation",
 					"scope":    "openid urn:matrix:org.matrix.msc2967.client:device:ROTDEV",
@@ -1538,7 +1538,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 					scope += " urn:matrix:org.matrix.msc2967.client:device:MOVEDDEV"
 				}
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					"active":   true,
 					"sub":      "opaque-uuid-moved",
 					"scope":    scope,
@@ -1592,7 +1592,7 @@ func TestQueryAccessTokenMSC3861(t *testing.T) {
 		t.Run("ExpiredActiveFalseSetsSoftLogout", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+				writeTestJSON(t, w, map[string]any{
 					// Providers following RFC 7662 answer active:false for
 					// expired tokens but still return the exp claim.
 					"active": false,
@@ -1681,4 +1681,13 @@ func makeTestUserAPI(t *testing.T, dbType test.DBType, introspectionServer *http
 	}
 
 	return userAPI, closeDB
+}
+
+// writeTestJSON encodes v as the handler response, failing the test if the
+// value cannot be encoded rather than serving a broken body.
+func writeTestJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("failed to encode response: %v", err)
+	}
 }

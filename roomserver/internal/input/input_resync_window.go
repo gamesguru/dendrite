@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -79,6 +80,21 @@ func (r *Inputer) recomputeWindowState(
 	if order == nil {
 		return false, nil, nil, nil, nil
 	}
+	// A latest event is only safe to recompute when every branch of its
+	// ancestry flows from the join. A stored non-zero state snapshot on an
+	// unrelated branch is still partial state, not a valid input for this pass.
+	// Whether a prev event's state is known is checked in the loop below, which
+	// also skips the descendants of an event it skips.
+	derived := windowEventsDerivedFromJoin(order, joinEventID)
+	var uncovered []string
+	for _, latestID := range latestIDs {
+		if latestID != joinEventID && !derived[latestID] {
+			uncovered = append(uncovered, latestID)
+		}
+	}
+	if len(uncovered) > 0 {
+		return false, uncovered, nil, nil, nil
+	}
 
 	anchorNID, err := updater.AddState(ctx, roomNID, anchorEntries)
 	if err != nil {
@@ -88,7 +104,15 @@ func (r *Inputer) recomputeWindowState(
 		return false, nil, nil, nil, fmt.Errorf("updater.SetState (join): %w", err)
 	}
 
+	skippedSet := map[string]bool{}
 	for _, ev := range order {
+		if windowEventHasSkippedPrev(ev, skippedSet) {
+			// A skipped prev event keeps its partial stored state, so this event
+			// cannot be recomputed from it either.
+			skipped = append(skipped, ev.id)
+			skippedSet[ev.id] = true
+			continue
+		}
 		prevStates, stateErr := updater.StateAtEventIDs(ctx, ev.prevIDs)
 		if stateErr != nil {
 			var missingEvent types.MissingEventError
@@ -96,6 +120,7 @@ func (r *Inputer) recomputeWindowState(
 			if errors.As(stateErr, &missingEvent) || errors.As(stateErr, &missingState) {
 				logrus.WithError(stateErr).WithField("event_id", ev.id).Debug("Keeping the stored state of an event with a prev event of unknown state")
 				skipped = append(skipped, ev.id)
+				skippedSet[ev.id] = true
 				continue
 			}
 			return false, skipped, nil, nil, fmt.Errorf("updater.StateAtEventIDs: %w", stateErr)
@@ -103,6 +128,7 @@ func (r *Inputer) recomputeWindowState(
 		if len(prevStates) != len(ev.prevIDs) || hasUnknownState(prevStates) {
 			logrus.WithField("event_id", ev.id).Debug("Keeping the stored state of an event with a prev event of unknown state")
 			skipped = append(skipped, ev.id)
+			skippedSet[ev.id] = true
 			continue
 		}
 		stateNID, calcErr := r.flatStateAfterEvents(ctx, updater, roomState, roomInfo, prevStates)
@@ -340,6 +366,29 @@ func windowOrder(window map[string]windowEvent) []windowEvent {
 		return nil
 	}
 	return order
+}
+
+// windowEventHasSkippedPrev reports whether any prev event of ev kept its
+// stored state because it could not be recomputed.
+func windowEventHasSkippedPrev(ev windowEvent, skipped map[string]bool) bool {
+	return slices.ContainsFunc(ev.prevIDs, func(id string) bool { return skipped[id] })
+}
+
+// windowEventsDerivedFromJoin reports which events have all of their prev
+// branches rooted at the join. A known stored state on a separate branch does
+// not make that event's state a result of recomputing from the join.
+func windowEventsDerivedFromJoin(order []windowEvent, joinEventID string) map[string]bool {
+	derived := make(map[string]bool, len(order))
+	for _, ev := range order {
+		derived[ev.id] = len(ev.prevIDs) > 0
+		for _, prevID := range ev.prevIDs {
+			if prevID != joinEventID && !derived[prevID] {
+				derived[ev.id] = false
+				break
+			}
+		}
+	}
+	return derived
 }
 
 // recomputeStateSinceJoin recomputes the state of the events received since the

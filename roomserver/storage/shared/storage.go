@@ -64,6 +64,8 @@ type Database struct {
 	ErasedUsersTable tables.ErasedUsers
 	// ReportedRoomsTable stores room reports (MSC4151).
 	ReportedRoomsTable tables.ReportedRooms
+	// ReportedUsersTable stores user reports (MSC4260).
+	ReportedUsersTable tables.ReportedUsers
 	// ClientTransactionsTable maps client transaction IDs to their events.
 	ClientTransactionsTable tables.ClientTransactions
 	GetRoomUpdaterFn        func(ctx context.Context, roomInfo *types.RoomInfo) (*RoomUpdater, error)
@@ -516,6 +518,10 @@ func (d *EventDatabase) EventIDs(
 
 func (d *EventDatabase) EventIDsInRoom(ctx context.Context, roomNID types.RoomNID) ([]string, error) {
 	return d.EventsTable.SelectEventIDsInRoom(ctx, nil, roomNID)
+}
+
+func (d *EventDatabase) LatestEventIDsInRoom(ctx context.Context, roomNID types.RoomNID, limit int) ([]string, error) {
+	return d.EventsTable.SelectLatestEventIDsInRoom(ctx, nil, roomNID, limit)
 }
 
 func (d *EventDatabase) EventsFromIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]types.Event, error) {
@@ -2809,6 +2815,22 @@ func (d *Database) QueryAdminRoomReports(
 	return reports, count, nil
 }
 
+// InsertReportedUser stores a user report (MSC4260).
+func (d *Database) InsertReportedUser(ctx context.Context, targetUserID, userID, reason string) (reportID int64, err error) {
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		reportID, err = d.ReportedUsersTable.InsertReportedUser(ctx, txn, targetUserID, userID, reason)
+		return err
+	})
+	return
+}
+
+// QueryAdminUserReports lists user reports, newest first when backwards.
+func (d *Database) QueryAdminUserReports(
+	ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string,
+) ([]api.QueryAdminUserReportsResponse, int64, error) {
+	return d.ReportedUsersTable.SelectReportedUsers(ctx, nil, from, limit, backwards, userID, targetUserID)
+}
+
 func (d *Database) AdminDeleteEventReport(ctx context.Context, reportID uint64) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		return d.ReportedEventsTable.DeleteReportedEvent(ctx, txn, reportID)
@@ -2956,6 +2978,12 @@ func (d *Database) ClearRoomPartialState(ctx context.Context, roomNID types.Room
 // GetPartialStateDeviceListStreamID returns the device list stream ID for a partial state room.
 func (d *Database) GetPartialStateDeviceListStreamID(ctx context.Context, roomNID types.RoomNID) (int64, error) {
 	return d.PartialStateTable.SelectDeviceListStreamID(ctx, nil, roomNID)
+}
+
+// ResyncRepairPendingRooms returns the rooms whose forward extremities still
+// need repairing after a partial state resync.
+func (d *Database) ResyncRepairPendingRooms(ctx context.Context) ([]types.RoomNID, error) {
+	return d.RoomsTable.SelectResyncRepairPending(ctx, nil)
 }
 
 // GetAllPartialStateRooms returns all rooms that currently have partial state.

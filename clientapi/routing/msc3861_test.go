@@ -279,13 +279,15 @@ func TestMSC3861_AuthMetadataDiscoversEndpoints(t *testing.T) {
 		case "/.well-known/openid-configuration":
 			discoveryHits++
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			if err := json.NewEncoder(w).Encode(map[string]any{
 				"issuer":                 "http://" + r.Host,
 				"jwks_uri":               "http://" + r.Host + "/.well-known/jwks.json",
 				"authorization_endpoint": "http://" + r.Host + "/oauth2/auth",
 				"token_endpoint":         "http://" + r.Host + "/oauth2/token",
 				"registration_endpoint":  "http://" + r.Host + "/oauth2/register",
-			})
+			}); err != nil {
+				t.Errorf("failed to encode discovery response: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -578,10 +580,12 @@ func TestMSC3861_DiscoveryCacheExpiry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"issuer":         "http://" + r.Host,
 			"token_endpoint": "http://" + r.Host + "/oauth2/token",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode discovery response: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -616,10 +620,12 @@ func TestMSC3861_DiscoveryIssuerMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"issuer":         "https://attacker.example.org",
 			"token_endpoint": "https://attacker.example.org/oauth2/token",
-		})
+		}); err != nil {
+			t.Errorf("failed to encode discovery response: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -647,7 +653,7 @@ func TestMSC3861_DiscoveryIssuerTrailingSlash(t *testing.T) {
 			t.Errorf("unexpected discovery path %q", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{
 			"issuer":         "http://" + r.Host,
 			"token_endpoint": "http://" + r.Host + "/oauth2/token",
 		})
@@ -679,7 +685,7 @@ func TestMSC3861_DiscoveryIssuerDocTrailingSlash(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		writeTestJSON(t, w, map[string]any{
 			"issuer":         "http://" + r.Host + "/",
 			"token_endpoint": "http://" + r.Host + "/oauth2/token",
 		})
@@ -869,7 +875,7 @@ func TestMSC3861_AuthJWKSProxy(t *testing.T) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+			writeTestJSON(t, w, map[string]any{
 				"issuer":                 "http://" + r.Host,
 				"jwks_uri":               "http://" + r.Host + "/.well-known/jwks.json",
 				"authorization_endpoint": "http://" + r.Host + "/oauth2/auth",
@@ -923,5 +929,14 @@ func TestMSC3861_AuthJWKSProxy(t *testing.T) {
 				t.Errorf("unexpected JWKS body: %s", rec.Body.String())
 			}
 		})
+	}
+}
+
+// writeTestJSON encodes v as the handler response, failing the test if the
+// value cannot be encoded rather than serving a broken body.
+func writeTestJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("failed to encode response: %v", err)
 	}
 }

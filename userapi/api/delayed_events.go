@@ -96,6 +96,11 @@ type DelayedEvent struct {
 	// StickyDurationMS makes the event an MSC4354 sticky event for that many
 	// milliseconds once it is sent. Nil for events that are not sticky.
 	StickyDurationMS *int64
+	// Stable records that the event was scheduled through the stable MSC4140
+	// endpoint. Stable events may only be managed by their owner, while the
+	// unstable management endpoints still accept an unauthenticated delay ID
+	// for events scheduled through the unstable endpoints.
+	Stable bool
 	// DelayedSince is when the event was scheduled or last restarted.
 	DelayedSince spec.Timestamp
 	SendTS       spec.Timestamp

@@ -84,7 +84,10 @@ func TestRoomDigestAndDiff(t *testing.T) {
 		if res.Code != 200 {
 			t.Fatalf("status = %d: %v", res.Code, res.JSON)
 		}
-		body, _ := json.Marshal(res.JSON)
+		body, err := json.Marshal(res.JSON)
+		if err != nil {
+			t.Fatalf("failed to marshal digest response: %v", err)
+		}
 		var parsed struct {
 			Digest string   `json:"digest"`
 			Strata []string `json:"strata"`
@@ -125,7 +128,10 @@ func TestRoomDigestAndDiff(t *testing.T) {
 		if res.Code != 200 {
 			t.Fatalf("status = %d: %v", res.Code, res.JSON)
 		}
-		encoded, _ := json.Marshal(res.JSON)
+		encoded, err := json.Marshal(res.JSON)
+		if err != nil {
+			t.Fatalf("failed to marshal diff response: %v", err)
+		}
 		var parsed struct {
 			Missing       []string `json:"missing_event_ids"`
 			RequesterOnly []string `json:"requester_only_short_ids"`
@@ -180,7 +186,10 @@ func TestRoomDigestAndDiff(t *testing.T) {
 		if res.Code != 200 {
 			t.Fatalf("status = %d: %v", res.Code, res.JSON)
 		}
-		encoded, _ := json.Marshal(res.JSON)
+		encoded, err := json.Marshal(res.JSON)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
 		var parsed struct {
 			SketchStatus string `json:"sketch_status"`
 			Truncated    bool   `json:"truncated"`

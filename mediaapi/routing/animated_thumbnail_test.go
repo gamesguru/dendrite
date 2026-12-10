@@ -55,6 +55,7 @@ func (e *asyncUploadEnv) thumbnail(mediaID types.MediaID, query string) *httptes
 	Download(
 		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, nil, nil,
 		e.remote, e.thumbnails, e.pendingUploads, true, "", false,
+		nil, nil, nil,
 	)
 	return rec
 }

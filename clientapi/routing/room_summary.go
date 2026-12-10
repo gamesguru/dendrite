@@ -119,9 +119,13 @@ func getRoomSummary(
 	vias := req.URL.Query()["via"]
 
 	// Parse and validate room ID or alias
-	roomID, jsonErr := parseRoomIDOrAlias(ctx, roomIDOrAlias, roomserverAPI)
+	roomID, aliasServers, jsonErr := parseRoomIDOrAlias(ctx, roomIDOrAlias, roomserverAPI, fsAPI, serverName)
 	if jsonErr != nil {
 		return RoomSummaryResponse{}, jsonErr
+	}
+	// Servers the alias directory says are in the room are federation candidates.
+	for _, sn := range aliasServers {
+		vias = append(vias, string(sn))
 	}
 
 	// Try to fetch room state locally first
@@ -293,6 +297,8 @@ func convertHierarchyToSummary(room fclient.RoomHierarchyRoom) RoomSummaryRespon
 		GuestCanJoin:     room.GuestCanJoin,
 		WorldReadable:    room.WorldReadable,
 		JoinRule:         room.JoinRule,
+		Encryption:       room.Encryption,
+		RoomVersion:      room.RoomVersion,
 	}
 
 	if room.RoomType != nil {
@@ -304,29 +310,38 @@ func convertHierarchyToSummary(room fclient.RoomHierarchyRoom) RoomSummaryRespon
 		summary.AllowedRoomIDs = room.AllowedRoomIDs
 	}
 
-	// Note: the federation hierarchy response does not carry membership,
-	// encryption, or room_version, so those stay empty for remote rooms.
+	// The federation hierarchy response does not carry membership, and
+	// carries encryption and room_version only from servers that implement
+	// MSC3266 in spec v1.15.
 
 	return summary
 }
 
 // parseRoomIDOrAlias resolves a room alias to room ID, or validates a room ID.
-func parseRoomIDOrAlias(ctx context.Context, roomIDOrAlias string, roomserverAPI rsAPI.ClientRoomserverAPI) (string, *util.JSONResponse) {
+// Aliases hosted by another server are resolved over federation; the local
+// roomserver only knows aliases this server hosts.
+func parseRoomIDOrAlias(
+	ctx context.Context,
+	roomIDOrAlias string,
+	roomserverAPI rsAPI.ClientRoomserverAPI,
+	fsAPI api.FederationInternalAPI,
+	serverName spec.ServerName,
+) (string, []spec.ServerName, *util.JSONResponse) {
 	// Try parsing as room ID first
 	if roomID, err := spec.NewRoomID(roomIDOrAlias); err == nil {
-		return roomID.String(), nil
+		return roomID.String(), nil, nil
 	}
 
 	// Try parsing as room alias - validate it has correct format
-	_, _, err := gomatrixserverlib.SplitID('#', roomIDOrAlias)
+	_, domain, err := gomatrixserverlib.SplitID('#', roomIDOrAlias)
 	if err != nil {
-		return "", &util.JSONResponse{
+		return "", nil, &util.JSONResponse{
 			Code: http.StatusBadRequest,
 			JSON: spec.InvalidParam("Invalid room ID or alias"),
 		}
 	}
 
-	// Resolve alias to room ID
+	// Resolve alias to room ID locally first.
 	queryReq := &rsAPI.GetRoomIDForAliasRequest{
 		Alias:              roomIDOrAlias,
 		IncludeAppservices: true,
@@ -334,20 +349,34 @@ func parseRoomIDOrAlias(ctx context.Context, roomIDOrAlias string, roomserverAPI
 	queryRes := &rsAPI.GetRoomIDForAliasResponse{}
 	if err := roomserverAPI.GetRoomIDForAlias(ctx, queryReq, queryRes); err != nil {
 		util.GetLogger(ctx).WithError(err).Error("GetRoomIDForAlias failed")
-		return "", &util.JSONResponse{
+		return "", nil, &util.JSONResponse{
 			Code: http.StatusInternalServerError,
 			JSON: spec.InternalServerError{},
 		}
 	}
 
-	if queryRes.RoomID == "" {
-		return "", &util.JSONResponse{
-			Code: http.StatusNotFound,
-			JSON: spec.NotFound("Room alias not found"),
+	if queryRes.RoomID != "" {
+		return queryRes.RoomID, nil, nil
+	}
+
+	// The alias isn't local. Ask the server named in the alias over federation.
+	if fsAPI != nil && string(domain) != string(serverName) {
+		dirReq := &api.PerformDirectoryLookupRequest{
+			RoomAlias:  roomIDOrAlias,
+			ServerName: domain,
+		}
+		dirRes := &api.PerformDirectoryLookupResponse{}
+		if err := fsAPI.PerformDirectoryLookup(ctx, dirReq, dirRes); err != nil {
+			util.GetLogger(ctx).WithError(err).Warnf("Failed to resolve room alias %s via %s", roomIDOrAlias, domain)
+		} else if dirRes.RoomID != "" {
+			return dirRes.RoomID, dirRes.ServerNames, nil
 		}
 	}
 
-	return queryRes.RoomID, nil
+	return "", nil, &util.JSONResponse{
+		Code: http.StatusNotFound,
+		JSON: spec.NotFound("Room alias not found"),
+	}
 }
 
 // checkRoomAccess determines if the user can access the room summary

@@ -132,6 +132,9 @@ type Database interface {
 	// of the room even though they are not timeline entries yet. This is the
 	// event set MSC4521 reconciles.
 	EventIDsInRoom(ctx context.Context, roomNID types.RoomNID) ([]string, error)
+	// LatestEventIDsInRoom returns at most limit non-rejected event IDs of
+	// the room, newest first, without loading the whole room.
+	LatestEventIDsInRoom(ctx context.Context, roomNID types.RoomNID, limit int) ([]string, error)
 	// Opens and returns a room updater, which locks the room and opens a transaction.
 	// The GetRoomUpdater must have Commit or Rollback called on it if this doesn't return an error.
 	// If this returns an error then no further action is required.
@@ -251,6 +254,8 @@ type Database interface {
 	AdminDeleteEventReport(ctx context.Context, reportID uint64) error
 	InsertReportedRoom(ctx context.Context, roomID, userID, reason string) (int64, error)
 	QueryAdminRoomReports(ctx context.Context, from, limit uint64, backwards bool, userID, roomID string) ([]api.QueryAdminRoomReportsResponse, int64, error)
+	InsertReportedUser(ctx context.Context, targetUserID, userID, reason string) (int64, error)
+	QueryAdminUserReports(ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string) ([]api.QueryAdminUserReportsResponse, int64, error)
 	ClientTransactionEventID(ctx context.Context, roomID, senderID string, sessionID int64, transactionID string) (string, error)
 	StoreClientTransaction(ctx context.Context, roomID, senderID string, sessionID int64, transactionID, eventID string) error
 	EventSentToOutput(ctx context.Context, eventNID types.EventNID) (bool, error)
@@ -295,6 +300,9 @@ type Database interface {
 	// GetPartialStateRoomIDs returns the IDs of all rooms that currently have
 	// partial state, using a fixed number of queries rather than one per room.
 	GetPartialStateRoomIDs(ctx context.Context) ([]string, error)
+	// ResyncRepairPendingRooms returns the rooms whose forward extremities still
+	// need repairing after a partial state resync.
+	ResyncRepairPendingRooms(ctx context.Context) ([]types.RoomNID, error)
 	// RoomIDFromNID returns the room ID for a given room NID
 	RoomIDFromNID(ctx context.Context, roomNID types.RoomNID) (string, error)
 }
@@ -356,6 +364,9 @@ type RoomDatabase interface {
 	GetPartialStateJoinServer(ctx context.Context, roomNID types.RoomNID) (string, error)
 	// GetPartialStateJoinEventID returns the join event that started a partial state room, or "" if unknown
 	GetPartialStateJoinEventID(ctx context.Context, roomNID types.RoomNID) (string, error)
+	// ResyncRepairPendingRooms returns the rooms whose forward extremities still
+	// need repairing after a partial state resync.
+	ResyncRepairPendingRooms(ctx context.Context) ([]types.RoomNID, error)
 	// ClientTransactionEventID returns the event a client transaction produced,
 	// or "" if the transaction is unknown.
 	ClientTransactionEventID(ctx context.Context, roomID, senderID string, sessionID int64, transactionID string) (string, error)

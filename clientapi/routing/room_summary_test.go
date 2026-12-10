@@ -15,8 +15,10 @@ import (
 	"testing"
 
 	"github.com/gamesguru/gomatrixserverlib"
+	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	federationAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	rsapi "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
@@ -539,7 +541,10 @@ func TestGetRoomSummary(t *testing.T) {
 			if resp.Code != tc.expectedCode {
 				t.Errorf("expected status %d, got %d", tc.expectedCode, resp.Code)
 				if resp.JSON != nil {
-					jsonBytes, _ := json.Marshal(resp.JSON)
+					jsonBytes, err := json.Marshal(resp.JSON)
+					if err != nil {
+						t.Fatalf("failed to marshal response: %v", err)
+					}
 					t.Errorf("response: %s", string(jsonBytes))
 				}
 				return
@@ -747,7 +752,7 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			roomID, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI)
+			roomID, _, jsonErr := parseRoomIDOrAlias(ctx, tc.input, rsAPI, nil, "test")
 			if tc.expectError {
 				if jsonErr == nil {
 					t.Errorf("expected error, got roomID: %s", roomID)
@@ -761,5 +766,68 @@ func TestParseRoomIDOrAlias(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// roomSummaryTestFederationAPI records directory lookups and returns a fixed
+// room ID. The embedded interface is nil; only PerformDirectoryLookup is used.
+type roomSummaryTestFederationAPI struct {
+	federationAPI.FederationInternalAPI
+	roomID      string
+	serverNames []spec.ServerName
+	gotAlias    string
+	gotServer   spec.ServerName
+}
+
+func (f *roomSummaryTestFederationAPI) PerformDirectoryLookup(
+	ctx context.Context,
+	req *federationAPI.PerformDirectoryLookupRequest,
+	res *federationAPI.PerformDirectoryLookupResponse,
+) error {
+	f.gotAlias = req.RoomAlias
+	f.gotServer = req.ServerName
+	res.RoomID = f.roomID
+	res.ServerNames = f.serverNames
+	return nil
+}
+
+// A remote alias is resolved through federation when it is not in the local
+// roomserver, which is what testmatrix's #element-web:matrix.org check needs.
+func TestParseRoomIDOrAliasRemote(t *testing.T) {
+	rsAPI := newRoomSummaryTestRoomserverAPI(t)
+	fsAPI := &roomSummaryTestFederationAPI{
+		roomID:      "!remote:example.org",
+		serverNames: []spec.ServerName{"matrix.org", "other.example"},
+	}
+
+	roomID, aliasServers, jsonErr := parseRoomIDOrAlias(
+		context.Background(), "#element-web:matrix.org", rsAPI, fsAPI, "test",
+	)
+	if jsonErr != nil {
+		t.Fatalf("unexpected error: %v", jsonErr)
+	}
+	if roomID != "!remote:example.org" {
+		t.Fatalf("expected remote room ID, got %q", roomID)
+	}
+	if !reflect.DeepEqual(aliasServers, fsAPI.serverNames) {
+		t.Fatalf("expected alias directory servers %v as vias, got %v", fsAPI.serverNames, aliasServers)
+	}
+	if fsAPI.gotAlias != "#element-web:matrix.org" || fsAPI.gotServer != "matrix.org" {
+		t.Fatalf("unexpected directory lookup: alias=%q server=%q", fsAPI.gotAlias, fsAPI.gotServer)
+	}
+}
+
+// A remote room's summary keeps the encryption algorithm and room version
+// from the federation hierarchy response (MSC3266).
+func TestConvertHierarchyToSummary(t *testing.T) {
+	summary := convertHierarchyToSummary(fclient.RoomHierarchyRoom{PublicRoom: fclient.PublicRoom{
+		RoomID:      "!remote:example.org",
+		Topic:       "topic",
+		Encryption:  "m.megolm.v1.aes-sha2",
+		RoomVersion: "12",
+	}})
+	if summary.RoomID != "!remote:example.org" || summary.Topic != "topic" ||
+		summary.Encryption != "m.megolm.v1.aes-sha2" || summary.RoomVersion != "12" {
+		t.Fatalf("unexpected summary %+v", summary)
 	}
 }

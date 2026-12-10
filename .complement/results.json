@@ -940,6 +940,17 @@
 {"Action":"pass","Test":"TestRoomForget/Parallel/Forgotten_room_messages_cannot_be_paginated"}
 {"Action":"pass","Test":"TestRoomForget/Parallel/Leave_for_forgotten_room_shows_up_in_v2_incremental_/sync"}
 {"Action":"pass","Test":"TestRoomImageRoundtrip"}
+{"Action":"pass","Test":"TestRoomMediaFallbackFailsWithoutCachedPeer"}
+{"Action":"pass","Test":"TestRoomMediaFallbackFromCachedRoomPeer"}
+{"Action":"pass","Test":"TestRoomMediaFallbackHonoursAllowRemote"}
+{"Action":"pass","Test":"TestRoomMediaFallbackIgnoresPeerOutsideRoom"}
+{"Action":"pass","Test":"TestRoomMediaFallbackIgnoresReferenceInInvisibleRoom"}
+{"Action":"pass","Test":"TestRoomMediaFallbackPrefersOriginOverCachedPeer"}
+{"Action":"pass","Test":"TestRoomMediaFallbackRequiresExactMediaReference"}
+{"Action":"pass","Test":"TestRoomMediaFallbackRequiresRoomReference"}
+{"Action":"pass","Test":"TestRoomMediaFallbackTriesMultipleRoomPeers"}
+{"Action":"pass","Test":"TestRoomMediaFallbackTriesMultipleRoomPeers/peer0HoldsCopy"}
+{"Action":"pass","Test":"TestRoomMediaFallbackTriesMultipleRoomPeers/peer1HoldsCopy"}
 {"Action":"pass","Test":"TestRoomMembers"}
 {"Action":"pass","Test":"TestRoomMembers/Parallel"}
 {"Action":"pass","Test":"TestRoomMembers/Parallel/POST_/join/:room_alias_can_join_a_room"}
