@@ -455,6 +455,32 @@ func (d *EventDatabase) EventNIDs(
 	return d.eventNIDs(ctx, nil, eventIDs, NoFilter)
 }
 
+func (d *EventDatabase) EventJSONsFromIDs(ctx context.Context, eventIDs []string) (map[string][]byte, error) {
+	metadata, err := d.EventNIDs(ctx, eventIDs)
+	if err != nil {
+		return nil, err
+	}
+	eventNIDs := make([]types.EventNID, 0, len(eventIDs))
+	eventIDByNID := make(map[types.EventNID]string, len(eventIDs))
+	for _, eventID := range eventIDs {
+		if event, ok := metadata[eventID]; ok {
+			eventNIDs = append(eventNIDs, event.EventNID)
+			eventIDByNID[event.EventNID] = eventID
+		}
+	}
+	pairs, err := d.EventJSONTable.BulkSelectEventJSON(ctx, nil, eventNIDs)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string][]byte, len(pairs))
+	for _, pair := range pairs {
+		if eventID, ok := eventIDByNID[pair.EventNID]; ok {
+			result[eventID] = pair.EventJSON
+		}
+	}
+	return result, nil
+}
+
 type UnsentFilter bool
 
 const (

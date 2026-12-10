@@ -7,6 +7,7 @@
 package query
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -1160,6 +1162,7 @@ func (r *Queryer) QueryMediaReferences(
 	if req.MediaURI == "" || req.UserID == "" {
 		return nil
 	}
+	mediaMatcher := newMediaURIReferenceMatcher(req.MediaURI)
 	userID, err := spec.NewUserID(req.UserID, true)
 	if err != nil {
 		return nil
@@ -1194,15 +1197,15 @@ func (r *Queryer) QueryMediaReferences(
 	chunks:
 		for start := 0; start < len(eventIDs); start += eventsChunkSize {
 			end := min(start+eventsChunkSize, len(eventIDs))
-			events, err := r.DB.EventsFromIDs(ctx, roomInfo, eventIDs[start:end])
+			eventJSONs, err := r.DB.EventJSONsFromIDs(ctx, eventIDs[start:end])
 			if err != nil {
 				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to load room events")
 				break
 			}
 			var matchingEventIDs []string
-			for _, event := range events {
-				if eventJSONReferencesMediaURI(event.JSON(), req.MediaURI) {
-					matchingEventIDs = append(matchingEventIDs, event.EventID())
+			for _, eventID := range eventIDs[start:end] {
+				if mediaMatcher.references(eventJSONs[eventID]) {
+					matchingEventIDs = append(matchingEventIDs, eventID)
 				}
 			}
 			if len(matchingEventIDs) == 0 {
@@ -1304,12 +1307,31 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 	return false, nil
 }
 
-func eventJSONReferencesMediaURI(eventJSON []byte, mediaURI string) bool {
+type mediaURIReferenceMatcher struct {
+	uri            string
+	literal        []byte
+	escapedSlashes []byte
+}
+
+func newMediaURIReferenceMatcher(mediaURI string) mediaURIReferenceMatcher {
+	return mediaURIReferenceMatcher{
+		uri:            mediaURI,
+		literal:        []byte(mediaURI),
+		escapedSlashes: []byte(strings.ReplaceAll(mediaURI, "/", `\/`)),
+	}
+}
+
+func (m mediaURIReferenceMatcher) references(eventJSON []byte) bool {
+	// Most room events cannot refer to this MXC URI. Avoid decoding their JSON
+	// unless its literal (or legal escaped-slash) representation is present.
+	if !bytes.Contains(eventJSON, m.literal) && !bytes.Contains(eventJSON, m.escapedSlashes) {
+		return false
+	}
 	var content any
 	if err := json.Unmarshal(eventJSON, &content); err != nil {
 		return false
 	}
-	return valueReferencesMediaURI(content, mediaURI)
+	return valueReferencesMediaURI(content, m.uri)
 }
 
 func valueReferencesMediaURI(value any, mediaURI string) bool {

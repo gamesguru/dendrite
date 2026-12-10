@@ -103,6 +103,8 @@ type Database interface {
 	// Look up the Events for a list of numeric event IDs.
 	// Returns a sorted list of events.
 	Events(ctx context.Context, roomVersion gomatrixserverlib.RoomVersion, eventNIDs []types.EventNID) ([]types.Event, error)
+	// EventJSONsFromIDs returns the stored JSON for the requested events keyed by event ID.
+	EventJSONsFromIDs(ctx context.Context, eventIDs []string) (map[string][]byte, error)
 	// Look up snapshot NID for an event ID string
 	SnapshotNIDFromEventID(ctx context.Context, eventID string) (types.StateSnapshotNID, error)
 	BulkSelectSnapshotsFromEventIDs(ctx context.Context, eventIDs []string) (map[types.StateSnapshotNID][]string, error)
@@ -388,6 +390,8 @@ type EventDatabase interface {
 	EventStateKeyNIDs(ctx context.Context, eventStateKeys []string) (map[string]types.EventStateKeyNID, error)
 	StateEntriesForEventIDs(ctx context.Context, eventIDs []string, excludeRejected bool) ([]types.StateEntry, error)
 	EventNIDs(ctx context.Context, eventIDs []string) (map[string]types.EventMetadata, error)
+	// EventJSONsFromIDs returns the stored JSON for the requested events keyed by event ID.
+	EventJSONsFromIDs(ctx context.Context, eventIDs []string) (map[string][]byte, error)
 	SetState(ctx context.Context, eventNID types.EventNID, stateNID types.StateSnapshotNID) error
 	StateAtEventIDs(ctx context.Context, eventIDs []string) ([]types.StateAtEvent, error)
 	SnapshotNIDFromEventID(ctx context.Context, eventID string) (types.StateSnapshotNID, error)

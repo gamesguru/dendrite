@@ -174,6 +174,28 @@ func TestMissingEventsResponseWithUnloadedFilterEvents(t *testing.T) {
 	}
 }
 
+func TestMediaURIReferenceMatcher(t *testing.T) {
+	matcher := newMediaURIReferenceMatcher("mxc://example.org/media-id")
+	tests := []struct {
+		name string
+		json string
+		want bool
+	}{
+		{name: "nested exact reference", json: `{"content":{"url":"mxc://example.org/media-id"}}`, want: true},
+		{name: "escaped slashes", json: `{"content":{"url":"mxc:\/\/example.org\/media-id"}}`, want: true},
+		{name: "different URI", json: `{"content":{"url":"mxc://example.org/other"}}`},
+		{name: "substring is not an exact reference", json: `{"content":{"url":"mxc://example.org/media-id-extra"}}`},
+		{name: "invalid JSON", json: `mxc://example.org/media-id`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := matcher.references([]byte(tt.json)); got != tt.want {
+				t.Fatalf("references() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func mustCreateDatabase(t *testing.T, dbType test.DBType) (storage.Database, func()) {
 	conStr, close := test.PrepareDBConnectionString(t, dbType)
 	caches := caching.NewRistrettoCache(8*1024*1024, time.Hour, caching.DisableMetrics)
