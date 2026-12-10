@@ -140,17 +140,10 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 	require.ErrorIs(t, err, retired, "reconnection must preserve ownership fencing")
 }
 
-// publishAfterFailover publishes once the surviving brokers have elected a
-// leader for the stream. Until then a publish can get no stream response,
-// which says nothing about the message itself.
+// publishAfterFailover uses the production publication retry path because a
+// stream may still be electing its leader after the client reconnects.
 func publishAfterFailover(t *testing.T, js nats.JetStreamContext, subject, body string) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		_, err := js.Publish(subject, []byte(body))
-		if err != nil && !errors.Is(err, nats.ErrNoStreamResponse) && !retryableAPIError(err) {
-			t.Errorf("publish to %s: %v", subject, err)
-			return true
-		}
-		return err == nil
-	}, 30*time.Second, 200*time.Millisecond)
+	_, err := Publish(t.Context(), js, &nats.Msg{Subject: subject, Data: []byte(body)})
+	require.NoError(t, err)
 }
