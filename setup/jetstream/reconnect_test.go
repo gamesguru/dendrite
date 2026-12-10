@@ -122,14 +122,12 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 	require.Equal(t, before[0].Data, messages[0].Data)
 	require.Equal(t, "7", messages[0].Header.Get(GenerationHeader))
 	require.NoError(t, messages[0].AckSync())
-	_, err = js.Publish(name, []byte("committed after reconnect"))
-	require.NoError(t, err)
+	publishAfterFailover(t, js, name, "committed after reconnect")
 	messages, err = sub.Fetch(1, nats.MaxWait(5*time.Second))
 	require.NoError(t, err)
 	require.Equal(t, "committed after reconnect", string(messages[0].Data))
 	require.NoError(t, messages[0].AckSync())
-	_, err = js.Publish(liveSubject, []byte("worker resumes after disconnect"))
-	require.NoError(t, err)
+	publishAfterFailover(t, js, liveSubject, "worker resumes after disconnect")
 	select {
 	case body := <-delivered:
 		require.Equal(t, "worker resumes after disconnect", body)
@@ -140,4 +138,19 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 	owner.lose(retired, true)
 	_, err = js.Publish(name, []byte("must not publish"))
 	require.ErrorIs(t, err, retired, "reconnection must preserve ownership fencing")
+}
+
+// publishAfterFailover publishes once the surviving brokers have elected a
+// leader for the stream. Until then a publish can get no stream response,
+// which says nothing about the message itself.
+func publishAfterFailover(t *testing.T, js nats.JetStreamContext, subject, body string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := js.Publish(subject, []byte(body))
+		if err != nil && !errors.Is(err, nats.ErrNoStreamResponse) && !retryableAPIError(err) {
+			t.Errorf("publish to %s: %v", subject, err)
+			return true
+		}
+		return err == nil
+	}, 30*time.Second, 200*time.Millisecond)
 }
