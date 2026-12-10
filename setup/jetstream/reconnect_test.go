@@ -144,6 +144,8 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 // stream may still be electing its leader after the client reconnects.
 func publishAfterFailover(t *testing.T, js nats.JetStreamContext, subject, body string) {
 	t.Helper()
-	_, err := Publish(t.Context(), js, &nats.Msg{Subject: subject, Data: []byte(body)})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := Publish(ctx, js, &nats.Msg{Subject: subject, Data: []byte(body)})
 	require.NoError(t, err)
 }
