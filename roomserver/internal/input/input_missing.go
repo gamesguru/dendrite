@@ -735,38 +735,64 @@ func (t *missingStateReq) lookupStateAfterEventLocally(ctx context.Context, even
 		t.hadEvent(ev.EventID())
 	}
 
-	// encourage GC
-	stateEvents = nil
-
-	missingAuthEvents := map[string]bool{}
 	res.AuthEvents = make([]gomatrixserverlib.PDU, 0, len(stateEvents)*3)
+	seenAuthEvents := make(map[string]struct{}, len(stateEvents)*3)
+	collectAuthIDs := func(authIDs [][]string) []string {
+		missing := make([]string, 0, len(authIDs)*3)
+		for _, eventAuthIDs := range authIDs {
+			for _, ae := range eventAuthIDs {
+				if _, ok := seenAuthEvents[ae]; ok {
+					continue
+				}
+				seenAuthEvents[ae] = struct{}{}
+				missing = append(missing, ae)
+			}
+		}
+		return missing
+	}
+	// QueryStateAfterEvents does not return the auth events, so collect the full
+	// transitive auth chain now. We know the roomserver has them else it
+	// wouldn't have stored the event. State resolution needs the whole chain,
+	// not just the direct auth events of these state events.
+	initialAuthIDs := make([][]string, 0, len(stateEvents))
 	for _, ev := range stateEvents {
+		initialAuthIDs = append(initialAuthIDs, ev.AuthEventIDs())
+	}
+	pendingAuthEvents := collectAuthIDs(initialAuthIDs)
+	for len(pendingAuthEvents) > 0 {
+		var missingEventList []string
+		found := make([]gomatrixserverlib.PDU, 0, len(pendingAuthEvents))
 		t.haveEventsMutex.Lock()
-		for _, ae := range ev.AuthEventIDs() {
-			if aev, ok := t.haveEvents[ae]; ok {
-				res.AuthEvents = append(res.AuthEvents, aev)
+		for _, evID := range pendingAuthEvents {
+			if aev, ok := t.haveEvents[evID]; ok {
+				found = append(found, aev)
 			} else {
-				missingAuthEvents[ae] = true
+				missingEventList = append(missingEventList, evID)
 			}
 		}
 		t.haveEventsMutex.Unlock()
-	}
-	// QueryStateAfterEvents does not return the auth events, so fetch them now. We know the roomserver has them else it wouldn't
-	// have stored the event.
-	if len(missingAuthEvents) > 0 {
-		var missingEventList []string
-		for evID := range missingAuthEvents {
-			missingEventList = append(missingEventList, evID)
+		if len(missingEventList) > 0 {
+			t.log.WithField("count", len(missingEventList)).Debugf("Fetching missing auth events")
+			events, err := t.db.EventsFromIDs(ctx, t.roomInfo, missingEventList)
+			if err != nil {
+				return nil
+			}
+			for i := range events {
+				found = append(found, t.cacheAndReturn(events[i].PDU))
+			}
 		}
-		t.log.WithField("count", len(missingEventList)).Debugf("Fetching missing auth events")
-		events, err := t.db.EventsFromIDs(ctx, t.roomInfo, missingEventList)
-		if err != nil {
-			return nil
+		if len(found) == 0 {
+			break
 		}
-		for i, ev := range events {
-			res.AuthEvents = append(res.AuthEvents, t.cacheAndReturn(events[i].PDU))
+		for _, ev := range found {
+			res.AuthEvents = append(res.AuthEvents, ev)
 			t.hadEvent(ev.EventID())
 		}
+		nextAuthIDs := make([][]string, 0, len(found))
+		for _, ev := range found {
+			nextAuthIDs = append(nextAuthIDs, ev.AuthEventIDs())
+		}
+		pendingAuthEvents = collectAuthIDs(nextAuthIDs)
 	}
 
 	return &res
