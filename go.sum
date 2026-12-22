@@ -117,8 +117,8 @@ github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHk
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
 github.com/fxamacker/cbor/v2 v2.9.1 h1:2rWm8B193Ll4VdjsJY28jxs70IdDsHRWgQYAI80+rMQ=
 github.com/fxamacker/cbor/v2 v2.9.1/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj23V5ytsSxQ=
-github.com/gamesguru/gomatrixserverlib v0.0.0-20261204180154-6cbd7044d89b h1:gpaBmBsZa9nIS3/NrD7KkNaOKGg+Yj1CTqPwGIDn9MY=
-github.com/gamesguru/gomatrixserverlib v0.0.0-20261204180154-6cbd7044d89b/go.mod h1:UqSoJbxJPjEAJOa/61XGbP886G3Qh22dJ7kAxCgqvLA=
+github.com/gamesguru/gomatrixserverlib v0.0.0-20261222234619-60d5ec9dc7a2 h1:8vRdCGDtf2APDjmrrXajVxSCwfNJ7b4bwF+2/v+8mrY=
+github.com/gamesguru/gomatrixserverlib v0.0.0-20261222234619-60d5ec9dc7a2/go.mod h1:UqSoJbxJPjEAJOa/61XGbP886G3Qh22dJ7kAxCgqvLA=
 github.com/gen2brain/webp v0.6.4 h1:SUDdmxADOAiPQ+5ylNmuHhuYf2dOi0KgKZHL5vpVCNU=
 github.com/gen2brain/webp v0.6.4/go.mod h1:iGWMaCSw7t3I/Cv9llzEKmpnR36S8lS8VL/ZVjxU0JE=
 github.com/getsentry/sentry-go v0.50.0 h1:gkO59rn/i0RCAXUUTflC5QVbTQGPXbaFabs2olVzc9g=

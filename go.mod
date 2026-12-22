@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.6
 	github.com/blevesearch/bleve/v2 v2.6.1
 	github.com/dgraph-io/ristretto/v2 v2.4.2
-	github.com/gamesguru/gomatrixserverlib v0.0.0-20261204180154-6cbd7044d89b
+	github.com/gamesguru/gomatrixserverlib v0.0.0-20261222234619-60d5ec9dc7a2
 	github.com/gamesguru/rezzy/rezzy-ffi v0.0.0
 	github.com/gen2brain/webp v0.6.4
 	github.com/getsentry/sentry-go v0.50.0
