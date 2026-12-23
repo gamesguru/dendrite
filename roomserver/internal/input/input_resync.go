@@ -353,9 +353,9 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 		logger.WithField("member_changes_to_process", memberChanges).Debug("About to update memberships")
 
 		var resyncLeft bool
-		outputEvents, resyncLeft, err = r.updateMemberships(ctx, updater, removed, added)
+		outputEvents, resyncLeft, err = r.UpdateMemberships(ctx, updater, removed, added)
 		if err != nil {
-			return false, nil, fmt.Errorf("r.updateMemberships: %w", err)
+			return false, nil, fmt.Errorf("r.UpdateMemberships: %w", err)
 		}
 		if resyncLeft {
 			localLeftJoin = true
@@ -479,7 +479,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 }
 
 // logResyncStateMemberships reports the membership events in the new current
-// state for local users. Together with the membership-row log in updateMemberships
+// state for local users. Together with the membership-row log in UpdateMemberships
 // it tells a wrong state snapshot apart from a wrong membership table update.
 func (r *Inputer) logResyncStateMemberships(
 	ctx context.Context,

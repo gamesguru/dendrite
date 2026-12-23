@@ -22,7 +22,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 )
 
-// updateMemberships updates the current membership and the invites for each
+// UpdateMemberships updates the current membership and the invites for each
 // user affected by a change in the current state of the room.
 // Returns:
 //   - the list of output events for invites added/retired
@@ -30,12 +30,12 @@ import (
 //     which the caller uses (after committing) to decide whether to evaluate
 //     the room for auto-purge
 //   - an error
-func (r *Inputer) updateMemberships(
+func (r *Inputer) UpdateMemberships(
 	ctx context.Context,
 	updater *shared.RoomUpdater,
 	removed, added []types.StateEntry,
 ) ([]api.OutputEvent, bool, error) {
-	trace, ctx := internal.StartRegion(ctx, "updateMemberships")
+	trace, ctx := internal.StartRegion(ctx, "UpdateMemberships")
 	defer trace.EndRegion()
 
 	changes := membershipChanges(removed, added)

@@ -178,6 +178,11 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		require.NoError(t, err)
 
 		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		bobID, err := spec.NewUserID(bob.ID, true)
+		require.NoError(t, err)
+		var membership api.QueryMembershipForUserResponse
+		require.NoError(t, rsAPI.QueryMembershipForUser(ctx, &api.QueryMembershipForUserRequest{RoomID: room.ID, UserID: *bobID}, &membership))
+		require.Equal(t, spec.Ban, membership.Membership, "the membership table must be repaired")
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 		require.Equal(t, newACL.EventID(), current("m.room.server_acl", ""))

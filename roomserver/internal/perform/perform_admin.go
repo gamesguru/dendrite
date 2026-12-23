@@ -34,7 +34,6 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/state"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -365,11 +364,13 @@ func (r *Admin) installRepairedState(
 	if err != nil {
 		return fmt.Errorf("roomState.ResolveStateEntries: %w", err)
 	}
-	removed, added := diffStateEntries(oldStateEntries, newStateEntries)
-
 	stateSnapshotNID, err := updater.AddState(ctx, roomInfo.RoomNID, newStateEntries)
 	if err != nil {
 		return fmt.Errorf("updater.AddState: %w", err)
+	}
+	removed, added, err := roomState.DifferenceBetweeenStateSnapshots(ctx, updater.CurrentStateSnapshotNID(), stateSnapshotNID)
+	if err != nil {
+		return fmt.Errorf("roomState.DifferenceBetweeenStateSnapshots: %w", err)
 	}
 
 	var newest types.EventNID
@@ -402,8 +403,13 @@ func (r *Admin) installRepairedState(
 	}
 	// The current state goes last: if anything before it fails, repeating the
 	// repair finds the same differences again, even where nothing was rolled back.
-	if err = r.repairMemberships(ctx, roomID, roomInfo, updater, removed, added); err != nil {
-		return err
+	// Memberships change as they do when an event changes the state.
+	updates, _, err := r.Inputer.UpdateMemberships(ctx, updater, removed, added)
+	if err != nil {
+		return fmt.Errorf("r.Inputer.UpdateMemberships: %w", err)
+	}
+	if err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, updates); err != nil {
+		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
 	}
 	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
 		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
@@ -487,183 +493,6 @@ func (r *Admin) publishRepairedState(
 		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
 	}
 	return nil
-}
-
-func (r *Admin) repairMemberships(
-	ctx context.Context,
-	roomID string,
-	roomInfo *types.RoomInfo,
-	updater *shared.RoomUpdater,
-	removed, added []types.StateEntry,
-) error {
-	changes := pairUpStateEntries(removed, added)
-	if len(changes) == 0 {
-		return nil
-	}
-
-	var eventNIDs []types.EventNID
-	stateKeyNIDs := make(map[types.EventStateKeyNID]struct{})
-	for _, change := range changes {
-		if change.EventTypeNID != types.MRoomMemberNID {
-			continue
-		}
-		if change.removedEventNID != 0 {
-			eventNIDs = append(eventNIDs, change.removedEventNID)
-		}
-		if change.addedEventNID != 0 {
-			eventNIDs = append(eventNIDs, change.addedEventNID)
-		}
-		stateKeyNIDs[change.EventStateKeyNID] = struct{}{}
-	}
-
-	membershipEvents, err := r.DB.Events(ctx, roomInfo.RoomVersion, eventNIDs)
-	if err != nil {
-		return fmt.Errorf("r.DB.Events: %w", err)
-	}
-
-	membershipEventMap := make(map[types.EventNID]types.Event, len(membershipEvents))
-	for _, event := range membershipEvents {
-		membershipEventMap[event.EventNID] = event
-	}
-
-	stateKeyList := make([]types.EventStateKeyNID, 0, len(stateKeyNIDs))
-	for nid := range stateKeyNIDs {
-		stateKeyList = append(stateKeyList, nid)
-	}
-	stateKeyMap, err := r.DB.EventStateKeys(ctx, stateKeyList)
-	if err != nil {
-		return fmt.Errorf("r.DB.EventStateKeys: %w", err)
-	}
-
-	validRoomID, err := spec.NewRoomID(roomID)
-	if err != nil {
-		return err
-	}
-
-	for _, change := range changes {
-		if change.EventTypeNID != types.MRoomMemberNID {
-			continue
-		}
-
-		stateKey, ok := stateKeyMap[change.EventStateKeyNID]
-		if !ok {
-			continue
-		}
-
-		targetLocal := false
-		if userID, queryErr := r.Queryer.QueryUserIDForSender(ctx, *validRoomID, spec.SenderID(stateKey)); queryErr == nil && userID != nil {
-			targetLocal = userID.Domain() == r.Cfg.Matrix.ServerName
-		}
-
-		targetUpdater, err := updater.MembershipUpdater(change.EventStateKeyNID, targetLocal)
-		if err != nil {
-			return fmt.Errorf("updater.MembershipUpdater: %w", err)
-		}
-
-		switch {
-		case change.addedEventNID != 0:
-			event, ok := membershipEventMap[change.addedEventNID]
-			if !ok {
-				return fmt.Errorf("missing membership event for event NID %d", change.addedEventNID)
-			}
-			newMembership, membershipErr := membershipStateForEvent(event)
-			if membershipErr != nil {
-				return membershipErr
-			}
-			if _, _, err = targetUpdater.Update(newMembership, &event, false); err != nil {
-				return fmt.Errorf("targetUpdater.Update: %w", err)
-			}
-		case change.removedEventNID != 0:
-			if err = targetUpdater.Delete(); err != nil {
-				return fmt.Errorf("targetUpdater.Delete: %w", err)
-			}
-		}
-	}
-
-	return nil
-}
-
-func pairUpStateEntries(removed, added []types.StateEntry) []stateChange {
-	tuples := make(map[types.StateKeyTuple]stateChange)
-	changes := []stateChange{}
-
-	for _, add := range added {
-		if change, ok := tuples[add.StateKeyTuple]; ok {
-			change.addedEventNID = add.EventNID
-			tuples[add.StateKeyTuple] = change
-		} else {
-			tuples[add.StateKeyTuple] = stateChange{StateKeyTuple: add.StateKeyTuple, addedEventNID: add.EventNID}
-		}
-	}
-
-	for _, remove := range removed {
-		if change, ok := tuples[remove.StateKeyTuple]; ok {
-			change.removedEventNID = remove.EventNID
-			tuples[remove.StateKeyTuple] = change
-		} else {
-			tuples[remove.StateKeyTuple] = stateChange{StateKeyTuple: remove.StateKeyTuple, removedEventNID: remove.EventNID}
-		}
-	}
-
-	for _, change := range tuples {
-		changes = append(changes, change)
-	}
-
-	return changes
-}
-
-func diffStateEntries(oldEntries, newEntries []types.StateEntry) (removed, added []types.StateEntry) {
-	oldMap := make(map[types.StateKeyTuple]types.StateEntry, len(oldEntries))
-	for _, entry := range oldEntries {
-		oldMap[entry.StateKeyTuple] = entry
-	}
-	newMap := make(map[types.StateKeyTuple]types.StateEntry, len(newEntries))
-	for _, entry := range newEntries {
-		newMap[entry.StateKeyTuple] = entry
-	}
-
-	for key, oldEntry := range oldMap {
-		newEntry, ok := newMap[key]
-		if !ok {
-			removed = append(removed, oldEntry)
-			continue
-		}
-		if oldEntry.EventNID != newEntry.EventNID {
-			removed = append(removed, oldEntry)
-			added = append(added, newEntry)
-		}
-	}
-	for key, newEntry := range newMap {
-		if _, ok := oldMap[key]; !ok {
-			added = append(added, newEntry)
-		}
-	}
-	return
-}
-
-type stateChange struct {
-	types.StateKeyTuple
-	removedEventNID types.EventNID
-	addedEventNID   types.EventNID
-}
-
-func membershipStateForEvent(event types.Event) (tables.MembershipState, error) {
-	membership, err := event.Membership()
-	if err != nil {
-		return 0, err
-	}
-	switch membership {
-	case spec.Join:
-		return tables.MembershipStateJoin, nil
-	case spec.Invite:
-		return tables.MembershipStateInvite, nil
-	case spec.Leave, spec.Ban:
-		return tables.MembershipStateLeaveOrBan, nil
-	case spec.Knock:
-		return tables.MembershipStateKnock, nil
-	default:
-		return 0, fmt.Errorf("unsupported membership state %q", membership)
-	}
 }
 
 // remoteState is another server's state after one of our latest events.

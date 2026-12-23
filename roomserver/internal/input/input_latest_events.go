@@ -117,7 +117,7 @@ type latestEventsUpdater struct {
 	newStateNID types.StateSnapshotNID
 	// The history visibility of the event itself (from the state before the event).
 	historyVisibility gomatrixserverlib.HistoryVisibility
-	// localLeftJoin is set true when updateMemberships detects at least one
+	// localLeftJoin is set true when UpdateMemberships detects at least one
 	// local user transitioning out of join. The auto-purge schedule is fired
 	// by updateLatestEvents's caller AFTER the deferred commit completes.
 	localLeftJoin bool
@@ -170,8 +170,8 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 		// If we need to generate any output events then here's where we do it.
 		// TODO: Move this!
 		var localLeft bool
-		if updates, localLeft, err = u.api.updateMemberships(u.ctx, u.updater, u.removed, u.added); err != nil {
-			return fmt.Errorf("u.api.updateMemberships: %w", err)
+		if updates, localLeft, err = u.api.UpdateMemberships(u.ctx, u.updater, u.removed, u.added); err != nil {
+			return fmt.Errorf("u.api.UpdateMemberships: %w", err)
 		}
 		if localLeft {
 			u.localLeftJoin = true
