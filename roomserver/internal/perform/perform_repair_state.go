@@ -11,7 +11,6 @@ import (
 	"sort"
 
 	"github.com/gamesguru/gomatrixserverlib"
-	"github.com/gamesguru/gomatrixserverlib/spec"
 
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
@@ -61,7 +60,8 @@ func (r *Admin) PerformAdminRepairState(
 
 	// The updater locks the room's latest events until the repair is committed.
 	// An event already being processed may still carry state calculated before
-	// the repair, so run a dry run afterwards. A dry run is rolled back.
+	// the repair, so run a dry run afterwards. A dry run never updates the
+	// event or current-state snapshot pointers.
 	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
 	if err != nil {
 		return nil, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
@@ -114,9 +114,6 @@ func (r *Admin) PerformAdminRepairState(
 		if err != nil {
 			return nil, fmt.Errorf("updater.AddState: %w", err)
 		}
-		if err = updater.SetState(ctx, latestStates[i].EventNID, latestStates[i].BeforeStateSnapshotNID); err != nil {
-			return nil, fmt.Errorf("updater.SetState: %w", err)
-		}
 	}
 
 	oldStateNID := updater.CurrentStateSnapshotNID()
@@ -139,7 +136,19 @@ func (r *Admin) PerformAdminRepairState(
 		return nil, err
 	}
 	result.DryRun = dryRun
-	if dryRun || len(result.Changes) == 0 {
+	if dryRun {
+		return result, nil
+	}
+	// Persist the repaired latest-event snapshots even if the aggregate state
+	// is unchanged. Delay these writes until after the dry run check because
+	// SQLite's updater does not have a transaction to roll them back.
+	for _, latestState := range latestStates {
+		if err = updater.SetState(ctx, latestState.EventNID, latestState.BeforeStateSnapshotNID); err != nil {
+			return nil, fmt.Errorf("updater.SetState: %w", err)
+		}
+	}
+	if len(result.Changes) == 0 {
+		succeeded = true
 		return result, nil
 	}
 
@@ -149,7 +158,7 @@ func (r *Admin) PerformAdminRepairState(
 	if err = r.repairMemberships(ctx, roomID, roomInfo, updater, removed, added); err != nil {
 		return nil, err
 	}
-	aclEvent, err := r.announceRepair(ctx, roomID, roomInfo, latest, adds, removes)
+	aclEvent, err := r.announceRepair(ctx, roomID, roomInfo, updater, latest, newState, adds, removes)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +242,9 @@ func (r *Admin) announceRepair(
 	ctx context.Context,
 	roomID string,
 	roomInfo *types.RoomInfo,
+	updater *shared.RoomUpdater,
 	latest []types.StateAtEventAndReference,
+	newState []types.StateEntry,
 	adds, removes []string,
 ) (aclEvent gomatrixserverlib.PDU, err error) {
 	newest := latest[0]
@@ -242,9 +253,9 @@ func (r *Admin) announceRepair(
 			newest = latest[i]
 		}
 	}
-	events, err := r.DB.EventsFromIDs(ctx, roomInfo, adds)
+	events, err := updater.EventsFromIDs(ctx, roomInfo, adds)
 	if err != nil {
-		return nil, fmt.Errorf("r.DB.EventsFromIDs: %w", err)
+		return nil, fmt.Errorf("updater.EventsFromIDs: %w", err)
 	}
 	for _, event := range events {
 		if event.Type() == acls.MRoomServerACL && event.StateKeyEquals("") {
@@ -253,14 +264,23 @@ func (r *Admin) announceRepair(
 	}
 
 	visibility := gomatrixserverlib.HistoryVisibilityShared
-	current, err := r.DB.GetStateEvent(ctx, roomID, spec.MRoomHistoryVisibility, "")
-	if err != nil {
-		return nil, fmt.Errorf("r.DB.GetStateEvent: %w", err)
-	}
-	if current != nil {
-		if v, visErr := current.HistoryVisibility(); visErr == nil {
+	// The new current state may not yet be visible outside the updater's
+	// transaction. Read its history visibility directly from the repaired state.
+	for _, entry := range newState {
+		if entry.EventTypeNID != types.MRoomHistoryVisibilityNID || entry.EventStateKeyNID != types.EmptyStateKeyNID {
+			continue
+		}
+		visEvents, loadErr := updater.Events(ctx, roomInfo.RoomVersion, []types.EventNID{entry.EventNID})
+		if loadErr != nil {
+			return nil, fmt.Errorf("updater.Events (history visibility): %w", loadErr)
+		}
+		if len(visEvents) != 1 {
+			return nil, fmt.Errorf("missing history visibility event for event NID %d", entry.EventNID)
+		}
+		if v, visErr := visEvents[0].HistoryVisibility(); visErr == nil {
 			visibility = v
 		}
+		break
 	}
 
 	err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{{

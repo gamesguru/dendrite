@@ -528,6 +528,9 @@ func AdminRepairState(req *http.Request, rsAPI roomserverAPI.ClientRoomserverAPI
 	}
 	res, err := rsAPI.PerformAdminRepairState(req.Context(), roomID, eventID, req.URL.Query().Get("dry_run") == "true")
 	if err != nil {
+		if errors.Is(err, eventutil.ErrRoomNoExists{}) {
+			return util.JSONResponse{Code: http.StatusNotFound, JSON: spec.NotFound(err.Error())}
+		}
 		logrus.WithError(err).WithField("roomID", roomID).Error("failed to repair state")
 		return util.ErrorResponse(err)
 	}

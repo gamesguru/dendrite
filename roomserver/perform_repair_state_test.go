@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
 
@@ -53,9 +54,11 @@ func TestPerformAdminRepairState(t *testing.T) {
 
 	oldTopic := at(1)("m.room.topic", map[string]any{"topic": "old"}, "")
 	oldACL := at(1)("m.room.server_acl", acl("old.example"), "")
+	oldVisibility := at(1)(spec.MRoomHistoryVisibility, map[string]any{"history_visibility": "shared"}, "")
 	ban := at(2)(spec.MRoomMember, map[string]any{"membership": spec.Ban}, bob.ID)
 	newTopic := at(2)("m.room.topic", map[string]any{"topic": "new"}, "")
 	newACL := at(2)("m.room.server_acl", acl("new.example"), "")
+	newVisibility := at(2)(spec.MRoomHistoryVisibility, map[string]any{"history_visibility": "joined"}, "")
 	at(2)("m.room.avatar", map[string]any{"url": "mxc://test/before"}, "")
 	good := at(3)("m.room.message", map[string]any{"body": "before the damage"}, "")
 	// Set after the good event: the repair must not take it back.
@@ -108,8 +111,8 @@ func TestPerformAdminRepairState(t *testing.T) {
 				return true
 			}
 		}
-		repairedIDs := []string{ban.EventID(), newTopic.EventID(), newACL.EventID()}
-		damagedIDs := []string{oldTopic.EventID(), oldACL.EventID()}
+		repairedIDs := []string{ban.EventID(), newTopic.EventID(), newACL.EventID(), newVisibility.EventID()}
+		damagedIDs := []string{oldTopic.EventID(), oldACL.EventID(), oldVisibility.EventID()}
 		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
 		latest := room.Events()[len(room.Events())-1]
 		require.Eventually(t, func() bool {
@@ -121,13 +124,14 @@ func TestPerformAdminRepairState(t *testing.T) {
 			_, serr = snapshot.EventPositionInTopology(ctx, latest.EventID())
 			return serr == nil
 		}, 10*time.Second, 10*time.Millisecond)
-		require.NoError(t, syncDB.RepairRoomState(ctx, latest.EventID(), []*types.HeaderedEvent{oldTopic, oldACL}, repairedIDs))
+		require.NoError(t, syncDB.RepairRoomState(ctx, latest.EventID(), []*types.HeaderedEvent{oldTopic, oldACL, oldVisibility}, repairedIDs))
 		require.True(t, syncHas(damagedIDs, repairedIDs)())
-		damage(ctx, t, db, room, map[string]string{
-			ban.EventID():      "",
-			newTopic.EventID(): oldTopic.EventID(),
-			newACL.EventID():   oldACL.EventID(),
-		})
+		damagedNID := damage(ctx, t, db, room, map[string]string{
+			ban.EventID():           "",
+			newTopic.EventID():      oldTopic.EventID(),
+			newACL.EventID():        oldACL.EventID(),
+			newVisibility.EventID(): oldVisibility.EventID(),
+		}, true)
 		require.Empty(t, current(spec.MRoomMember, bob.ID))
 		require.Equal(t, oldTopic.EventID(), current("m.room.topic", ""))
 
@@ -136,8 +140,11 @@ func TestPerformAdminRepairState(t *testing.T) {
 
 		dry, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), true)
 		require.NoError(t, err)
-		require.Len(t, dry.Changes, 3)
+		require.Len(t, dry.Changes, 4)
 		require.Empty(t, current(spec.MRoomMember, bob.ID), "a dry run must change nothing")
+		snap, err := db.SnapshotNIDFromEventID(ctx, latest.EventID())
+		require.NoError(t, err)
+		require.Equal(t, damagedNID, snap, "a dry run must not update the latest event's snapshot")
 
 		res, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), false)
 		require.NoError(t, err)
@@ -145,6 +152,7 @@ func TestPerformAdminRepairState(t *testing.T) {
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 		require.Equal(t, newACL.EventID(), current("m.room.server_acl", ""))
+		require.Equal(t, newVisibility.EventID(), current(spec.MRoomHistoryVisibility, ""))
 		require.Equal(t, name.EventID(), current("m.room.name", ""))
 		require.Equal(t, avatar.EventID(), current("m.room.avatar", ""), "a newer value must not be taken back")
 
@@ -155,6 +163,7 @@ func TestPerformAdminRepairState(t *testing.T) {
 		require.Equal(t, api.OutputTypeRepairedState, out.Type, "no event may be announced as new")
 		require.ElementsMatch(t, repairedIDs, out.RepairedState.AddsStateEventIDs)
 		require.ElementsMatch(t, damagedIDs, out.RepairedState.RemovesStateEventIDs)
+		require.Equal(t, gomatrixserverlib.HistoryVisibilityJoined, out.RepairedState.HistoryVisibility)
 		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
 
 		var banned api.QueryServerBannedFromRoomResponse
@@ -167,15 +176,30 @@ func TestPerformAdminRepairState(t *testing.T) {
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 
+		// Current state is correct, but a latest event can have a stale snapshot.
+		// This repair has no aggregate state changes to announce, but the latest
+		// event must still have its before-state fixed.
+		damagedNID = damage(ctx, t, db, room, map[string]string{newTopic.EventID(): oldTopic.EventID()}, false)
+		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
+		dry, err = rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), true)
+		require.NoError(t, err)
+		require.Empty(t, dry.Changes)
+		snap, err = db.SnapshotNIDFromEventID(ctx, next.EventID())
+		require.NoError(t, err)
+		require.Equal(t, damagedNID, snap)
 		again, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), false)
 		require.NoError(t, err)
 		require.Empty(t, again.Changes)
+		snap, err = db.SnapshotNIDFromEventID(ctx, next.EventID())
+		require.NoError(t, err)
+		require.NotEqual(t, damagedNID, snap, "the snapshot repair must be committed even without a current state change")
 	})
 }
 
-// damage rewrites the stored current state and the state at the latest event,
-// replacing each key of swap with its value, or dropping it if the value is "".
-func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.Room, swap map[string]string) {
+// damage rewrites the state at the latest event and optionally the current
+// state, replacing each key of swap with its value, or dropping it if the
+// value is "". It returns the damaged snapshot NID.
+func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.Room, swap map[string]string, damageCurrent bool) types.StateSnapshotNID {
 	t.Helper()
 	info, err := db.RoomInfo(ctx, room.ID)
 	require.NoError(t, err)
@@ -205,6 +229,9 @@ func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.R
 	for _, latest := range updater.LatestEvents() {
 		require.NoError(t, updater.SetState(ctx, latest.EventNID, nid))
 	}
-	require.NoError(t, updater.SetCurrentStateSnapshotNID(nid))
+	if damageCurrent {
+		require.NoError(t, updater.SetCurrentStateSnapshotNID(nid))
+	}
 	require.NoError(t, updater.Commit())
+	return nid
 }

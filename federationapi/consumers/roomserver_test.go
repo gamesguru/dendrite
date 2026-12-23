@@ -7,8 +7,59 @@
 package consumers
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
+
+	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
+
+	"codefloe.com/pat-s/zendrite/federationapi/storage"
+	"codefloe.com/pat-s/zendrite/federationapi/types"
+	"codefloe.com/pat-s/zendrite/roomserver/api"
+	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
+	"codefloe.com/pat-s/zendrite/setup/jetstream"
+	"codefloe.com/pat-s/zendrite/test"
 )
+
+type recordingRepairStore struct {
+	storage.Database
+	updates int
+}
+
+func (s *recordingRepairStore) UpdateRoom(context.Context, string, []types.JoinedHost, []string, bool) ([]types.JoinedHost, error) {
+	s.updates++
+	return nil, nil
+}
+
+func TestRepairedStateWithMissingEventsIsRetried(t *testing.T) {
+	user := test.NewUser(t)
+	room := test.NewRoom(t, user)
+	event := room.Events()[0]
+	name := room.CreateAndInsert(t, user, "m.room.name", map[string]any{"name": "Repaired"}, test.WithStateKey(""))
+	rsAPI := &eventsRoomserverAPI{events: map[string]*rstypes.HeaderedEvent{event.EventID(): event}}
+	db := &recordingRepairStore{}
+	consumer := &OutputRoomEventConsumer{ctx: t.Context(), rsAPI: rsAPI, db: db}
+
+	data, err := json.Marshal(api.OutputEvent{
+		Type: api.OutputTypeRepairedState,
+		RepairedState: &api.OutputRepairedState{
+			RoomID:               room.ID,
+			AddsStateEventIDs:    []string{event.EventID(), name.EventID()},
+			RemovesStateEventIDs: []string{"$old:test"},
+		},
+	})
+	require.NoError(t, err)
+	msg := &nats.Msg{Data: data, Header: nats.Header{}}
+	msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
+
+	require.False(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
+	require.Zero(t, db.updates, "an incomplete repair must not update joined hosts")
+
+	rsAPI.events[name.EventID()] = name
+	require.True(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
+	require.Equal(t, 1, db.updates)
+}
 
 func TestCombineNoOp(t *testing.T) {
 	inputAdd1 := []string{"a", "b", "c"}

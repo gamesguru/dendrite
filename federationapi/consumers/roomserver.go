@@ -276,6 +276,9 @@ func (s *OutputRoomEventConsumer) updateJoinedHosts(roomID string, adds, removes
 		if err := s.rsAPI.QueryEventsByID(s.ctx, &api.QueryEventsByIDRequest{RoomID: roomID, EventIDs: adds}, res); err != nil {
 			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
 		}
+		if len(res.Events) != len(adds) {
+			return fmt.Errorf("missing state events: requested %d, got %d", len(adds), len(res.Events))
+		}
 	}
 	events := make([]gomatrixserverlib.PDU, len(res.Events))
 	for i := range events {
