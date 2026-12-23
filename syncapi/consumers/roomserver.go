@@ -1073,9 +1073,6 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 	}
 }
 
-// onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).
-// It populates the sync API's current state table, records the completion for each
-// local user, and notifies waiting sync requests.
 // onRepairedState applies a repair of a room's current state. Incremental syncs
 // read state changes from the event stream, which a repair adds nothing to, so
 // clients see it on their next initial sync.
@@ -1101,6 +1098,9 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 	return s.db.RepairRoomState(ctx, msg.LatestEventID, res.Events, msg.RemovesStateEventIDs)
 }
 
+// onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).
+// It populates the sync API's current state table, records the completion for each
+// local user, and notifies waiting sync requests.
 func (s *OutputRoomEventConsumer) onUnPartialStatedRoom(
 	ctx context.Context, msg api.OutputUnPartialStatedRoom,
 ) error {
