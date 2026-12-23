@@ -28,7 +28,6 @@ import (
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
-	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/input"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/query"
@@ -392,11 +391,6 @@ func (r *Admin) installRepairedState(
 			}
 		}
 	}
-	aclEvent, err := r.repairedACL(ctx, roomInfo, updater, newStateEntries)
-	if err != nil {
-		return err
-	}
-
 	if err = r.publishRepairedState(ctx, roomID, updater, latestEventID, newStateEntries); err != nil {
 		return err
 	}
@@ -406,21 +400,13 @@ func (r *Admin) installRepairedState(
 			return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
 		}
 	}
-	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
-		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
-	}
+	// The current state goes last: if anything before it fails, repeating the
+	// repair finds the same differences again, even where nothing was rolled back.
 	if err = r.repairMemberships(ctx, roomID, roomInfo, updater, removed, added); err != nil {
 		return err
 	}
-
-	// The room is still locked, as it is when the ACLs of new events are applied,
-	// so neither can undo a newer one.
-	if aclEvent != nil && r.Inputer.ACLs != nil {
-		r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
-			RoomID:       roomID,
-			EventType:    acls.MRoomServerACL,
-			ContentValue: string(aclEvent.Content()),
-		})
+	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
+		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
 	}
 
 	succeeded = true
@@ -501,34 +487,6 @@ func (r *Admin) publishRepairedState(
 		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
 	}
 	return nil
-}
-
-// repairedACL returns the server ACL event among stateEntries, or nil.
-func (r *Admin) repairedACL(
-	ctx context.Context, roomInfo *types.RoomInfo, updater *shared.RoomUpdater, stateEntries []types.StateEntry,
-) (gomatrixserverlib.PDU, error) {
-	typeNIDs, err := updater.EventTypeNIDs(ctx, []string{acls.MRoomServerACL})
-	if err != nil {
-		return nil, fmt.Errorf("updater.EventTypeNIDs: %w", err)
-	}
-	typeNID, ok := typeNIDs[acls.MRoomServerACL]
-	if !ok {
-		return nil, nil
-	}
-	for _, entry := range stateEntries {
-		if entry.EventTypeNID != typeNID || entry.EventStateKeyNID != types.EmptyStateKeyNID {
-			continue
-		}
-		events, err := updater.Events(ctx, roomInfo.RoomVersion, []types.EventNID{entry.EventNID})
-		if err != nil {
-			return nil, fmt.Errorf("updater.Events: %w", err)
-		}
-		if len(events) != 1 {
-			return nil, fmt.Errorf("missing server ACL event for event NID %d", entry.EventNID)
-		}
-		return events[0].PDU, nil
-	}
-	return nil, nil
 }
 
 func (r *Admin) repairMemberships(

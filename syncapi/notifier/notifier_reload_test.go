@@ -27,8 +27,7 @@ func TestReloadJoinedUsers(t *testing.T) {
 	join := map[string]any{"membership": spec.Join}
 	room, otherRoom := test.NewRoom(t, alice), test.NewRoom(t, alice)
 	room.CreateAndInsert(t, bob, spec.MRoomMember, join, test.WithStateKey(bob.ID))
-	charlieJoin := room.CreateEvent(t, charlie, spec.MRoomMember, join, test.WithStateKey(charlie.ID))
-	charlieJoin.StateKeyResolved = charlieJoin.StateKey()
+	charlieJoinEvent := room.CreateEvent(t, charlie, spec.MRoomMember, join, test.WithStateKey(charlie.ID))
 
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		cfg, processCtx, closeDB := testrig.CreateConfig(t, dbType)
@@ -37,10 +36,13 @@ func TestReloadJoinedUsers(t *testing.T) {
 		db, err := storage.NewSyncServerDatasource(processCtx.Context(), cm, &cfg.SyncAPI.Database)
 		require.NoError(t, err)
 		ctx := t.Context()
-		for _, ev := range append(room.Events(), otherRoom.Events()...) {
-			ev.StateKeyResolved = ev.StateKey()
-			_, err = db.WriteEvent(ctx, ev, []*rstypes.HeaderedEvent{ev}, []string{ev.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
-			require.NoError(t, err)
+		for _, events := range [][]*rstypes.HeaderedEvent{room.Events(), otherRoom.Events()} {
+			for _, ev := range events {
+				copy := *ev
+				copy.StateKeyResolved = copy.StateKey()
+				_, err = db.WriteEvent(ctx, &copy, []*rstypes.HeaderedEvent{&copy}, []string{copy.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+				require.NoError(t, err)
+			}
 		}
 		n := notifier.NewNotifier(nil)
 		require.NoError(t, n.Load(ctx, db))
@@ -49,11 +51,14 @@ func TestReloadJoinedUsers(t *testing.T) {
 		var withoutMembers []*rstypes.HeaderedEvent
 		for _, ev := range room.CurrentState() {
 			if ev.Type() != spec.MRoomMember {
-				withoutMembers = append(withoutMembers, ev)
+				copy := *ev
+				withoutMembers = append(withoutMembers, &copy)
 			}
 		}
+		charlieEvent := *charlieJoinEvent
+		charlieEvent.StateKeyResolved = charlieEvent.StateKey()
 		latest := room.Events()[len(room.Events())-1]
-		require.NoError(t, db.RepairRoomState(ctx, room.ID, latest.EventID(), append(withoutMembers, charlieJoin)))
+		require.NoError(t, db.RepairRoomState(ctx, room.ID, latest.EventID(), append(withoutMembers, &charlieEvent)))
 		require.NoError(t, n.ReloadJoinedUsers(ctx, db, room.ID))
 		require.Equal(t, []string{charlie.ID}, n.JoinedUsers(room.ID))
 
