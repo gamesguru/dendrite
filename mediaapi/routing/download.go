@@ -48,14 +48,12 @@ const (
 	// The number of room peers a failed origin fetch may consult is capped by
 	// mediaFallbackMaxCandidates.
 	mediaFallbackMaxCandidates = 5
-	// Finding a peer which answers (reference lookup plus waiting
-	// for response headers) is bounded by mediaFallbackTimeout, not the body transfer.
-	mediaFallbackTimeout = 5 * time.Second
-	// The time allowed to find which rooms reference the media and which
-	// servers are in them.
+	// The shared time allowed to receive response headers across all peers.
+	mediaFallbackTimeout = 10 * time.Second
+	// The time allowed to find which rooms reference the media.
 	mediaFallbackLookupTimeout = 20 * time.Second
-	// The number of referencing rooms to look for before asking their peers.
-	mediaFallbackMaxRooms = 3
+	// The time allowed to find the joined servers in the referencing rooms.
+	mediaFallbackHostLookupTimeout = 5 * time.Second
 )
 
 // Note: unfortunately regex.MustCompile() cannot be assigned to a const.
@@ -289,24 +287,29 @@ func (r *downloadRequest) tryRoomMediaFallback(
 	// busy server, so it gets its own budget. The peer deadline below starts
 	// only once there are candidates to ask.
 	lookupCtx, cancelLookup := context.WithTimeout(req.Context(), mediaFallbackLookupTimeout)
-	defer cancelLookup()
-
 	mediaURI := fmt.Sprintf("mxc://%s/%s", r.MediaMetadata.Origin, r.MediaMetadata.MediaID)
 	var references rsAPI.QueryMediaReferencesResponse
-	if err := roomserverAPI.QueryMediaReferences(lookupCtx, &rsAPI.QueryMediaReferencesRequest{
+	err := roomserverAPI.QueryMediaReferences(lookupCtx, &rsAPI.QueryMediaReferencesRequest{
 		MediaURI: mediaURI,
 		UserID:   device.UserID,
-		MaxRooms: mediaFallbackMaxRooms,
-	}, &references); err != nil {
+	}, &references)
+	cancelLookup()
+	if err != nil {
 		r.Logger.WithError(err).Warn("Failed to query rooms referencing media")
 		return false
 	}
 
+	// The reference scan can return partial results when its budget expires.
+	// Allow those rooms' joined hosts to be looked up under a fresh deadline.
+	hostCtx, cancelHosts := context.WithTimeout(req.Context(), mediaFallbackHostLookupTimeout)
 	candidates := make([]spec.ServerName, 0, mediaFallbackMaxCandidates)
 	seen := make(map[spec.ServerName]struct{})
 	for _, roomID := range references.RoomIDs {
+		if hostCtx.Err() != nil {
+			break
+		}
 		var joined fsAPI.QueryJoinedHostServerNamesInRoomResponse
-		if err := federationAPI.QueryJoinedHostServerNamesInRoom(lookupCtx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
+		if err := federationAPI.QueryJoinedHostServerNamesInRoom(hostCtx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
 			RoomID: roomID,
 		}, &joined); err != nil {
 			continue
@@ -328,11 +331,16 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			break
 		}
 	}
+	cancelHosts()
 
 	// The deadline bounds finding a peer that answers, not the transfer.
 	ctx, cancel := context.WithTimeout(req.Context(), mediaFallbackTimeout)
 	defer cancel()
-	for _, candidate := range candidates {
+	deadline, _ := ctx.Deadline()
+	for i, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		downloadURL := fmt.Sprintf(
 			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=true",
 			candidate,
@@ -344,7 +352,15 @@ func (r *downloadRequest) tryRoomMediaFallback(
 		// own context, so a slow but healthy copy is not truncated.
 		peerCtx, peerCancelCause := context.WithCancelCause(req.Context())
 		peerCancel := func() { peerCancelCause(nil) }
-		stopDeadline := context.AfterFunc(ctx, peerCancel)
+		// Give each remaining peer a share of the remaining header budget.
+		// A peer that fails quickly leaves more time for the next attempt.
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(candidates)-i))
+		stopAttempt := context.AfterFunc(attemptCtx, peerCancel)
+		stopDeadline := func() bool {
+			stopped := stopAttempt()
+			cancelAttempt()
+			return stopped
+		}
 		peerReq, err := http.NewRequestWithContext(peerCtx, http.MethodGet, downloadURL, nil)
 		if err != nil {
 			stopDeadline()
@@ -382,7 +398,7 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			continue
 		}
 		if !stopDeadline() {
-			// The lookup deadline expired as the headers arrived, so the
+			// The peer deadline expired as the headers arrived, so the
 			// body is already canceled. Don't start a truncated response.
 			_ = resp.Body.Close()
 			peerCancel()

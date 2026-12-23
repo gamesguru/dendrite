@@ -1174,9 +1174,6 @@ func (r *Queryer) QueryMediaReferences(
 	seen := make(map[string]struct{}, len(roomIDs))
 	scanned := 0
 	for _, roomID := range roomIDs {
-		if req.MaxRooms > 0 && len(res.RoomIDs) >= req.MaxRooms {
-			break
-		}
 		if ctx.Err() != nil || scanned >= maxEventsScanned {
 			break
 		}
@@ -1308,24 +1305,29 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 }
 
 type mediaURIReferenceMatcher struct {
-	uri            string
-	literal        []byte
-	escapedSlashes []byte
+	uri                 string
+	literal             []byte
+	mayNeedOtherEscapes bool
 }
 
 func newMediaURIReferenceMatcher(mediaURI string) mediaURIReferenceMatcher {
 	return mediaURIReferenceMatcher{
-		uri:            mediaURI,
-		literal:        []byte(mediaURI),
-		escapedSlashes: []byte(strings.ReplaceAll(mediaURI, "/", `\/`)),
+		uri:                 mediaURI,
+		literal:             []byte(mediaURI),
+		mayNeedOtherEscapes: strings.ContainsAny(mediaURI, "\"\\\b\f\n\r\t"),
 	}
 }
 
 func (m mediaURIReferenceMatcher) references(eventJSON []byte) bool {
-	// Most room events cannot refer to this MXC URI. Avoid decoding their JSON
-	// unless its literal (or legal escaped-slash) representation is present.
-	if !bytes.Contains(eventJSON, m.literal) && !bytes.Contains(eventJSON, m.escapedSlashes) {
-		return false
+	// A valid MXC URI can contain escaped slashes or Unicode escapes. Other
+	// short JSON escapes only matter if those characters occur in the target.
+	if !bytes.Contains(eventJSON, m.literal) {
+		if bytes.IndexByte(eventJSON, '\\') == -1 {
+			return false
+		}
+		if !m.mayNeedOtherEscapes && !bytes.Contains(eventJSON, []byte(`\/`)) && !bytes.Contains(eventJSON, []byte(`\u`)) {
+			return false
+		}
 	}
 	var content any
 	if err := json.Unmarshal(eventJSON, &content); err != nil {

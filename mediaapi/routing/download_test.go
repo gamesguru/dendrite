@@ -6,17 +6,98 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gamesguru/gomatrixserverlib/fclient"
+	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/matrix-org/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
+	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 )
 
 func Test_dispositionFor(t *testing.T) {
 	assert.Equal(t, "attachment", contentDispositionFor(""), "empty content type")
 	assert.Equal(t, "attachment", contentDispositionFor("image/svg"), "image/svg")
 	assert.Equal(t, "inline", contentDispositionFor("image/jpeg"), "image/jpg")
+}
+
+type mediaReferenceRoomserver struct {
+	rsAPI.ClientRoomserverAPI
+	query func(context.Context, *rsAPI.QueryMediaReferencesRequest, *rsAPI.QueryMediaReferencesResponse) error
+}
+
+func (r mediaReferenceRoomserver) QueryMediaReferences(ctx context.Context, req *rsAPI.QueryMediaReferencesRequest, res *rsAPI.QueryMediaReferencesResponse) error {
+	return r.query(ctx, req, res)
+}
+
+type mediaReferenceFederation struct {
+	fsAPI.FederationInternalAPI
+	query func(context.Context, *fsAPI.QueryJoinedHostServerNamesInRoomRequest, *fsAPI.QueryJoinedHostServerNamesInRoomResponse) error
+}
+
+func (f mediaReferenceFederation) QueryJoinedHostServerNamesInRoom(ctx context.Context, req *fsAPI.QueryJoinedHostServerNamesInRoomRequest, res *fsAPI.QueryJoinedHostServerNamesInRoomResponse) error {
+	return f.query(ctx, req, res)
+}
+
+type mediaFallbackTransport func(*http.Request) (*http.Response, error)
+
+func (f mediaFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRoomMediaFallbackFindsPeersInLaterRooms(t *testing.T) {
+	rooms := []string{"!one:local", "!two:local", "!three:local", "!four:local"}
+	var lookupCtx context.Context
+	roomserver := mediaReferenceRoomserver{query: func(ctx context.Context, req *rsAPI.QueryMediaReferencesRequest, res *rsAPI.QueryMediaReferencesResponse) error {
+		lookupCtx = ctx
+		require.Equal(t, &rsAPI.QueryMediaReferencesRequest{MediaURI: "mxc://remote/media", UserID: "@guest:test"}, req)
+		res.RoomIDs = rooms
+		return nil
+	}}
+	var queriedRooms []string
+	federation := mediaReferenceFederation{query: func(ctx context.Context, req *fsAPI.QueryJoinedHostServerNamesInRoomRequest, res *fsAPI.QueryJoinedHostServerNamesInRoomResponse) error {
+		// Host discovery must work independently of the finished reference scan.
+		require.ErrorIs(t, lookupCtx.Err(), context.Canceled)
+		require.NoError(t, ctx.Err())
+		queriedRooms = append(queriedRooms, req.RoomID)
+		res.ServerNames = []spec.ServerName{"local", "remote", "unavailable"}
+		if req.RoomID == rooms[3] {
+			res.ServerNames = append(res.ServerNames, "available")
+		}
+		return nil
+	}}
+	var attemptedPeers []string
+	client := fclient.NewClient(fclient.WithTransport(mediaFallbackTransport(func(req *http.Request) (*http.Response, error) {
+		attemptedPeers = append(attemptedPeers, req.URL.Host)
+		if req.URL.Host == "unavailable" {
+			// A hanging peer must leave time for the remaining candidates.
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"image/png"}},
+			Body:       io.NopCloser(strings.NewReader("media bytes")),
+		}, nil
+	})))
+	request := httptest.NewRequest(http.MethodGet, "/_matrix/client/v1/media/download/remote/media", nil)
+	request.Header.Set("Authorization", "Bearer token")
+	response := httptest.NewRecorder()
+	r := &downloadRequest{
+		MediaMetadata: &types.MediaMetadata{Origin: "remote", MediaID: "media"},
+		Logger:        util.GetLogger(request.Context()),
+		origin:        "local",
+	}
+	require.True(t, r.tryRoomMediaFallback(request, response, nil, client, roomserver, federation, callGuestTokenAPI{}))
+	require.Equal(t, rooms, queriedRooms)
+	require.Equal(t, []string{"unavailable", "available"}, attemptedPeers)
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, "media bytes", response.Body.String())
 }
 
 // TestWriteFallbackHeaders checks that media relayed from a room peer is not

@@ -183,8 +183,15 @@ func TestMediaURIReferenceMatcher(t *testing.T) {
 	}{
 		{name: "nested exact reference", json: `{"content":{"url":"mxc://example.org/media-id"}}`, want: true},
 		{name: "escaped slashes", json: `{"content":{"url":"mxc:\/\/example.org\/media-id"}}`, want: true},
+		{name: "mixed escaped and literal slashes", json: `{"content":{"url":"mxc:\//example.org/media-id"}}`, want: true},
+		{name: "Unicode escapes", json: `{"content":{"url":"\u006dxc:\u002f\u002Fexample.org/media-\u0069d"}}`, want: true},
+		{name: "mixed Unicode and slash escapes", json: `{"content":{"url":["mxc:\/\u002fexample.org/media-id"]}}`, want: true},
 		{name: "different URI", json: `{"content":{"url":"mxc://example.org/other"}}`},
+		{name: "ordinary escapes in unrelated text", json: `{"content":{"body":"first line\n\"second line\""}}`},
 		{name: "substring is not an exact reference", json: `{"content":{"url":"mxc://example.org/media-id-extra"}}`},
+		{name: "escaped substring is not an exact reference", json: `{"content":{"url":"\u006dxc://example.org/media-id-extra"}}`},
+		{name: "URI in key only", json: `{"content":{"mxc://example.org/media-id":true}}`},
+		{name: "escaped URI in key only", json: `{"content":{"mxc:\/\u002fexample.org/media-id":true}}`},
 		{name: "invalid JSON", json: `mxc://example.org/media-id`},
 	}
 	for _, tt := range tests {
@@ -193,6 +200,12 @@ func TestMediaURIReferenceMatcher(t *testing.T) {
 				t.Fatalf("references() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+	// Preserve exact matching even when the target contains a character that
+	// ordinarily would not be part of an MXC URI.
+	matcherWithQuote := newMediaURIReferenceMatcher(`mxc://example.org/media"id`)
+	if !matcherWithQuote.references([]byte(`{"content":{"url":"mxc://example.org/media\"id"}}`)) {
+		t.Fatal("reference with escaped quote was skipped")
 	}
 }
 
