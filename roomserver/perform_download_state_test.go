@@ -29,6 +29,7 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/syncapi"
@@ -198,6 +199,10 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		require.Equal(t, latest.EventID(), out.RepairedState.LatestEventID)
 		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
 
+		var banned api.QueryServerBannedFromRoomResponse
+		require.NoError(t, rsAPI.QueryServerBannedFromRoom(ctx, &api.QueryServerBannedFromRoomRequest{RoomID: room.ID, ServerName: "new.example"}, &banned))
+		require.True(t, banned.Banned, "the repaired ACL must be in force")
+
 		// The next event must build on the repaired state, not undo it.
 		next := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "next"})
 		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{next}, "test", "test", "test", nil, false))
@@ -290,10 +295,21 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 		producer := internalAPI.Inputer.OutputProducer
 		js := producer.JetStream
 
+		// Make the ACL cache as stale as the damaged state.
+		internalAPI.ACLs.OnServerACLUpdate(tables.StrippedEvent{
+			RoomID: room.ID, EventType: "m.room.server_acl", ContentValue: string(oldACL.Content()),
+		})
+		newServerBanned := func() bool {
+			var res api.QueryServerBannedFromRoomResponse
+			require.NoError(t, rsAPI.QueryServerBannedFromRoom(ctx, &api.QueryServerBannedFromRoomRequest{RoomID: room.ID, ServerName: "new.example"}, &res))
+			return res.Banned
+		}
+
 		producer.JetStream = failingJetStream{}
 		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
 		// A failed publish must leave the repair unapplied on both databases.
 		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
+		require.False(t, newServerBanned(), "a failed repair must leave the ACL cache alone")
 		producer.JetStream = js
 
 		// The first repair takes the old topic from the remote server, the
@@ -301,6 +317,7 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 		for range 2 {
 			require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
 			require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
+			require.True(t, newServerBanned(), "the repaired ACL must be in force")
 			require.Equal(t, newTopic.EventID(), current("m.room.topic"))
 			var before api.QueryStateAndAuthChainResponse
 			require.NoError(t, rsAPI.QueryStateAndAuthChain(ctx, &api.QueryStateAndAuthChainRequest{
