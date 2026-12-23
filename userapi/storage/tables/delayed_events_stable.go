@@ -15,9 +15,14 @@ import (
 // accepting an unauthenticated delay ID, but must not manage stable events
 // without their owner's access token.
 func AddDelayedEventStable(ctx context.Context, tx *sql.Tx) error {
-	// Existing rows have no recorded API version. Require ownership for them
-	// rather than risk exposing a previously stable-scheduled event through the
-	// unauthenticated unstable management endpoint.
-	_, err := tx.ExecContext(ctx, `ALTER TABLE userapi_delayed_events ADD COLUMN stable BOOLEAN NOT NULL DEFAULT TRUE;`)
+	// Before this migration only the unstable API could schedule events.
+	// Keep those events manageable by their existing delay-ID holders, while
+	// requiring explicit provenance for new events. Keep TRUE as the column
+	// default so rows inserted by an older build during a rolling upgrade are
+	// treated as stable rather than exposed through the unstable endpoints.
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE userapi_delayed_events ADD COLUMN stable BOOLEAN NOT NULL DEFAULT TRUE;`); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE userapi_delayed_events SET stable = FALSE`)
 	return err
 }

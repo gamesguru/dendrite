@@ -227,6 +227,76 @@ func TestDelayedEventsTable(t *testing.T) {
 	})
 }
 
+// An event scheduled before the stable-flag migration keeps the delay-ID
+// management it had, while a row inserted by an older build during a rolling
+// upgrade is treated as stable.
+func TestDelayedEventStableMigration(t *testing.T) {
+	ctx := context.Background()
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		db, err := sqlutil.Open(&config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		}, nil)
+		require.NoError(t, err)
+
+		_, err = db.ExecContext(ctx, `
+CREATE TABLE userapi_delayed_events (
+	delay_id TEXT NOT NULL PRIMARY KEY,
+	localpart TEXT NOT NULL,
+	server_name TEXT NOT NULL,
+	device_id TEXT NOT NULL,
+	room_id TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	state_key TEXT,
+	content TEXT NOT NULL,
+	origin_server_ts BIGINT NOT NULL,
+	delay_ms BIGINT NOT NULL,
+	delayed_since_ts BIGINT NOT NULL,
+	send_ts BIGINT NOT NULL,
+	status TEXT NOT NULL,
+	event_id TEXT,
+	error TEXT,
+	finalized_ts BIGINT
+)`)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, `
+INSERT INTO userapi_delayed_events (
+	delay_id, localpart, server_name, device_id, room_id, event_type,
+	content, origin_server_ts, delay_ms, delayed_since_ts, send_ts, status
+) VALUES ('legacy', 'alice', 'localhost', 'DEVICE', '!room:localhost',
+	'm.room.message', '{}', 0, 1000, 0, 1000, 'scheduled')`)
+		require.NoError(t, err)
+
+		var tab tables.DelayedEventsTable
+		switch dbType {
+		case test.DBTypePostgres:
+			tab, err = postgres.NewPostgresDelayedEventsTable(db)
+		case test.DBTypeSQLite:
+			tab, err = sqlite3.NewSQLiteDelayedEventsTable(db)
+		}
+		require.NoError(t, err)
+
+		legacy, err := tab.SelectDelayedEvent(ctx, nil, "legacy")
+		require.NoError(t, err)
+		require.NotNil(t, legacy)
+		assert.False(t, legacy.Stable)
+
+		// An older build writes rows without the new column.
+		_, err = db.ExecContext(ctx, `
+INSERT INTO userapi_delayed_events (
+	delay_id, localpart, server_name, device_id, room_id, event_type,
+	content, origin_server_ts, delay_ms, delayed_since_ts, send_ts, status
+) VALUES ('old-build', 'alice', 'localhost', 'DEVICE', '!room:localhost',
+	'm.room.message', '{}', 0, 1000, 0, 1000, 'scheduled')`)
+		require.NoError(t, err)
+		inserted, err := tab.SelectDelayedEvent(ctx, nil, "old-build")
+		require.NoError(t, err)
+		require.NotNil(t, inserted)
+		assert.True(t, inserted.Stable)
+	})
+}
+
 func TestDelayedEventsTableStickyDuration(t *testing.T) {
 	ctx := context.Background()
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
