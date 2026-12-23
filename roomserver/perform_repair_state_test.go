@@ -193,6 +193,14 @@ func TestPerformAdminRepairState(t *testing.T) {
 		snap, err = db.SnapshotNIDFromEventID(ctx, next.EventID())
 		require.NoError(t, err)
 		require.NotEqual(t, damagedNID, snap, "the snapshot repair must be committed even without a current state change")
+		var afterNext api.QueryStateAfterEventsResponse
+		require.NoError(t, rsAPI.QueryStateAfterEvents(ctx, &api.QueryStateAfterEventsRequest{
+			RoomID:       room.ID,
+			PrevEventIDs: []string{next.EventID()},
+			StateToFetch: []gomatrixserverlib.StateKeyTuple{{EventType: "m.room.topic", StateKey: ""}},
+		}, &afterNext))
+		require.Len(t, afterNext.StateEvents, 1)
+		require.Equal(t, newTopic.EventID(), afterNext.StateEvents[0].EventID(), "events from this extremity must use the repaired topic")
 	})
 }
 
