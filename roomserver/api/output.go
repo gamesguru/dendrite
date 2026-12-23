@@ -19,6 +19,9 @@ type OutputType string
 const (
 	// OutputTypeNewRoomEvent indicates that the event is an OutputNewRoomEvent.
 	OutputTypeNewRoomEvent OutputType = "new_room_event"
+	// OutputTypeRepairedState indicates that an administrator repaired the
+	// room's current state. No event is new, so nothing should be notified.
+	OutputTypeRepairedState OutputType = "repaired_state"
 	// OutputTypeOldRoomEvent indicates that the event is an OutputOldRoomEvent.
 	OutputTypeOldRoomEvent OutputType = "old_room_event"
 	// OutputTypeNewInviteEvent indicates that the event is an OutputNewInviteEvent.
@@ -90,6 +93,8 @@ type OutputEvent struct {
 	UnPartialStatedRoom *OutputUnPartialStatedRoom `json:"un_partial_stated_room,omitempty"`
 	// The content of the event with type OutputTypeRejectedEvents
 	RejectedEvents *OutputRejectedEvents `json:"rejected_events,omitempty"`
+	// The content of event with type OutputTypeRepairedState
+	RepairedState *OutputRepairedState `json:"repaired_state,omitempty"`
 }
 
 // Type of the OutputNewRoomEvent.
@@ -309,4 +314,15 @@ type OutputUnPartialStatedRoom struct {
 type OutputRejectedEvents struct {
 	RoomID   string   `json:"room_id"`
 	EventIDs []string `json:"event_ids"`
+}
+
+// OutputRepairedState is a change to a room's current state that no event
+// caused: a repair of state that had been resolved wrongly.
+type OutputRepairedState struct {
+	RoomID string `json:"room_id"`
+	// The newest of the room's latest events, which dates the change.
+	LatestEventID        string                              `json:"latest_event_id"`
+	AddsStateEventIDs    []string                            `json:"adds_state_event_ids,omitempty"`
+	RemovesStateEventIDs []string                            `json:"removes_state_event_ids,omitempty"`
+	HistoryVisibility    gomatrixserverlib.HistoryVisibility `json:"history_visibility"`
 }

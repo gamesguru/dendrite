@@ -1006,6 +1006,28 @@ func (v *StateResolution) calculateStateAfterManyEvents(
 		return
 	}
 
+	return v.resolveCombinedState(ctx, roomVersion, combined)
+}
+
+// ResolveStateEntries resolves the union of one or more state sets into a
+// single state, using the room's state resolution algorithm for every key the
+// sets disagree on.
+func (v *StateResolution) ResolveStateEntries(
+	ctx context.Context, roomVersion gomatrixserverlib.RoomVersion,
+	sets ...[]types.StateEntry,
+) ([]types.StateEntry, error) {
+	var combined []types.StateEntry
+	for _, set := range sets {
+		combined = append(combined, set...)
+	}
+	resolved, _, _, err := v.resolveCombinedState(ctx, roomVersion, combined)
+	return resolved, err
+}
+
+func (v *StateResolution) resolveCombinedState(
+	ctx context.Context, roomVersion gomatrixserverlib.RoomVersion,
+	combined []types.StateEntry,
+) (state []types.StateEntry, algorithm string, conflictLength int, err error) {
 	// Collect all the entries with the same type and key together.
 	// This is done so findDuplicateStateKeys can work in groups.
 	// We remove duplicates (same type, state key and event NID) too.

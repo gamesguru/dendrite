@@ -316,6 +316,9 @@ type ClientRoomserverAPI interface {
 	PerformAdminPurgeRoom(ctx context.Context, roomID string) error
 	PerformAdminDownloadState(ctx context.Context, roomID, userID string, serverName spec.ServerName) error
 	PerformAdminBridgeState(ctx context.Context, roomID, userID string, extraEventIDs []string) error
+	// PerformAdminRepairState re-resolves the room's state together with the
+	// state after fromEventID, using only events this server already holds.
+	PerformAdminRepairState(ctx context.Context, roomID, fromEventID string, dryRun bool) (*RepairStateResult, error)
 	// QueryRoomReconciliationState returns the room's MSC4521 event set and frame.
 	QueryRoomReconciliationState(ctx context.Context, req *QueryRoomReconciliationStateRequest, res *QueryRoomReconciliationStateResponse) error
 	// PerformAdminFetchEvent fetches eventID from serverName over federation and
@@ -527,4 +530,19 @@ type AdminRefetchEvent struct {
 	// Servers are tried in order after Server and before the sender's homeserver,
 	// historical residents, and other room servers.
 	Servers []spec.ServerName `json:"servers,omitempty"`
+}
+
+// RepairStateChange is one state key whose value a state repair changes. An
+// empty Old means the key was missing, an empty New that it is dropped.
+type RepairStateChange struct {
+	Type     string `json:"type"`
+	StateKey string `json:"state_key"`
+	Old      string `json:"old_event_id,omitempty"`
+	New      string `json:"new_event_id,omitempty"`
+}
+
+// RepairStateResult describes what a state repair changed, or would change.
+type RepairStateResult struct {
+	DryRun  bool                `json:"dry_run"`
+	Changes []RepairStateChange `json:"changes"`
 }

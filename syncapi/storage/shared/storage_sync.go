@@ -911,6 +911,19 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 	})
 }
 
+func (d *Database) RepairRoomState(
+	ctx context.Context, latestEventID string,
+	addStateEvents []*rstypes.HeaderedEvent, removeStateEventIDs []string,
+) error {
+	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		depth, pos, err := d.Topology.SelectPositionInTopology(ctx, txn, latestEventID)
+		if err != nil {
+			return fmt.Errorf("d.Topology.SelectPositionInTopology: %w", err)
+		}
+		return d.updateRoomState(ctx, txn, removeStateEventIDs, addStateEvents, pos, depth)
+	})
+}
+
 func (d *Database) PurgeRoomState(
 	ctx context.Context, roomID string,
 ) error {

@@ -260,6 +260,8 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			log.WithField("room_id", output.PurgeRoom.RoomID).WithError(err).Error("Failed to purge room from sync API")
 			return true // non-fatal, as otherwise we end up in a loop of trying to purge the room
 		}
+	case api.OutputTypeRepairedState:
+		err = s.onRepairedState(s.ctx, *output.RepairedState) //nolint:contextcheck
 	case api.OutputTypeUnPartialStatedRoom:
 		err = s.onUnPartialStatedRoom(s.ctx, *output.UnPartialStatedRoom) //nolint:contextcheck
 	case api.OutputTypeRejectedEvents:
@@ -1074,6 +1076,31 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 // onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).
 // It populates the sync API's current state table, records the completion for each
 // local user, and notifies waiting sync requests.
+// onRepairedState applies a repair of a room's current state. Incremental syncs
+// read state changes from the event stream, which a repair adds nothing to, so
+// clients see it on their next initial sync.
+func (s *OutputRoomEventConsumer) onRepairedState(
+	ctx context.Context, msg api.OutputRepairedState,
+) error {
+	res := &api.QueryEventsByIDResponse{}
+	if len(msg.AddsStateEventIDs) > 0 {
+		req := &api.QueryEventsByIDRequest{RoomID: msg.RoomID, EventIDs: msg.AddsStateEventIDs}
+		if err := s.rsAPI.QueryEventsByID(ctx, req, res); err != nil {
+			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
+		}
+		if len(res.Events) != len(msg.AddsStateEventIDs) {
+			return fmt.Errorf("found %d of %d repaired state events", len(res.Events), len(msg.AddsStateEventIDs))
+		}
+	}
+	if err := s.updateStateEvents(ctx, res.Events); err != nil {
+		return err
+	}
+	for _, event := range res.Events {
+		event.Visibility = msg.HistoryVisibility
+	}
+	return s.db.RepairRoomState(ctx, msg.LatestEventID, res.Events, msg.RemovesStateEventIDs)
+}
+
 func (s *OutputRoomEventConsumer) onUnPartialStatedRoom(
 	ctx context.Context, msg api.OutputUnPartialStatedRoom,
 ) error {

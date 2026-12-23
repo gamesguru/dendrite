@@ -132,7 +132,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 
 	// Only handle events we care about, avoids unneeded unmarshalling
 	switch receivedType {
-	case api.OutputTypeNewRoomEvent, api.OutputTypeNewInboundPeek, api.OutputTypePurgeRoom:
+	case api.OutputTypeNewRoomEvent, api.OutputTypeNewInboundPeek, api.OutputTypePurgeRoom, api.OutputTypeRepairedState:
 	default:
 		return true
 	}
@@ -146,6 +146,15 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	}
 
 	switch output.Type {
+	case api.OutputTypeRepairedState:
+		// The joined hosts follow from the membership events in the state.
+		repaired := output.RepairedState
+		err := s.updateJoinedHosts(repaired.RoomID, repaired.AddsStateEventIDs, repaired.RemovesStateEventIDs)
+		if err != nil {
+			log.WithError(err).WithField("room_id", repaired.RoomID).Error("Failed to update joined hosts after a state repair")
+			return false
+		}
+
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
 		// A database that is only unreachable, as during a PostgreSQL
@@ -259,6 +268,25 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	// This is making the tests flakey.
 
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
+}
+
+func (s *OutputRoomEventConsumer) updateJoinedHosts(roomID string, adds, removes []string) error {
+	res := &api.QueryEventsByIDResponse{}
+	if len(adds) > 0 {
+		if err := s.rsAPI.QueryEventsByID(s.ctx, &api.QueryEventsByIDRequest{RoomID: roomID, EventIDs: adds}, res); err != nil {
+			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
+		}
+	}
+	events := make([]gomatrixserverlib.PDU, len(res.Events))
+	for i := range events {
+		events[i] = res.Events[i].PDU
+	}
+	joined, err := JoinedHostsFromEvents(s.ctx, events, s.rsAPI)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.UpdateRoom(s.ctx, roomID, joined, removes, false)
+	return err
 }
 
 // processMessage updates the list of currently joined hosts in the room

@@ -325,6 +325,12 @@ func Setup(
 		}),
 	).Methods(http.MethodGet, http.MethodOptions)
 
+	zendriteAdminRouter.Handle("/admin/repairState/{roomID}/{eventID}",
+		httputil.MakeAdminAPI("admin_repair_state", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			return AdminRepairState(req, rsAPI)
+		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
 	zendriteAdminRouter.Handle("/admin/fetchEvent/{serverName}/{roomID}/{eventID}",
 		httputil.MakeAdminAPI("admin_fetch_event", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
 			return AdminFetchEvent(req, device, rsAPI)
