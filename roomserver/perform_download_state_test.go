@@ -8,7 +8,9 @@ package roomserver_test
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	natsgo "github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
@@ -24,7 +27,9 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/roomserver/internal"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/syncapi"
@@ -202,6 +207,134 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		damageSync()
 		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
 		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
+	})
+}
+
+// failingJetStream refuses every message.
+type failingJetStream struct{ natsgo.JetStreamContext }
+
+func (failingJetStream) PublishMsg(*natsgo.Msg, ...natsgo.PubOpt) (*natsgo.PubAck, error) {
+	return nil, errors.New("unavailable")
+}
+
+// A repair changes nothing if it can't be published, doesn't make the latest
+// event part of the state before itself, and reaches the sync API even if that
+// doesn't have the latest event.
+func TestDownloadStateLatestEvent(t *testing.T) {
+	public, ok := test.PrivateKeyA.Public().(ed25519.PublicKey)
+	require.True(t, ok)
+	alice := test.NewUser(t, test.WithSigningServer(remoteServer, "ed25519:remote", test.PrivateKeyA))
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	start := time.Now()
+	state := func(sec int, evType string, content map[string]any) *types.HeaderedEvent {
+		return room.CreateAndInsert(t, alice, evType, content, test.WithStateKey(""), test.WithTimestamp(start.Add(time.Duration(sec)*time.Second)))
+	}
+	acl := func(denied string) map[string]any {
+		return map[string]any{"allow": []string{"*"}, "deny": []string{denied}}
+	}
+	oldACL := state(1, "m.room.server_acl", acl("old.example"))
+	newACL := state(2, "m.room.server_acl", acl("new.example"))
+	oldTopic := state(3, "m.room.topic", map[string]any{"topic": "old"})
+	remote := &remoteStateFedAPI{}
+	for _, ev := range room.CurrentState() {
+		remote.state.StateEvents = append(remote.state.StateEvents, ev.JSON())
+	}
+	newTopic := state(4, "m.room.topic", map[string]any{"topic": "new"})
+	events := slices.Clone(room.Events())
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		cfg, processCtx, closeDB := testrig.CreateConfig(t, dbType)
+		defer closeDB()
+		cm := sqlutil.NewConnectionManager(processCtx, cfg.Global.DatabaseOptions)
+		nats := &jetstream.NATSInstance{}
+		caches := caching.NewRistrettoCache(8*1024*1024, time.Hour, caching.DisableMetrics)
+		db, err := storage.Open(processCtx.Context(), cm, &cfg.RoomServer.Database, caches)
+		require.NoError(t, err)
+		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, nats, caches, caching.DisableMetrics)
+		rsAPI.SetFederationAPI(remote, &gomatrixserverlib.KeyRing{KeyDatabase: remoteKeys{public: public}})
+		syncapi.AddPublicRoutes(processCtx, httputil.NewRouters(), cfg, cm, nats, nil, rsAPI, caches, caching.DisableMetrics, nil, nil)
+		syncDB, err := syncstorage.NewSyncServerDatasource(processCtx.Context(), cm, &cfg.SyncAPI.Database)
+		require.NoError(t, err)
+		ctx := context.Background()
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, events, "test", "test", "test", nil, false))
+
+		current := func(evType string) string {
+			ev, gerr := db.GetStateEvent(ctx, room.ID, evType, "")
+			require.NoError(t, gerr)
+			require.NotNil(t, ev)
+			return ev.EventID()
+		}
+		denied := func(server spec.ServerName) bool {
+			var res api.QueryServerBannedFromRoomResponse
+			require.NoError(t, rsAPI.QueryServerBannedFromRoom(ctx, &api.QueryServerBannedFromRoomRequest{RoomID: room.ID, ServerName: server}, &res))
+			return res.Banned
+		}
+		syncHasTopic := func(want string) func() bool {
+			return func() bool {
+				ids, serr := syncDB.CurrentStateEventIDs(ctx, room.ID)
+				return serr == nil && slices.Contains(ids, want)
+			}
+		}
+		require.Eventually(t, syncHasTopic(newTopic.EventID()), 10*time.Second, 10*time.Millisecond)
+
+		// This also makes the latest event part of the state before itself, as
+		// repairs used to do.
+		damage(ctx, t, db, room, map[string]string{newACL.EventID(): oldACL.EventID()})
+		internalAPI, ok := rsAPI.(*internal.RoomserverInternalAPI)
+		require.True(t, ok)
+		producer := internalAPI.Inputer.OutputProducer
+		js := producer.JetStream
+		producer.ACLs.OnServerACLUpdate(tables.StrippedEvent{RoomID: room.ID, ContentValue: string(oldACL.Content())})
+
+		producer.JetStream = failingJetStream{}
+		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
+		require.True(t, denied("old.example"))
+		require.False(t, denied("new.example"))
+		producer.JetStream = js
+
+		// The first repair takes the old topic from the remote server, the
+		// second one from the first.
+		for range 2 {
+			require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+			require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
+			require.True(t, denied("new.example"))
+			require.False(t, denied("old.example"))
+			require.Equal(t, newTopic.EventID(), current("m.room.topic"))
+			var before api.QueryStateAndAuthChainResponse
+			require.NoError(t, rsAPI.QueryStateAndAuthChain(ctx, &api.QueryStateAndAuthChainRequest{
+				RoomID: room.ID, BeforeEventID: newTopic.EventID(),
+			}, &before))
+			var beforeIDs []string
+			for _, ev := range before.StateEvents {
+				beforeIDs = append(beforeIDs, ev.EventID())
+			}
+			require.Contains(t, beforeIDs, oldTopic.EventID())
+			require.NotContains(t, beforeIDs, newTopic.EventID())
+			require.Contains(t, beforeIDs, newACL.EventID())
+		}
+
+		// The sync API doesn't store a redaction whose target hasn't arrived.
+		redaction := room.CreateEvent(t, alice, spec.MRoomRedaction, map[string]any{"redacts": "$unknown"}, test.WithRedacts("$unknown"))
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{redaction}, "test", "test", "test", nil, false))
+		require.Equal(t, newTopic.EventID(), current("m.room.topic"), "the next event must build on the repaired state")
+		require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
+		var damaged []*types.HeaderedEvent
+		for _, ev := range events {
+			if ev.StateKey() != nil && ev.EventID() != newTopic.EventID() && ev.EventID() != oldACL.EventID() {
+				ev.StateKeyResolved = ev.StateKey()
+				damaged = append(damaged, ev)
+			}
+		}
+		require.NoError(t, syncDB.RepairRoomState(ctx, room.ID, newTopic.EventID(), damaged))
+		require.True(t, syncHasTopic(oldTopic.EventID())())
+		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		require.Eventually(t, syncHasTopic(newTopic.EventID()), 10*time.Second, 10*time.Millisecond)
+		snapshot, err := syncDB.NewDatabaseSnapshot(ctx)
+		require.NoError(t, err)
+		defer snapshot.Rollback() //nolint:errcheck
+		_, err = snapshot.EventPositionInTopology(ctx, redaction.EventID())
+		require.ErrorIs(t, err, sql.ErrNoRows)
 	})
 }
 

@@ -3,6 +3,7 @@ package routing
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,8 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
+	"codefloe.com/pat-s/zendrite/mediaapi/storage"
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
 	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/setup/config"
+	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
 func Test_dispositionFor(t *testing.T) {
@@ -179,4 +183,50 @@ func Test_Multipart(t *testing.T) {
 	gotResponse, err := io.ReadAll(part.reader)
 	assert.NoError(t, err)
 	assert.Equal(t, responseBody, string(gotResponse))
+}
+
+type lockedTokenAPI struct{}
+
+func (lockedTokenAPI) QueryAccessToken(_ context.Context, _ *userapi.QueryAccessTokenRequest, res *userapi.QueryAccessTokenResponse) error {
+	res.Device = &userapi.Device{UserID: "@locked:test", ID: "DEVICE", Locked: true}
+	return nil
+}
+
+type failingMediaDatabase struct{ storage.Database }
+
+func (failingMediaDatabase) GetMediaMetadata(context.Context, types.MediaID, spec.ServerName) (*types.MediaMetadata, error) {
+	return nil, errors.New("unavailable")
+}
+
+// A failed download must not be cached for users the room fallback could serve,
+// and a locked account must not reach the fallback through the legacy route.
+func TestFailedMediaFallback(t *testing.T) {
+	for name, tc := range map[string]struct {
+		userAPI     userapi.MediaUserAPI
+		wantLookups int
+	}{
+		"locked":        {lockedTokenAPI{}, 0},
+		"no references": {callGuestTokenAPI{}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookups := 0
+			roomserver := mediaReferenceRoomserver{query: func(context.Context, *rsAPI.QueryMediaReferencesRequest, *rsAPI.QueryMediaReferencesResponse) error {
+				lookups++
+				return nil
+			}}
+			cfg := &config.MediaAPI{Matrix: &config.Global{}}
+			cfg.Matrix.ServerName = "local"
+			req := httptest.NewRequest(http.MethodGet, "/_matrix/media/v3/download/remote/media", nil)
+			req.Header.Set("Authorization", "Bearer token")
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Cache-Control", "public,max-age=86400,s-maxage=86400")
+			Download(
+				rec, req, "remote", "media", cfg, failingMediaDatabase{}, nil, fclient.NewClient(), nil,
+				nil, nil, nil, false, "", false, roomserver, mediaReferenceFederation{}, tc.userAPI,
+			)
+			require.Equal(t, http.StatusNotFound, rec.Code)
+			require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+			require.Equal(t, tc.wantLookups, lookups)
+		})
+	}
 }

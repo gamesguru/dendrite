@@ -918,6 +918,17 @@ func (d *Database) RepairRoomState(
 ) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		depth, pos, err := d.Topology.SelectPositionInTopology(ctx, txn, latestEventID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// A redaction is not stored until its target arrives, so date the
+			// change by the newest event there is.
+			var eventIDs []string
+			var newest types.TopologyToken
+			eventIDs, newest, _, err = d.Topology.SelectEventIDsInRange(ctx, txn, roomID, -1, math.MaxInt64, math.MaxInt64, 1, false)
+			if err == nil && len(eventIDs) == 0 {
+				err = sql.ErrNoRows
+			}
+			depth, pos = newest.Depth, newest.PDUPosition
+		}
 		if err != nil {
 			return fmt.Errorf("d.Topology.SelectPositionInTopology: %w", err)
 		}

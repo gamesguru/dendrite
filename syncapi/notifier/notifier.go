@@ -485,6 +485,27 @@ func (n *Notifier) LoadRooms(ctx context.Context, db storage.Database, roomIDs [
 	return nil
 }
 
+// ReloadJoinedUsers replaces the joined users of a room with those in the
+// database. Unlike LoadRooms it also drops users who are no longer joined.
+func (n *Notifier) ReloadJoinedUsers(ctx context.Context, db storage.Database, roomID string) error {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+
+	snapshot, err := db.NewDatabaseSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snapshot.Rollback() //nolint:errcheck
+
+	roomToUsers, err := snapshot.AllJoinedUsersInRoom(ctx, []string{roomID})
+	if err != nil {
+		return err
+	}
+	delete(n.roomIDToJoinedUsers, roomID)
+	n.setUsersJoinedToRooms(roomToUsers)
+	return nil
+}
+
 // CurrentPosition returns the current sync position.
 func (n *Notifier) CurrentPosition() types.StreamingToken {
 	n.lock.RLock()

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
@@ -41,8 +42,12 @@ type repairedStateRoomserverAPI struct {
 	err   error
 }
 
-func (f *repairedStateRoomserverAPI) QueryLatestEventsAndState(_ context.Context, _ *api.QueryLatestEventsAndStateRequest, res *api.QueryLatestEventsAndStateResponse) error {
-	res.RoomExists, res.StateEvents = true, f.state
+func (f *repairedStateRoomserverAPI) QueryEventsByID(_ context.Context, req *api.QueryEventsByIDRequest, res *api.QueryEventsByIDResponse) error {
+	for _, ev := range f.state {
+		if slices.Contains(req.EventIDs, ev.EventID()) {
+			res.Events = append(res.Events, ev)
+		}
+	}
 	return f.err
 }
 
@@ -50,30 +55,43 @@ func (f *repairedStateRoomserverAPI) QueryUserIDForSender(_ context.Context, _ s
 	return spec.NewUserID(string(senderID), true)
 }
 
-// A repaired state replaces the joined hosts with those of the roomserver's
-// current state, and is retried if that state can't be read.
-func TestRepairedStateReloadsJoinedHosts(t *testing.T) {
+// A repaired state replaces the joined hosts with those of the state in the
+// message, even if the roomserver is already ahead of it, and is retried if that
+// state can't be read.
+func TestRepairedStateReplacesJoinedHosts(t *testing.T) {
 	user := test.NewUser(t)
 	room := test.NewRoom(t, user)
+	var stateIDs []string
+	for _, ev := range room.CurrentState() {
+		stateIDs = append(stateIDs, ev.EventID())
+	}
+	later := test.NewUser(t, test.WithSigningServer("later.example", "ed25519:later", test.PrivateKeyB))
+	room.CreateAndInsert(t, later, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(later.ID))
 	rsAPI := &repairedStateRoomserverAPI{state: room.CurrentState(), err: errors.New("unavailable")}
 	db := &recordingRepairStore{}
 	consumer := &OutputRoomEventConsumer{ctx: t.Context(), rsAPI: rsAPI, db: db}
 
-	data, err := json.Marshal(api.OutputEvent{
-		Type:          api.OutputTypeRepairedState,
-		RepairedState: &api.OutputRepairedState{RoomID: room.ID},
-	})
-	require.NoError(t, err)
-	msg := &nats.Msg{Data: data, Header: nats.Header{}}
-	msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
+	deliver := func(stateEventIDs []string) bool {
+		data, err := json.Marshal(api.OutputEvent{
+			Type:          api.OutputTypeRepairedState,
+			RepairedState: &api.OutputRepairedState{RoomID: room.ID, StateEventIDs: stateEventIDs},
+		})
+		require.NoError(t, err)
+		msg := &nats.Msg{Data: data, Header: nats.Header{}}
+		msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
+		return consumer.onMessage(t.Context(), []*nats.Msg{msg})
+	}
 
-	require.False(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
-	require.Empty(t, db.hosts)
-
+	require.False(t, deliver(stateIDs))
 	rsAPI.err = nil
-	require.True(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
-	require.Len(t, db.hosts, 1)
+	require.False(t, deliver(append([]string{"$missing"}, stateIDs...)))
+	require.True(t, deliver(nil), "a message without state must be dropped")
+	require.False(t, db.purged)
+
+	require.True(t, deliver(stateIDs))
 	require.True(t, db.purged)
+	require.Len(t, db.hosts, 1)
+	require.NotEqual(t, spec.ServerName("later.example"), db.hosts[0].ServerName)
 }
 
 func TestCombineNoOp(t *testing.T) {

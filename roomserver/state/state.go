@@ -1021,7 +1021,11 @@ func (v *StateResolution) ResolveStateEntries(
 		combined = append(combined, set...)
 	}
 	resolved, _, _, err := v.resolveCombinedState(ctx, roomVersion, combined)
-	return resolved, err
+	if err != nil {
+		return nil, err
+	}
+	// Resolving conflicts can return the entries without conflicts twice.
+	return resolved[:util.SortAndUnique(stateEntrySorter(resolved))], nil
 }
 
 func (v *StateResolution) resolveCombinedState(

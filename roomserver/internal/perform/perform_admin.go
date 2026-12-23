@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -268,8 +269,8 @@ func (r *Admin) AutoPurgeRoom(ctx context.Context, roomID, reason string) {
 
 // PerformAdminDownloadState repairs a room's current state with the state
 // serverName has at the room's latest events. State resolution picks the winner
-// for every key the two servers disagree on. The other components are always told
-// to reload the state, so repeating a download also repairs their copies.
+// for every key the two servers disagree on. The other components are always sent
+// the resulting state, so repeating a download also repairs their copies.
 func (r *Admin) PerformAdminDownloadState(
 	ctx context.Context,
 	roomID, userID string, serverName spec.ServerName,
@@ -318,52 +319,30 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("failed to store %d auth/state events needed to rebuild room state: %w", len(outlierReq.InputRoomEvents), outlierRes.Err())
 	}
 
-	latestEventID, err := r.installRepairedState(ctx, roomID, roomInfo, remoteStates)
-	if err != nil {
-		return err
-	}
-
-	// Consumers read the repaired state back from the roomserver, so this must
-	// only be sent once the repair is committed.
-	if err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{{
-		Type:          api.OutputTypeRepairedState,
-		RepairedState: &api.OutputRepairedState{RoomID: roomID, LatestEventID: latestEventID},
-	}}); err != nil {
-		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
-	}
-	if r.Inputer.ACLs != nil {
-		aclEvent, aclErr := r.DB.GetStateEvent(ctx, roomID, acls.MRoomServerACL, "")
-		if aclErr != nil {
-			return fmt.Errorf("r.DB.GetStateEvent: %w", aclErr)
-		}
-		if aclEvent != nil {
-			r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
-				RoomID:       roomID,
-				EventType:    acls.MRoomServerACL,
-				ContentValue: string(aclEvent.Content()),
-			})
-		}
-	}
-	return nil
+	return r.installRepairedState(ctx, roomID, roomInfo, remoteStates)
 }
 
 // installRepairedState resolves the room's current state with the remote states
-// and makes the result the state of the room and of its latest events. It
-// returns the ID of the newest latest event.
+// and makes the result the state of the room and of its latest events. It is
+// published while the room is locked, as new events are, to keep the output in
+// the order of the state changes. That happens before the first change, so that
+// nothing has changed if it fails: SQLite can't roll back.
 func (r *Admin) installRepairedState(
 	ctx context.Context,
 	roomID string,
 	roomInfo *types.RoomInfo,
-	remoteStates [][]string,
-) (latestEventID string, err error) {
+	remoteStates []remoteState,
+) (err error) {
 	var stateSets [][]types.StateEntry
-	for _, remoteState := range remoteStates {
-		if len(remoteState) == 0 {
+	replacedByLatest := make(map[string]string, len(remoteStates))
+	for _, remote := range remoteStates {
+		replacedByLatest[remote.latestEventID] = remote.replacedEventID
+		if len(remote.eventIDs) == 0 {
 			continue
 		}
-		remoteEntries, entriesErr := r.DB.StateEntriesForEventIDs(ctx, remoteState, true)
+		remoteEntries, entriesErr := r.DB.StateEntriesForEventIDs(ctx, remote.eventIDs, true)
 		if entriesErr != nil {
-			return "", fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", entriesErr)
+			return fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", entriesErr)
 		}
 		stateSets = append(stateSets, remoteEntries)
 	}
@@ -373,7 +352,7 @@ func (r *Admin) installRepairedState(
 	// that changed in the meantime must not be undone.
 	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
 	if err != nil {
-		return "", fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+		return fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
 	}
 	var succeeded bool
 	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
@@ -381,39 +360,175 @@ func (r *Admin) installRepairedState(
 	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
 	oldStateEntries, err := roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
 	if err != nil {
-		return "", fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
+		return fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
 	}
 	newStateEntries, err := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, append(stateSets, oldStateEntries)...)
 	if err != nil {
-		return "", fmt.Errorf("roomState.ResolveStateEntries: %w", err)
+		return fmt.Errorf("roomState.ResolveStateEntries: %w", err)
 	}
 	removed, added := diffStateEntries(oldStateEntries, newStateEntries)
 
 	stateSnapshotNID, err := updater.AddState(ctx, roomInfo.RoomNID, newStateEntries)
 	if err != nil {
-		return "", fmt.Errorf("updater.AddState: %w", err)
+		return fmt.Errorf("updater.AddState: %w", err)
 	}
 
 	var newest types.EventNID
-	for _, latest := range updater.LatestEvents() {
+	var latestEventID string
+	latestEvents := updater.LatestEvents()
+	beforeNIDs := make([]types.StateSnapshotNID, len(latestEvents))
+	for i, latest := range latestEvents {
 		if latest.EventNID > newest {
 			newest, latestEventID = latest.EventNID, latest.EventID
 		}
-		if err = updater.SetState(ctx, latest.EventNID, stateSnapshotNID); err != nil {
-			return "", fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
+		beforeNIDs[i] = stateSnapshotNID
+		if latest.IsStateEvent() {
+			beforeEntries, beforeErr := r.repairedStateBefore(ctx, &roomState, newStateEntries, latest, replacedByLatest[latest.EventID])
+			if beforeErr != nil {
+				return beforeErr
+			}
+			if beforeNIDs[i], err = updater.AddState(ctx, roomInfo.RoomNID, beforeEntries); err != nil {
+				return fmt.Errorf("updater.AddState(%d): %w", latest.EventNID, err)
+			}
 		}
 	}
-
-	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
-		return "", fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
+	aclEvent, err := r.repairedACL(ctx, roomInfo, updater, newStateEntries)
+	if err != nil {
+		return err
 	}
 
+	if err = r.publishRepairedState(ctx, roomID, updater, latestEventID, newStateEntries); err != nil {
+		return err
+	}
+
+	for i, latest := range latestEvents {
+		if err = updater.SetState(ctx, latest.EventNID, beforeNIDs[i]); err != nil {
+			return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
+		}
+	}
+	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
+		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
+	}
 	if err = r.repairMemberships(ctx, roomID, roomInfo, updater, removed, added); err != nil {
-		return "", err
+		return err
+	}
+
+	// The room is still locked, as it is when the ACLs of new events are applied,
+	// so neither can undo a newer one.
+	if aclEvent != nil && r.Inputer.ACLs != nil {
+		r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
+			RoomID:       roomID,
+			EventType:    acls.MRoomServerACL,
+			ContentValue: string(aclEvent.Content()),
+		})
 	}
 
 	succeeded = true
-	return latestEventID, nil
+	return nil
+}
+
+// repairedStateBefore returns the state to store as the state before a latest
+// event that is a state event. This is the repaired state, but with the event
+// that the latest event replaced in place of the latest event itself. The remote
+// server's replacedEventID is only used if our own state before the latest event
+// is wrong because it contains that event.
+func (r *Admin) repairedStateBefore(
+	ctx context.Context,
+	roomState *state.StateResolution,
+	repaired []types.StateEntry,
+	latest types.StateAtEventAndReference,
+	replacedEventID string,
+) ([]types.StateEntry, error) {
+	if !slices.Contains(repaired, latest.StateEntry) || latest.BeforeStateSnapshotNID == 0 {
+		return repaired, nil
+	}
+	before := slices.DeleteFunc(slices.Clone(repaired), func(entry types.StateEntry) bool {
+		return entry.StateKeyTuple == latest.StateKeyTuple
+	})
+	oldBefore, err := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
+	if err != nil {
+		return nil, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
+	}
+	if !slices.Contains(oldBefore, latest.StateEntry) {
+		for _, entry := range oldBefore {
+			if entry.StateKeyTuple == latest.StateKeyTuple {
+				before = append(before, entry)
+			}
+		}
+		return before, nil
+	}
+	if replacedEventID != "" && replacedEventID != latest.EventID {
+		replaced, err := r.DB.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
+		if err != nil {
+			return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
+		}
+		before = append(before, replaced...)
+	}
+	return before, nil
+}
+
+// publishRepairedState sends the repaired state to the other components.
+func (r *Admin) publishRepairedState(
+	ctx context.Context,
+	roomID string,
+	updater *shared.RoomUpdater,
+	latestEventID string,
+	stateEntries []types.StateEntry,
+) error {
+	eventNIDs := make([]types.EventNID, len(stateEntries))
+	for i := range stateEntries {
+		eventNIDs[i] = stateEntries[i].EventNID
+	}
+	eventIDsByNID, err := updater.EventIDs(ctx, eventNIDs)
+	if err != nil {
+		return fmt.Errorf("updater.EventIDs: %w", err)
+	}
+	stateEventIDs := make([]string, 0, len(eventNIDs))
+	for _, eventNID := range eventNIDs {
+		eventID, ok := eventIDsByNID[eventNID]
+		if !ok {
+			return fmt.Errorf("missing event ID for event NID %d", eventNID)
+		}
+		stateEventIDs = append(stateEventIDs, eventID)
+	}
+
+	if err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{{
+		Type: api.OutputTypeRepairedState,
+		RepairedState: &api.OutputRepairedState{
+			RoomID: roomID, LatestEventID: latestEventID, StateEventIDs: stateEventIDs,
+		},
+	}}); err != nil {
+		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
+	}
+	return nil
+}
+
+// repairedACL returns the server ACL event among stateEntries, or nil.
+func (r *Admin) repairedACL(
+	ctx context.Context, roomInfo *types.RoomInfo, updater *shared.RoomUpdater, stateEntries []types.StateEntry,
+) (gomatrixserverlib.PDU, error) {
+	typeNIDs, err := updater.EventTypeNIDs(ctx, []string{acls.MRoomServerACL})
+	if err != nil {
+		return nil, fmt.Errorf("updater.EventTypeNIDs: %w", err)
+	}
+	typeNID, ok := typeNIDs[acls.MRoomServerACL]
+	if !ok {
+		return nil, nil
+	}
+	for _, entry := range stateEntries {
+		if entry.EventTypeNID != typeNID || entry.EventStateKeyNID != types.EmptyStateKeyNID {
+			continue
+		}
+		events, err := updater.Events(ctx, roomInfo.RoomVersion, []types.EventNID{entry.EventNID})
+		if err != nil {
+			return nil, fmt.Errorf("updater.Events: %w", err)
+		}
+		if len(events) != 1 {
+			return nil, fmt.Errorf("missing server ACL event for event NID %d", entry.EventNID)
+		}
+		return events[0].PDU, nil
+	}
+	return nil, nil
 }
 
 func (r *Admin) repairMemberships(
@@ -593,9 +708,17 @@ func membershipStateForEvent(event types.Event) (tables.MembershipState, error) 
 	}
 }
 
+// remoteState is another server's state after one of our latest events.
+type remoteState struct {
+	latestEventID string
+	eventIDs      []string
+	// replacedEventID is the state event that latestEventID replaced, if any.
+	replacedEventID string
+}
+
 // fetchRemoteStates fetches the room's state from serverName at each of the
 // given forward extremities and verifies signatures. It returns the events to
-// store, and the event IDs of the state after each extremity.
+// store, and the state after each extremity.
 //
 // GET /state returns the state *before* the queried event. An extremity which is
 // itself a state event is therefore added to the remote's state. Otherwise the
@@ -607,7 +730,7 @@ func (r *Admin) fetchRemoteStates(
 	roomInfo *types.RoomInfo,
 	fwdExtremities []string,
 	localStateEvents []*types.HeaderedEvent,
-) (authEvents, stateEvents []*types.HeaderedEvent, remoteStates [][]string, err error) {
+) (authEvents, stateEvents []*types.HeaderedEvent, remoteStates []remoteState, err error) {
 	authEventMap := map[string]gomatrixserverlib.PDU{}
 	stateEventMap := map[string]gomatrixserverlib.PDU{}
 	localState := make(map[string]gomatrixserverlib.PDU, len(localStateEvents))
@@ -657,14 +780,18 @@ func (r *Admin) fetchRemoteStates(
 			stateEventMap[stateEvent.EventID()] = stateEvent
 			stateIDs[stateKeyOf(stateEvent)] = stateEvent.EventID()
 		}
+		var replacedEventID string
 		if latest, ok := localState[fwdExtremity]; ok {
+			replacedEventID = stateIDs[stateKeyOf(latest)]
 			stateIDs[stateKeyOf(latest)] = fwdExtremity
 		}
 		ids := make([]string, 0, len(stateIDs))
 		for _, id := range stateIDs {
 			ids = append(ids, id)
 		}
-		remoteStates = append(remoteStates, ids)
+		remoteStates = append(remoteStates, remoteState{
+			latestEventID: fwdExtremity, eventIDs: ids, replacedEventID: replacedEventID,
+		})
 	}
 
 	authEvents = make([]*types.HeaderedEvent, 0, len(authEventMap))

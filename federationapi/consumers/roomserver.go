@@ -148,7 +148,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	switch output.Type {
 	case api.OutputTypeRepairedState:
 		// The joined hosts follow from the membership events in the state.
-		if err := s.reloadJoinedHosts(output.RepairedState.RoomID); err != nil {
+		if err := s.replaceJoinedHosts(*output.RepairedState); err != nil {
 			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
 			return false
 		}
@@ -268,26 +268,36 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
 }
 
-// reloadJoinedHosts replaces a room's joined hosts with those in the
-// roomserver's current state.
-func (s *OutputRoomEventConsumer) reloadJoinedHosts(roomID string) error {
-	res := &api.QueryLatestEventsAndStateResponse{}
-	if err := s.rsAPI.QueryLatestEventsAndState(s.ctx, &api.QueryLatestEventsAndStateRequest{RoomID: roomID}, res); err != nil {
-		return fmt.Errorf("s.rsAPI.QueryLatestEventsAndState: %w", err)
+// replaceJoinedHosts replaces a room's joined hosts with those in its repaired
+// state. That is the state which the next room event's changes are relative to,
+// unlike the roomserver's current state, which can already include later joins.
+func (s *OutputRoomEventConsumer) replaceJoinedHosts(msg api.OutputRepairedState) error {
+	if len(msg.StateEventIDs) == 0 {
+		// Sent by a build which didn't include the state. No room has none, and
+		// replacing the hosts would stop events from being sent to them.
+		log.WithField("room_id", msg.RoomID).Warn("Ignoring a state repair without state; repeat the repair")
+		return nil
 	}
-	if !res.RoomExists || len(res.StateEvents) == 0 {
+	res := &api.QueryEventsByIDResponse{}
+	if err := s.rsAPI.QueryEventsByID(s.ctx, &api.QueryEventsByIDRequest{RoomID: msg.RoomID, EventIDs: msg.StateEventIDs}, res); err != nil {
+		return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
+	}
+	if len(res.Events) == 0 {
 		// The room was purged since.
 		return nil
 	}
-	events := make([]gomatrixserverlib.PDU, len(res.StateEvents))
+	if len(res.Events) != len(msg.StateEventIDs) {
+		return fmt.Errorf("got %d of %d state events", len(res.Events), len(msg.StateEventIDs))
+	}
+	events := make([]gomatrixserverlib.PDU, len(res.Events))
 	for i := range events {
-		events[i] = res.StateEvents[i].PDU
+		events[i] = res.Events[i].PDU
 	}
 	joined, err := JoinedHostsFromEvents(s.ctx, events, s.rsAPI)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.UpdateRoom(s.ctx, roomID, joined, nil, true)
+	_, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, nil, true)
 	return err
 }
 

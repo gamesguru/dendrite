@@ -220,6 +220,9 @@ func Download(
 		if dReq.tryRoomMediaFallback(req, w, cfg, client, roomserverAPI, federationAPI, userAPI) {
 			return
 		}
+		// Whether the fallback can help depends on who asks, so this failure must
+		// not be cached for others.
+		w.Header().Set("Cache-Control", "no-store")
 		// If the file is not found, don't send the details to the client, be more generic.
 		if errors.Is(err, filestore.ErrNotFound) {
 			dReq.Logger.WithError(err).Error("failed to open file")
@@ -277,9 +280,10 @@ func (r *downloadRequest) tryRoomMediaFallback(
 	}
 
 	// Fallback is only authorized for a user who can see a room containing
-	// the reference; an unauthenticated request has no such user.
+	// the reference; an unauthenticated request has no such user. The legacy
+	// route doesn't check for locked accounts, which have no access to rooms.
 	device, jsonErr := auth.VerifyUserFromRequest(req, userAPI)
-	if jsonErr != nil || device == nil {
+	if jsonErr != nil || device == nil || device.Locked {
 		return false
 	}
 
