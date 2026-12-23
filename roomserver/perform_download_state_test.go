@@ -352,6 +352,27 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 		defer snapshot.Rollback() //nolint:errcheck
 		_, err = snapshot.EventPositionInTopology(ctx, redaction.EventID())
 		require.ErrorIs(t, err, sql.ErrNoRows)
+
+		// A repair that leaves the room without an ACL must drop the cached one.
+		noACLRemote := &remoteStateFedAPI{}
+		for _, ev := range room.CurrentState() {
+			if ev.Type() == "m.room.server_acl" {
+				continue
+			}
+			noACLRemote.state.StateEvents = append(noACLRemote.state.StateEvents, ev.JSON())
+		}
+		rsAPI.SetFederationAPI(noACLRemote, &gomatrixserverlib.KeyRing{KeyDatabase: remoteKeys{public: public}})
+		damage(ctx, t, db, room, map[string]string{newACL.EventID(): ""})
+		noACL := func() bool {
+			ev, gerr := db.GetStateEvent(ctx, room.ID, "m.room.server_acl", "")
+			require.NoError(t, gerr)
+			return ev == nil
+		}
+		require.True(t, noACL())
+		require.True(t, newServerBanned())
+		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		require.True(t, noACL())
+		require.False(t, newServerBanned(), "a repair leaving no ACL must drop the cached one")
 	})
 }
 

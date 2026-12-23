@@ -347,6 +347,7 @@ func (r *Admin) refreshServerACL(ctx context.Context, roomID string, roomInfo *t
 	}
 	typeNID, ok := typeNIDs[acls.MRoomServerACL]
 	if !ok {
+		r.Inputer.ACLs.OnServerACLRemove(roomID)
 		succeeded = true
 		return nil
 	}
@@ -355,6 +356,7 @@ func (r *Admin) refreshServerACL(ctx context.Context, roomID string, roomInfo *t
 	if err != nil {
 		return fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
 	}
+	found := false
 	for _, entry := range entries {
 		if entry.EventTypeNID != typeNID || entry.EventStateKeyNID != types.EmptyStateKeyNID {
 			continue
@@ -371,7 +373,11 @@ func (r *Admin) refreshServerACL(ctx context.Context, roomID string, roomInfo *t
 			EventType:    acls.MRoomServerACL,
 			ContentValue: string(events[0].Content()),
 		})
+		found = true
 		break
+	}
+	if !found {
+		r.Inputer.ACLs.OnServerACLRemove(roomID)
 	}
 	succeeded = true
 	return nil

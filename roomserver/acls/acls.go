@@ -164,6 +164,14 @@ func (s *ServerACLs) OnServerACLUpdate(strippedEvent tables.StrippedEvent) {
 	s.acls[strippedEvent.RoomID] = acls
 }
 
+// OnServerACLRemove clears a room's ACL from the cache when its current state
+// no longer contains an m.room.server_acl event.
+func (s *ServerACLs) OnServerACLRemove(roomID string) {
+	s.aclsMutex.Lock()
+	defer s.aclsMutex.Unlock()
+	delete(s.acls, roomID)
+}
+
 func (s *ServerACLs) IsServerBannedFromRoom(serverName spec.ServerName, roomID string) bool {
 	s.aclsMutex.RLock()
 	// First of all check if we have an ACL for this room. If we don't then
