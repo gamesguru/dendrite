@@ -292,6 +292,7 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 
 		producer.JetStream = failingJetStream{}
 		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		// A failed publish must leave the repair unapplied on both databases.
 		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
 		producer.JetStream = js
 

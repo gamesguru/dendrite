@@ -321,10 +321,11 @@ func (r *Admin) PerformAdminDownloadState(
 }
 
 // installRepairedState resolves the room's current state with the remote states
-// and makes the result the state of the room and of its latest events. It is
-// published while the room is locked, as new events are, to keep the output in
-// the order of the state changes. That happens before the first change, so that
-// nothing has changed if it fails: SQLite can't roll back.
+// and makes the result the state of the room and of its latest events, as a new
+// event would, while the room is locked. The repair's writes and its publish run
+// in one updater transaction on both PostgreSQL and SQLite, so a failed publish
+// rolls the state back on both. Consumers that accepted a notice before a later
+// commit failure can still be ahead until the repair is repeated.
 func (r *Admin) installRepairedState(
 	ctx context.Context,
 	roomID string,
@@ -392,27 +393,27 @@ func (r *Admin) installRepairedState(
 			}
 		}
 	}
-	if err = r.publishRepairedState(ctx, roomID, updater, latestEventID, newStateEntries); err != nil {
+	err = updater.Atomically(func() error {
+		_, err := r.Inputer.ApplyStateChange(ctx, updater, roomID, removed, added,
+			func() error {
+				for i, latest := range latestEvents {
+					if err := updater.SetState(ctx, latest.EventNID, beforeNIDs[i]); err != nil {
+						return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
+					}
+				}
+				if err := updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
+					return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
+				}
+				return nil
+			},
+			func() (*api.OutputEvent, error) {
+				return repairedStateOutput(ctx, roomID, updater, latestEventID, newStateEntries)
+			},
+		)
 		return err
-	}
-
-	for i, latest := range latestEvents {
-		if err = updater.SetState(ctx, latest.EventNID, beforeNIDs[i]); err != nil {
-			return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
-		}
-	}
-	// The current state goes last: if anything before it fails, repeating the
-	// repair finds the same differences again, even where nothing was rolled back.
-	// Memberships change as they do when an event changes the state.
-	updates, _, err := r.Inputer.UpdateMemberships(ctx, updater, removed, added)
+	})
 	if err != nil {
-		return fmt.Errorf("r.Inputer.UpdateMemberships: %w", err)
-	}
-	if err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, updates); err != nil {
-		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
-	}
-	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
-		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
+		return err
 	}
 
 	succeeded = true
@@ -459,40 +460,37 @@ func (r *Admin) repairedStateBefore(
 	return before, nil
 }
 
-// publishRepairedState sends the repaired state to the other components.
-func (r *Admin) publishRepairedState(
+// repairedStateOutput tells the other components about the repaired state.
+func repairedStateOutput(
 	ctx context.Context,
 	roomID string,
 	updater *shared.RoomUpdater,
 	latestEventID string,
 	stateEntries []types.StateEntry,
-) error {
+) (*api.OutputEvent, error) {
 	eventNIDs := make([]types.EventNID, len(stateEntries))
 	for i := range stateEntries {
 		eventNIDs[i] = stateEntries[i].EventNID
 	}
 	eventIDsByNID, err := updater.EventIDs(ctx, eventNIDs)
 	if err != nil {
-		return fmt.Errorf("updater.EventIDs: %w", err)
+		return nil, fmt.Errorf("updater.EventIDs: %w", err)
 	}
 	stateEventIDs := make([]string, 0, len(eventNIDs))
 	for _, eventNID := range eventNIDs {
 		eventID, ok := eventIDsByNID[eventNID]
 		if !ok {
-			return fmt.Errorf("missing event ID for event NID %d", eventNID)
+			return nil, fmt.Errorf("missing event ID for event NID %d", eventNID)
 		}
 		stateEventIDs = append(stateEventIDs, eventID)
 	}
 
-	if err = r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{{
+	return &api.OutputEvent{
 		Type: api.OutputTypeRepairedState,
 		RepairedState: &api.OutputRepairedState{
 			RoomID: roomID, LatestEventID: latestEventID, StateEventIDs: stateEventIDs,
 		},
-	}}); err != nil {
-		return fmt.Errorf("r.Inputer.OutputProducer.ProduceRoomEvents: %w", err)
-	}
-	return nil
+	}, nil
 }
 
 // remoteState is another server's state after one of our latest events.

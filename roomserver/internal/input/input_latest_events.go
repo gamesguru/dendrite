@@ -161,34 +161,14 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 
 	// Now that we know what the latest events are, it's time to get the
 	// latest state.
-	var updates []api.OutputEvent
 	if extremitiesChanged || u.rewritesState {
 		if err = u.latestState(); err != nil {
 			return fmt.Errorf("u.latestState: %w", err)
 		}
 
-		// If we need to generate any output events then here's where we do it.
-		// TODO: Move this!
-		var localLeft bool
-		if updates, localLeft, err = u.api.UpdateMemberships(u.ctx, u.updater, u.removed, u.added); err != nil {
-			return fmt.Errorf("u.api.UpdateMemberships: %w", err)
-		}
-		if localLeft {
-			u.localLeftJoin = true
-		}
 	} else {
 		u.newStateNID = u.oldStateNID
 	}
-
-	if err = u.updater.SetLatestEvents(u.roomInfo.RoomNID, u.latest, u.stateAtEvent.EventNID, u.newStateNID); err != nil {
-		return fmt.Errorf("u.updater.SetLatestEvents: %w", err)
-	}
-
-	update, err := u.makeOutputNewRoomEvent()
-	if err != nil {
-		return fmt.Errorf("u.makeOutputNewRoomEvent: %w", err)
-	}
-	updates = append(updates, *update)
 
 	// Send the event to the output logs.
 	// We do this inside the database transaction to ensure that we only mark an event as sent if we sent it.
@@ -198,8 +178,20 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 	// send the event asynchronously but we would need to ensure that 1) the events are written to the log in
 	// the correct order, 2) that pending writes are resent across restarts. In order to avoid writing all the
 	// necessary bookkeeping we'll keep the event sending synchronous for now.
-	if err = u.api.OutputProducer.ProduceRoomEvents(u.event.RoomID().String(), updates); err != nil {
-		return fmt.Errorf("u.api.WriteOutputEvents: %w", err)
+	localLeft, err := u.api.ApplyStateChange(u.ctx, u.updater, u.event.RoomID().String(), u.removed, u.added,
+		func() error {
+			if err := u.updater.SetLatestEvents(u.roomInfo.RoomNID, u.latest, u.stateAtEvent.EventNID, u.newStateNID); err != nil {
+				return fmt.Errorf("u.updater.SetLatestEvents: %w", err)
+			}
+			return nil
+		},
+		u.makeOutputNewRoomEvent,
+	)
+	if err != nil {
+		return err
+	}
+	if localLeft {
+		u.localLeftJoin = true
 	}
 
 	if err = u.updater.MarkEventAsSent(u.stateAtEvent.EventNID); err != nil {
@@ -207,6 +199,44 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 	}
 
 	return nil
+}
+
+// ApplyStateChange is how a room's state changes, both for a new event and for a
+// repair. It updates the memberships for the removed and added state, has the
+// caller store the new state, then publishes the caller's output after any invite
+// changes. The room must be locked by updater. It reports whether a local user
+// left.
+//
+// PostgreSQL rolls back the updater's transaction if publishing fails. SQLite
+// updaters normally have no transaction, so callers that need rollback (state
+// repair) wrap this in updater.Atomically. A notice accepted by consumers before
+// a later commit failure can still leave them ahead until the operation is
+// repeated.
+func (r *Inputer) ApplyStateChange(
+	ctx context.Context,
+	updater *shared.RoomUpdater,
+	roomID string,
+	removed, added []types.StateEntry,
+	store func() error,
+	output func() (*api.OutputEvent, error),
+) (localLeft bool, err error) {
+	var updates []api.OutputEvent
+	if len(removed) > 0 || len(added) > 0 {
+		if updates, localLeft, err = r.UpdateMemberships(ctx, updater, removed, added); err != nil {
+			return false, fmt.Errorf("r.UpdateMemberships: %w", err)
+		}
+	}
+	if err = store(); err != nil {
+		return false, err
+	}
+	update, err := output()
+	if err != nil {
+		return false, fmt.Errorf("output: %w", err)
+	}
+	if err = r.OutputProducer.ProduceRoomEvents(roomID, append(updates, *update)); err != nil {
+		return false, fmt.Errorf("r.OutputProducer.ProduceRoomEvents: %w", err)
+	}
+	return localLeft, nil
 }
 
 // reconcileStateEpoch decides which part of an out-of-order state delta to
