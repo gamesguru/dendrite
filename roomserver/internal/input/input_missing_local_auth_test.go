@@ -25,7 +25,7 @@ import (
 )
 
 // State loaded locally for resolution has to carry its whole auth chain. Without
-// it, a merge with a branch fetched over federation authorises this branch
+// it, a merge with a branch fetched over federation authorizes this branch
 // against the other branch's auth events only, and resets the room state.
 func TestLocalStateAfterEventHasFullAuthChain(t *testing.T) {
 	alice := test.NewUser(t, test.WithSigningServer("test", "ed25519:test", test.PrivateKeyB))
