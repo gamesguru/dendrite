@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
@@ -912,15 +914,30 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 }
 
 func (d *Database) RepairRoomState(
-	ctx context.Context, latestEventID string,
-	addStateEvents []*rstypes.HeaderedEvent, removeStateEventIDs []string,
+	ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent,
 ) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		depth, pos, err := d.Topology.SelectPositionInTopology(ctx, txn, latestEventID)
 		if err != nil {
 			return fmt.Errorf("d.Topology.SelectPositionInTopology: %w", err)
 		}
-		return d.updateRoomState(ctx, txn, removeStateEventIDs, addStateEvents, pos, depth)
+		currentIDs, err := d.CurrentRoomState.SelectRoomStateEventIDs(ctx, txn, roomID)
+		if err != nil {
+			return fmt.Errorf("d.CurrentRoomState.SelectRoomStateEventIDs: %w", err)
+		}
+		stale := make(map[string]struct{}, len(currentIDs))
+		for _, id := range currentIDs {
+			stale[id] = struct{}{}
+		}
+		var added []*rstypes.HeaderedEvent
+		for _, event := range stateEvents {
+			if _, ok := stale[event.EventID()]; ok {
+				delete(stale, event.EventID())
+				continue
+			}
+			added = append(added, event)
+		}
+		return d.updateRoomState(ctx, txn, slices.Collect(maps.Keys(stale)), added, pos, depth)
 	})
 }
 

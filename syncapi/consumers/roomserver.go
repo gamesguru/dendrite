@@ -1073,29 +1073,42 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 	}
 }
 
-// onRepairedState applies a repair of a room's current state. Incremental syncs
-// read state changes from the event stream, which a repair adds nothing to, so
-// clients see it on their next initial sync.
+// onRepairedState replaces a room's current state with the roomserver's.
+// Incremental syncs read state changes from the event stream, which a repair
+// adds nothing to, so clients see it on their next initial sync.
 func (s *OutputRoomEventConsumer) onRepairedState(
 	ctx context.Context, msg api.OutputRepairedState,
 ) error {
-	res := &api.QueryEventsByIDResponse{}
-	if len(msg.AddsStateEventIDs) > 0 {
-		req := &api.QueryEventsByIDRequest{RoomID: msg.RoomID, EventIDs: msg.AddsStateEventIDs}
-		if err := s.rsAPI.QueryEventsByID(ctx, req, res); err != nil {
-			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
-		}
-		if len(res.Events) != len(msg.AddsStateEventIDs) {
-			return fmt.Errorf("found %d of %d repaired state events", len(res.Events), len(msg.AddsStateEventIDs))
-		}
+	res := &api.QueryLatestEventsAndStateResponse{}
+	if err := s.rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: msg.RoomID}, res); err != nil {
+		return fmt.Errorf("s.rsAPI.QueryLatestEventsAndState: %w", err)
 	}
-	if err := s.updateStateEvents(ctx, res.Events); err != nil {
+	if !res.RoomExists || len(res.StateEvents) == 0 {
+		// The room was purged since.
+		return nil
+	}
+	if err := s.updateStateEvents(ctx, res.StateEvents); err != nil {
 		return err
 	}
-	for _, event := range res.Events {
-		event.Visibility = msg.HistoryVisibility
+	visibility := gomatrixserverlib.HistoryVisibilityShared
+	for _, event := range res.StateEvents {
+		if event.Type() == spec.MRoomHistoryVisibility && event.StateKeyEquals("") {
+			if v, err := event.HistoryVisibility(); err == nil {
+				visibility = v
+			}
+		}
 	}
-	return s.db.RepairRoomState(ctx, msg.LatestEventID, res.Events, msg.RemovesStateEventIDs)
+	for _, event := range res.StateEvents {
+		event.Visibility = visibility
+	}
+	err := s.db.RepairRoomState(ctx, msg.RoomID, msg.LatestEventID, res.StateEvents)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Retrying cannot help and would hold up the events of every other room.
+		log.WithField("room_id", msg.RoomID).WithField("event_id", msg.LatestEventID).
+			Error("Not repairing the sync API's room state: the latest event is not in the topology")
+		return nil
+	}
+	return err
 }
 
 // onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).

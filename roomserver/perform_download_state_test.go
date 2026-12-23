@@ -7,15 +7,18 @@ package roomserver_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
+	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
 
+	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
@@ -30,12 +33,27 @@ import (
 	"codefloe.com/pat-s/zendrite/test/testrig"
 )
 
+// remoteStateFedAPI answers every state lookup with the given state.
+type remoteStateFedAPI struct {
+	fedapi.RoomserverFederationAPI
+	state fclient.RespState
+}
+
+func (f *remoteStateFedAPI) LookupState(
+	context.Context, spec.ServerName, spec.ServerName, string, string, gomatrixserverlib.RoomVersion,
+) (gomatrixserverlib.StateResponse, error) {
+	return &f.state, nil
+}
+
 // A room whose stored state lost a ban and reverted to an older topic and
-// server ACL is repaired from the state at an earlier event it already holds,
-// without losing changes made after that event.
-func TestPerformAdminRepairState(t *testing.T) {
-	alice := test.NewUser(t)
-	bob := test.NewUser(t)
+// server ACL is repaired from another server's state, without losing changes
+// that server doesn't have. Repeating the download repairs a stale sync API.
+func TestPerformAdminDownloadState(t *testing.T) {
+	public, ok := test.PrivateKeyA.Public().(ed25519.PublicKey)
+	require.True(t, ok)
+	onRemote := test.WithSigningServer(remoteServer, "ed25519:remote", test.PrivateKeyA)
+	alice := test.NewUser(t, onRemote)
+	bob := test.NewUser(t, onRemote)
 	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
 	start := time.Now()
 	at := func(sec int) func(string, any, string) *types.HeaderedEvent {
@@ -60,8 +78,11 @@ func TestPerformAdminRepairState(t *testing.T) {
 	newACL := at(2)("m.room.server_acl", acl("new.example"), "")
 	newVisibility := at(2)(spec.MRoomHistoryVisibility, map[string]any{"history_visibility": "joined"}, "")
 	at(2)("m.room.avatar", map[string]any{"url": "mxc://test/before"}, "")
-	good := at(3)("m.room.message", map[string]any{"body": "before the damage"}, "")
-	// Set after the good event: the repair must not take it back.
+	remote := &remoteStateFedAPI{}
+	for _, ev := range room.CurrentState() {
+		remote.state.StateEvents = append(remote.state.StateEvents, ev.JSON())
+	}
+	// The remote server lacks these: the repair must not take them back.
 	avatar := at(4)("m.room.avatar", map[string]any{"url": "mxc://test/after"}, "")
 	name := at(4)("m.room.name", map[string]any{"name": "later"}, "")
 	at(5)("m.room.message", map[string]any{"body": "latest"}, "")
@@ -76,7 +97,7 @@ func TestPerformAdminRepairState(t *testing.T) {
 		db, err := storage.Open(processCtx.Context(), cm, &cfg.RoomServer.Database, caches)
 		require.NoError(t, err)
 		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, nats, caches, caching.DisableMetrics)
-		rsAPI.SetFederationAPI(nil, nil)
+		rsAPI.SetFederationAPI(remote, &gomatrixserverlib.KeyRing{KeyDatabase: remoteKeys{public: public}})
 		syncapi.AddPublicRoutes(processCtx, httputil.NewRouters(), cfg, cm, nats, nil, rsAPI, caches, caching.DisableMetrics, nil, nil)
 		syncDB, err := syncstorage.NewSyncServerDatasource(processCtx.Context(), cm, &cfg.SyncAPI.Database)
 		require.NoError(t, err)
@@ -124,31 +145,34 @@ func TestPerformAdminRepairState(t *testing.T) {
 			_, serr = snapshot.EventPositionInTopology(ctx, latest.EventID())
 			return serr == nil
 		}, 10*time.Second, 10*time.Millisecond)
-		require.NoError(t, syncDB.RepairRoomState(ctx, latest.EventID(), []*types.HeaderedEvent{oldTopic, oldACL, oldVisibility}, repairedIDs))
-		require.True(t, syncHas(damagedIDs, repairedIDs)())
-		damagedNID := damage(ctx, t, db, room, map[string]string{
+		damageSync := func() {
+			var damaged []*types.HeaderedEvent
+			for _, ev := range room.CurrentState() {
+				if !slices.Contains(repairedIDs, ev.EventID()) {
+					damaged = append(damaged, ev)
+				}
+			}
+			damaged = append(damaged, oldTopic, oldACL, oldVisibility)
+			for _, ev := range damaged {
+				ev.StateKeyResolved = ev.StateKey()
+			}
+			require.NoError(t, syncDB.RepairRoomState(ctx, room.ID, latest.EventID(), damaged))
+			require.True(t, syncHas(damagedIDs, repairedIDs)())
+		}
+		damageSync()
+		damage(ctx, t, db, room, map[string]string{
 			ban.EventID():           "",
 			newTopic.EventID():      oldTopic.EventID(),
 			newACL.EventID():        oldACL.EventID(),
 			newVisibility.EventID(): oldVisibility.EventID(),
-		}, true)
+		})
 		require.Empty(t, current(spec.MRoomMember, bob.ID))
 		require.Equal(t, oldTopic.EventID(), current("m.room.topic", ""))
 
 		sub, err := nc.SubscribeSync(cfg.Global.JetStream.Prefixed(jetstream.OutputRoomEvent))
 		require.NoError(t, err)
 
-		dry, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), true)
-		require.NoError(t, err)
-		require.Len(t, dry.Changes, 4)
-		require.Empty(t, current(spec.MRoomMember, bob.ID), "a dry run must change nothing")
-		snap, err := db.SnapshotNIDFromEventID(ctx, latest.EventID())
-		require.NoError(t, err)
-		require.Equal(t, damagedNID, snap, "a dry run must not update the latest event's snapshot")
-
-		res, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), false)
-		require.NoError(t, err)
-		require.Equal(t, dry.Changes, res.Changes)
+		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 		require.Equal(t, newACL.EventID(), current("m.room.server_acl", ""))
@@ -161,9 +185,7 @@ func TestPerformAdminRepairState(t *testing.T) {
 		var out api.OutputEvent
 		require.NoError(t, json.Unmarshal(msg.Data, &out))
 		require.Equal(t, api.OutputTypeRepairedState, out.Type, "no event may be announced as new")
-		require.ElementsMatch(t, repairedIDs, out.RepairedState.AddsStateEventIDs)
-		require.ElementsMatch(t, damagedIDs, out.RepairedState.RemovesStateEventIDs)
-		require.Equal(t, gomatrixserverlib.HistoryVisibilityJoined, out.RepairedState.HistoryVisibility)
+		require.Equal(t, latest.EventID(), out.RepairedState.LatestEventID)
 		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
 
 		var banned api.QueryServerBannedFromRoomResponse
@@ -176,38 +198,16 @@ func TestPerformAdminRepairState(t *testing.T) {
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 
-		// Current state is correct, but a latest event can have a stale snapshot.
-		// This repair has no aggregate state changes to announce, but the latest
-		// event must still have its before-state fixed.
-		damagedNID = damage(ctx, t, db, room, map[string]string{newTopic.EventID(): oldTopic.EventID()}, false)
-		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
-		dry, err = rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), true)
-		require.NoError(t, err)
-		require.Empty(t, dry.Changes)
-		snap, err = db.SnapshotNIDFromEventID(ctx, next.EventID())
-		require.NoError(t, err)
-		require.Equal(t, damagedNID, snap)
-		again, err := rsAPI.PerformAdminRepairState(ctx, room.ID, good.EventID(), false)
-		require.NoError(t, err)
-		require.Empty(t, again.Changes)
-		snap, err = db.SnapshotNIDFromEventID(ctx, next.EventID())
-		require.NoError(t, err)
-		require.NotEqual(t, damagedNID, snap, "the snapshot repair must be committed even without a current state change")
-		var afterNext api.QueryStateAfterEventsResponse
-		require.NoError(t, rsAPI.QueryStateAfterEvents(ctx, &api.QueryStateAfterEventsRequest{
-			RoomID:       room.ID,
-			PrevEventIDs: []string{next.EventID()},
-			StateToFetch: []gomatrixserverlib.StateKeyTuple{{EventType: "m.room.topic", StateKey: ""}},
-		}, &afterNext))
-		require.Len(t, afterNext.StateEvents, 1)
-		require.Equal(t, newTopic.EventID(), afterNext.StateEvents[0].EventID(), "events from this extremity must use the repaired topic")
+		// The roomserver has nothing left to repair, but the sync API does.
+		damageSync()
+		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		require.Eventually(t, syncHas(repairedIDs, damagedIDs), 10*time.Second, 10*time.Millisecond)
 	})
 }
 
-// damage rewrites the state at the latest event and optionally the current
-// state, replacing each key of swap with its value, or dropping it if the
-// value is "". It returns the damaged snapshot NID.
-func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.Room, swap map[string]string, damageCurrent bool) types.StateSnapshotNID {
+// damage rewrites the current state and the state at the latest event, replacing
+// each key of swap with its value, or dropping it if the value is "".
+func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.Room, swap map[string]string) {
 	t.Helper()
 	info, err := db.RoomInfo(ctx, room.ID)
 	require.NoError(t, err)
@@ -237,9 +237,6 @@ func damage(ctx context.Context, t *testing.T, db storage.Database, room *test.R
 	for _, latest := range updater.LatestEvents() {
 		require.NoError(t, updater.SetState(ctx, latest.EventNID, nid))
 	}
-	if damageCurrent {
-		require.NoError(t, updater.SetCurrentStateSnapshotNID(nid))
-	}
+	require.NoError(t, updater.SetCurrentStateSnapshotNID(nid))
 	require.NoError(t, updater.Commit())
-	return nid
 }

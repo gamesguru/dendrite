@@ -511,32 +511,6 @@ func AdminDownloadState(req *http.Request, device *userapi.Device, rsAPI roomser
 	}
 }
 
-// AdminRepairState re-resolves a room's state from events this server already
-// holds, taking the state after eventID as the known good input. Pass
-// ?dry_run=true to see the changes without making them.
-func AdminRepairState(req *http.Request, rsAPI roomserverAPI.ClientRoomserverAPI) util.JSONResponse {
-	vars, err := httputil.URLDecodeMapValues(httputil.Vars(req))
-	if err != nil {
-		return util.ErrorResponse(err)
-	}
-	roomID, eventID := vars["roomID"], vars["eventID"]
-	if roomID == "" || eventID == "" {
-		return util.JSONResponse{
-			Code: http.StatusBadRequest,
-			JSON: spec.MissingParam("Expecting room ID and event ID."),
-		}
-	}
-	res, err := rsAPI.PerformAdminRepairState(req.Context(), roomID, eventID, req.URL.Query().Get("dry_run") == "true")
-	if err != nil {
-		if errors.Is(err, eventutil.ErrRoomNoExists{}) {
-			return util.JSONResponse{Code: http.StatusNotFound, JSON: spec.NotFound(err.Error())}
-		}
-		logrus.WithError(err).WithField("roomID", roomID).Error("failed to repair state")
-		return util.ErrorResponse(err)
-	}
-	return util.JSONResponse{Code: http.StatusOK, JSON: res}
-}
-
 // AdminBridgeState submits an ordinary new event from the requesting user
 // whose prev_events span both the room's current forward extremities and
 // the given extraEventIDs - events den already holds, connected to the

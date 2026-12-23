@@ -316,13 +316,12 @@ type OutputRejectedEvents struct {
 	EventIDs []string `json:"event_ids"`
 }
 
-// OutputRepairedState is a change to a room's current state that no event
-// caused: a repair of state that had been resolved wrongly.
+// OutputRepairedState tells consumers to replace their copy of a room's current
+// state with the roomserver's, which an administrator repaired. It carries no
+// state: that can be too large for a message, and it lets a repeated repair fix
+// a consumer whose copy is stale even if the roomserver's state is already right.
 type OutputRepairedState struct {
 	RoomID string `json:"room_id"`
 	// The newest of the room's latest events, which dates the change.
-	LatestEventID        string                              `json:"latest_event_id"`
-	AddsStateEventIDs    []string                            `json:"adds_state_event_ids,omitempty"`
-	RemovesStateEventIDs []string                            `json:"removes_state_event_ids,omitempty"`
-	HistoryVisibility    gomatrixserverlib.HistoryVisibility `json:"history_visibility"`
+	LatestEventID string `json:"latest_event_id"`
 }

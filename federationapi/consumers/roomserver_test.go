@@ -9,8 +9,10 @@ package consumers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
+	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
@@ -24,41 +26,54 @@ import (
 
 type recordingRepairStore struct {
 	storage.Database
-	updates int
+	hosts  []types.JoinedHost
+	purged bool
 }
 
-func (s *recordingRepairStore) UpdateRoom(context.Context, string, []types.JoinedHost, []string, bool) ([]types.JoinedHost, error) {
-	s.updates++
+func (s *recordingRepairStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, _ []string, purge bool) ([]types.JoinedHost, error) {
+	s.hosts, s.purged = add, purge
 	return nil, nil
 }
 
-func TestRepairedStateWithMissingEventsIsRetried(t *testing.T) {
+type repairedStateRoomserverAPI struct {
+	api.FederationRoomserverAPI
+	state []*rstypes.HeaderedEvent
+	err   error
+}
+
+func (f *repairedStateRoomserverAPI) QueryLatestEventsAndState(_ context.Context, _ *api.QueryLatestEventsAndStateRequest, res *api.QueryLatestEventsAndStateResponse) error {
+	res.RoomExists, res.StateEvents = true, f.state
+	return f.err
+}
+
+func (f *repairedStateRoomserverAPI) QueryUserIDForSender(_ context.Context, _ spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	return spec.NewUserID(string(senderID), true)
+}
+
+// A repaired state replaces the joined hosts with those of the roomserver's
+// current state, and is retried if that state can't be read.
+func TestRepairedStateReloadsJoinedHosts(t *testing.T) {
 	user := test.NewUser(t)
 	room := test.NewRoom(t, user)
-	event := room.Events()[0]
-	name := room.CreateAndInsert(t, user, "m.room.name", map[string]any{"name": "Repaired"}, test.WithStateKey(""))
-	rsAPI := &eventsRoomserverAPI{events: map[string]*rstypes.HeaderedEvent{event.EventID(): event}}
+	rsAPI := &repairedStateRoomserverAPI{state: room.CurrentState(), err: errors.New("unavailable")}
 	db := &recordingRepairStore{}
 	consumer := &OutputRoomEventConsumer{ctx: t.Context(), rsAPI: rsAPI, db: db}
 
 	data, err := json.Marshal(api.OutputEvent{
-		Type: api.OutputTypeRepairedState,
-		RepairedState: &api.OutputRepairedState{
-			RoomID:               room.ID,
-			AddsStateEventIDs:    []string{event.EventID(), name.EventID()},
-			RemovesStateEventIDs: []string{"$old:test"},
-		},
+		Type:          api.OutputTypeRepairedState,
+		RepairedState: &api.OutputRepairedState{RoomID: room.ID},
 	})
 	require.NoError(t, err)
 	msg := &nats.Msg{Data: data, Header: nats.Header{}}
 	msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
 
 	require.False(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
-	require.Zero(t, db.updates, "an incomplete repair must not update joined hosts")
+	require.Empty(t, db.hosts)
 
-	rsAPI.events[name.EventID()] = name
+	rsAPI.err = nil
 	require.True(t, consumer.onMessage(t.Context(), []*nats.Msg{msg}))
-	require.Equal(t, 1, db.updates)
+	require.Len(t, db.hosts, 1)
+	require.True(t, db.purged)
 }
 
 func TestCombineNoOp(t *testing.T) {

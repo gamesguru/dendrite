@@ -148,10 +148,8 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	switch output.Type {
 	case api.OutputTypeRepairedState:
 		// The joined hosts follow from the membership events in the state.
-		repaired := output.RepairedState
-		err := s.updateJoinedHosts(repaired.RoomID, repaired.AddsStateEventIDs, repaired.RemovesStateEventIDs)
-		if err != nil {
-			log.WithError(err).WithField("room_id", repaired.RoomID).Error("Failed to update joined hosts after a state repair")
+		if err := s.reloadJoinedHosts(output.RepairedState.RoomID); err != nil {
+			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
 			return false
 		}
 
@@ -270,25 +268,26 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
 }
 
-func (s *OutputRoomEventConsumer) updateJoinedHosts(roomID string, adds, removes []string) error {
-	res := &api.QueryEventsByIDResponse{}
-	if len(adds) > 0 {
-		if err := s.rsAPI.QueryEventsByID(s.ctx, &api.QueryEventsByIDRequest{RoomID: roomID, EventIDs: adds}, res); err != nil {
-			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
-		}
-		if len(res.Events) != len(adds) {
-			return fmt.Errorf("missing state events: requested %d, got %d", len(adds), len(res.Events))
-		}
+// reloadJoinedHosts replaces a room's joined hosts with those in the
+// roomserver's current state.
+func (s *OutputRoomEventConsumer) reloadJoinedHosts(roomID string) error {
+	res := &api.QueryLatestEventsAndStateResponse{}
+	if err := s.rsAPI.QueryLatestEventsAndState(s.ctx, &api.QueryLatestEventsAndStateRequest{RoomID: roomID}, res); err != nil {
+		return fmt.Errorf("s.rsAPI.QueryLatestEventsAndState: %w", err)
 	}
-	events := make([]gomatrixserverlib.PDU, len(res.Events))
+	if !res.RoomExists || len(res.StateEvents) == 0 {
+		// The room was purged since.
+		return nil
+	}
+	events := make([]gomatrixserverlib.PDU, len(res.StateEvents))
 	for i := range events {
-		events[i] = res.Events[i].PDU
+		events[i] = res.StateEvents[i].PDU
 	}
 	joined, err := JoinedHostsFromEvents(s.ctx, events, s.rsAPI)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.UpdateRoom(s.ctx, roomID, joined, removes, false)
+	_, err = s.db.UpdateRoom(s.ctx, roomID, joined, nil, true)
 	return err
 }
 
