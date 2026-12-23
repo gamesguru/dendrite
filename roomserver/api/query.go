@@ -246,6 +246,10 @@ type QueryStateAndAuthChainRequest struct {
 	// The list of prev events for the event. Used to calculate the state at
 	// the event.
 	PrevEventIDs []string `json:"prev_event_ids"`
+	// If set, return the state before this stored event, as /state and
+	// /state_ids need. PrevEventIDs is then ignored: it gives the state after
+	// the events it lists, which includes those that are state events.
+	BeforeEventID string `json:"before_event_id,omitempty"`
 	// The list of auth events for the event. Used to calculate the auth chain
 	AuthEventIDs []string `json:"auth_event_ids"`
 	// If true, the auth chain events for the auth event IDs given will be fetched only. Prev event IDs are ignored.

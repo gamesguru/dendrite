@@ -895,7 +895,11 @@ func (r *Queryer) QueryStateAndAuthChain(
 	}
 
 	var stateEvents []gomatrixserverlib.PDU
-	stateEvents, rejected, stateMissing, err := r.loadStateAtEventIDs(ctx, info, request.PrevEventIDs)
+	eventIDs, before := request.PrevEventIDs, request.BeforeEventID != ""
+	if before {
+		eventIDs = []string{request.BeforeEventID}
+	}
+	stateEvents, rejected, stateMissing, err := r.loadStateAtEventIDs(ctx, info, eventIDs, before)
 	if err != nil {
 		return err
 	}
@@ -947,7 +951,9 @@ func (r *Queryer) QueryStateAndAuthChain(
 }
 
 // first bool: is rejected, second bool: state missing.
-func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]gomatrixserverlib.PDU, bool, bool, error) {
+// Loads the combined state after the given events or, if
+// before is set, the state before the only one.
+func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string, before bool) ([]gomatrixserverlib.PDU, bool, bool, error) {
 	roomState := state.NewStateResolution(r.DB, roomInfo, r)
 	prevStates, err := r.DB.StateAtEventIDs(ctx, eventIDs)
 	if err != nil {
@@ -967,10 +973,16 @@ func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomI
 		}
 	}
 
-	// Look up the currrent state for the requested tuples.
-	stateEntries, err := roomState.LoadCombinedStateAfterEvents(
-		ctx, prevStates,
-	)
+	var stateEntries []types.StateEntry
+	switch {
+	case !before:
+		stateEntries, err = roomState.LoadCombinedStateAfterEvents(ctx, prevStates)
+	case prevStates[0].BeforeStateSnapshotNID == 0:
+		// Only a create event has no snapshot here: the state before it is empty.
+		return nil, rejected, false, nil
+	default:
+		stateEntries, err = roomState.LoadStateAtSnapshot(ctx, prevStates[0].BeforeStateSnapshotNID)
+	}
 	if err != nil {
 		return nil, rejected, false, err
 	}
