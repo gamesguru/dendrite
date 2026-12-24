@@ -104,7 +104,7 @@ func (u *RoomUpdater) Rollback() error {
 // Atomically runs f so that the writes it makes through the updater are stored
 // together or not at all. On PostgreSQL the updater's own transaction already
 // does that. SQLite's updater has none, so one is opened for the duration of f.
-// f must not write to the database other than through the updater.
+// The function f must not write to the database other than through the updater.
 func (u *RoomUpdater) Atomically(f func() error) error {
 	if u.txn != nil {
 		return f()

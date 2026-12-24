@@ -165,7 +165,6 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 		if err = u.latestState(); err != nil {
 			return fmt.Errorf("u.latestState: %w", err)
 		}
-
 	} else {
 		u.newStateNID = u.oldStateNID
 	}

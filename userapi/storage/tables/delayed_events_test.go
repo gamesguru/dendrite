@@ -30,9 +30,9 @@ func mustCreateDelayedEventsTable(t *testing.T, dbType test.DBType) (tab tables.
 	}
 	switch dbType {
 	case test.DBTypePostgres:
-		tab, err = postgres.NewPostgresDelayedEventsTable(db)
+		tab, err = postgres.NewPostgresDelayedEventsTable(t.Context(), db)
 	case test.DBTypeSQLite:
-		tab, err = sqlite3.NewSQLiteDelayedEventsTable(db)
+		tab, err = sqlite3.NewSQLiteDelayedEventsTable(t.Context(), db)
 	}
 	if err != nil {
 		t.Fatalf("failed to create delayed events table: %s", err)
@@ -271,9 +271,9 @@ INSERT INTO userapi_delayed_events (
 		var tab tables.DelayedEventsTable
 		switch dbType {
 		case test.DBTypePostgres:
-			tab, err = postgres.NewPostgresDelayedEventsTable(db)
+			tab, err = postgres.NewPostgresDelayedEventsTable(ctx, db)
 		case test.DBTypeSQLite:
-			tab, err = sqlite3.NewSQLiteDelayedEventsTable(db)
+			tab, err = sqlite3.NewSQLiteDelayedEventsTable(ctx, db)
 		}
 		require.NoError(t, err)
 

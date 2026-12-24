@@ -135,7 +135,7 @@ type delayedEventsStatements struct {
 	deleteExcessFinalizedDelayedEventsStmt  *sql.Stmt
 }
 
-func NewSQLiteDelayedEventsTable(db *sql.DB) (tables.DelayedEventsTable, error) {
+func NewSQLiteDelayedEventsTable(ctx context.Context, db *sql.DB) (tables.DelayedEventsTable, error) {
 	s := &delayedEventsStatements{}
 	_, err := db.Exec(delayedEventsSchema)
 	if err != nil {
@@ -149,7 +149,7 @@ func NewSQLiteDelayedEventsTable(db *sql.DB) (tables.DelayedEventsTable, error) 
 		Version: "userapi: add delayed event stable flag",
 		Up:      tables.AddDelayedEventStable,
 	})
-	if err = m.Up(context.Background()); err != nil {
+	if err = m.Up(ctx); err != nil {
 		return nil, err
 	}
 	return s, sqlutil.StatementList{
