@@ -263,4 +263,11 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	require.True(t, deliverOutput(t, consumer, 1, output(message)))
 	require.Eventually(t, func() bool { return slices.Contains(client.sentTo("later.example"), message.EventID()) },
 		5*time.Second, 10*time.Millisecond, "the retried join must allow later messages to reach the server")
+
+	// Non-membership state removals do not need redelivery tombstones.
+	topic := room.CreateAndInsert(t, user, spec.MRoomTopic, map[string]any{"topic": "first"}, test.WithStateKey(""))
+	topicUpdate := room.CreateAndInsert(t, user, spec.MRoomTopic, map[string]any{"topic": "second"}, test.WithStateKey(""))
+	reset()
+	require.True(t, deliverOutput(t, consumer, 1, output(topicUpdate, topic.EventID())))
+	require.NotContains(t, db.removed, topic.EventID())
 }

@@ -337,6 +337,23 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	if err != nil {
 		return err
 	}
+	// The joined-host store only tracks join membership events. Keep tombstones
+	// for those removals so a late redelivery cannot restore an obsolete join,
+	// without retaining unrelated state-event IDs such as topic changes.
+	removeJoinedHostIDs := make([]string, 0, len(ore.RemovesStateEventIDs))
+	if len(ore.RemovesStateEventIDs) > 0 {
+		removedEvents, lookupErr := s.lookupStateEvents(ore.RemovesStateEventIDs, ore.Event.PDU)
+		if lookupErr != nil {
+			return fmt.Errorf("s.lookupStateEvents for removed state: %w", lookupErr)
+		}
+		removedJoinedHosts, joinedHostsErr := JoinedHostsFromEvents(s.ctx, removedEvents, s.rsAPI)
+		if joinedHostsErr != nil {
+			return joinedHostsErr
+		}
+		for _, host := range removedJoinedHosts {
+			removeJoinedHostIDs = append(removeJoinedHostIDs, host.MemberEventID)
+		}
+	}
 	// Update our copy of the current state.
 	// We keep a copy of the current state because the state at each event is
 	// expressed as a delta against the current state.
@@ -346,7 +363,7 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		s.ctx,
 		ore.Event.RoomID().String(),
 		addsJoinedHosts,
-		ore.RemovesStateEventIDs,
+		removeJoinedHostIDs,
 		rewritesState, // if we're re-writing state, nuke all joined hosts before adding
 	)
 	if err != nil {
