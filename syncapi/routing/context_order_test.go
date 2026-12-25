@@ -136,6 +136,15 @@ func TestContextEqualDepthPagination(t *testing.T) {
 		latestContext := request("/context/"+url.PathEscape(child.EventID()), map[string]string{"limit": "2"})
 		require.True(t, latestContext.Get("events_after").IsArray())
 		require.Empty(t, latestContext.Get("events_after").Array())
+		// limit=0 asks for no surrounding events on either side. The tokens must
+		// still sit right next to the requested event.
+		noEvents := request("/context/"+url.PathEscape(forkA.EventID()), map[string]string{"limit": "0"})
+		require.Empty(t, noEvents.Get("events_before").Array())
+		require.Empty(t, noEvents.Get("events_after").Array())
+		previous := request("/messages", map[string]string{"from": noEvents.Get("start").String(), "dir": "b", "limit": "1"})
+		require.Equal(t, parent.EventID(), previous.Get("chunk.0.event_id").String())
+		next := request("/messages", map[string]string{"from": noEvents.Get("end").String(), "dir": "f", "limit": "1"})
+		require.Equal(t, forkB.EventID(), next.Get("chunk.0.event_id").String())
 		emptyState := request("/context/"+url.PathEscape(forkA.EventID()), map[string]string{
 			"limit":  "2",
 			"filter": `{"types":["m.room.message"]}`,

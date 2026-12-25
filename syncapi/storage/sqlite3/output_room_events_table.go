@@ -684,6 +684,11 @@ func (s *outputRoomEventsStatements) SelectContextEvent(
 func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 	ctx context.Context, txn *sql.Tx, id int, roomID string, filter *synctypes.RoomEventFilter,
 ) (evts []*rstypes.HeaderedEvent, err error) {
+	// prepareWithFilters leaves out LIMIT when the limit is zero, which would
+	// return the whole room instead of no events.
+	if filter.Limit <= 0 {
+		return nil, nil
+	}
 	stmt, params, err := prepareWithFilters(
 		s.db, txn, selectContextBeforeEventSQL,
 		[]any{
@@ -726,6 +731,11 @@ func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 func (s *outputRoomEventsStatements) SelectContextAfterEvent(
 	ctx context.Context, txn *sql.Tx, id int, roomID string, filter *synctypes.RoomEventFilter,
 ) (lastID int, evts []*rstypes.HeaderedEvent, err error) {
+	// prepareWithFilters leaves out LIMIT when the limit is zero, which would
+	// return the whole room instead of no events.
+	if filter.Limit <= 0 {
+		return 0, nil, nil
+	}
 	stmt, params, err := prepareWithFilters(
 		s.db, txn, selectContextAfterEventSQL,
 		[]any{
