@@ -311,6 +311,59 @@ func TestRepairKeepsStateOnNoBranch(t *testing.T) {
 	})
 }
 
+// State on no branch must be kept without putting the state of one branch
+// into the history of another.
+func TestRepairKeepsBranchesApartWithStateOnNoBranch(t *testing.T) {
+	alice, bob, eve := remoteUser(t), remoteUser(t), remoteUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+	ban := room.CreateAndInsert(t, alice, spec.MRoomMember, map[string]any{"membership": spec.Ban}, test.WithStateKey(bob.ID))
+	base, fork := room.CurrentState(), ban.EventID()
+	branch := func(evType string, content map[string]any) (state, latest *types.HeaderedEvent) {
+		state = room.CreateEvent(t, alice, evType, content, test.WithStateKey(""), test.WithPrevEvents(fork))
+		return state, room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": evType}, test.WithPrevEvents(state.EventID()))
+	}
+	topic, topicLatest := branch("m.room.topic", map[string]any{"topic": "a"})
+	name, nameLatest := branch("m.room.name", map[string]any{"name": "b"})
+	remote := &remoteBranchesFedAPI{before: map[string]*fclient.RespState{
+		topicLatest.EventID(): respState(append(slices.Clone(base), topic)...),
+		nameLatest.EventID():  respState(append(slices.Clone(base), name)...),
+	}}
+	// eveJoin is on no branch and only in the room's current state.
+	eveJoin := room.CreateEvent(t, eve, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(eve.ID), test.WithPrevEvents(fork))
+	next := room.CreateEvent(t, alice, "m.room.avatar", map[string]any{"url": "mxc://test/next"}, test.WithStateKey(""),
+		test.WithPrevEvents(topicLatest.EventID(), nameLatest.EventID()))
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		ctx := context.Background()
+		rig := newRepairRig(t, dbType, remote)
+		rig.send(append(room.Events(), topic, topicLatest, name, nameLatest)...)
+		require.NoError(t, api.SendEvents(ctx, rig.rsAPI, api.KindOutlier, cloneRepairTestEvents([]*types.HeaderedEvent{eveJoin}), "test", "test", "test", nil, false))
+		entry, err := rig.db.StateEntriesForEventIDs(ctx, []string{eveJoin.EventID()}, true)
+		require.NoError(t, err)
+		rig.edit(room.ID, func(state []types.StateEntry) []types.StateEntry { return append(state, entry...) }, false)
+		require.Equal(t, eveJoin.EventID(), rig.current(room.ID, spec.MRoomMember, eve.ID))
+
+		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
+		check := func(when string) {
+			t.Helper()
+			require.Equal(t, eveJoin.EventID(), rig.current(room.ID, spec.MRoomMember, eve.ID), "eve %s", when)
+			require.Equal(t, topic.EventID(), rig.current(room.ID, "m.room.topic", ""), "topic %s", when)
+			require.Equal(t, name.EventID(), rig.current(room.ID, "m.room.name", ""), "name %s", when)
+		}
+		check("after the repair")
+		before := rig.stateBefore(room.ID, topicLatest.EventID())
+		require.Contains(t, before, topic.EventID())
+		require.NotContains(t, before, name.EventID(), "the name was set on the other branch")
+		before = rig.stateBefore(room.ID, nameLatest.EventID())
+		require.Contains(t, before, name.EventID())
+		require.NotContains(t, before, topic.EventID(), "the topic was set on the other branch")
+
+		rig.send(next)
+		check("after the next state event")
+	})
+}
+
 // A partial-state resync of a room with two latest events must give both of them
 // the members only the resync knows. Otherwise the next join evicts them.
 func TestResyncRepairsAllLatestEvents(t *testing.T) {

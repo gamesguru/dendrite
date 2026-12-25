@@ -499,10 +499,10 @@ func (r *Admin) installRepairedState(
 // gets our state on that branch resolved with the remote server's, so that what
 // only happened on one branch doesn't become part of another one's history.
 //
-// It returns nil if the room's repaired state doesn't follow from the branches,
-// as when the room has state that none of them does. All of them must then be
-// given the repaired state, or the next event, whose state is calculated from
-// them, would undo a part of the repair.
+// It returns nil if the repaired state still cannot be made to follow from the
+// branches after adding to each any state that none of them has. In that case
+// all of them must be given the repaired state, or the next event, whose state
+// is calculated from them, would undo a part of the repair.
 func (r *Admin) repairedBranches(
 	ctx context.Context,
 	roomState *state.StateResolution,
@@ -550,11 +550,50 @@ func (r *Admin) repairedBranches(
 	if err != nil {
 		return nil, fmt.Errorf("roomState.ResolveStateEntries: %w", err)
 	}
-	if !slices.Equal(next, repaired) {
-		logrus.WithField("room_nid", roomInfo.RoomNID).Warn("The repaired state doesn't follow from the room's branches; giving all of them the repaired state")
-		return nil, nil
+	if slices.Equal(next, repaired) {
+		return befores, nil
 	}
-	return befores, nil
+	// The repaired state can include entries which follow from none of the
+	// branches, as when it holds state only the current snapshot has. Add just
+	// those entries to every branch and keep the state that follows from each
+	// branch on its own; giving every branch the whole repaired state would
+	// make one branch's state part of another branch's history.
+	inNext := make(map[types.StateKeyTuple]struct{}, len(next))
+	for _, entry := range next {
+		inNext[entry.StateKeyTuple] = struct{}{}
+	}
+	var missing []types.StateEntry
+	for _, entry := range repaired {
+		if _, ok := inNext[entry.StateKeyTuple]; !ok {
+			missing = append(missing, entry)
+		}
+	}
+	if len(missing) > 0 {
+		missingKeys := make(map[types.StateKeyTuple]struct{}, len(missing))
+		for _, entry := range missing {
+			missingKeys[entry.StateKeyTuple] = struct{}{}
+		}
+		withMissing := make([][]types.StateEntry, len(latestEvents))
+		aftersWithMissing := make([][]types.StateEntry, len(latestEvents))
+		for i, latest := range latestEvents {
+			before := slices.DeleteFunc(slices.Clone(befores[i]), func(entry types.StateEntry) bool {
+				_, replaced := missingKeys[entry.StateKeyTuple]
+				return replaced
+			})
+			before = append(before, missing...)
+			sort.Slice(before, func(a, b int) bool { return before[a].LessThan(before[b]) })
+			withMissing[i], aftersWithMissing[i] = before, stateAfter(before, latest)
+		}
+		resolved, resolveErr := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, aftersWithMissing...)
+		if resolveErr != nil {
+			return nil, fmt.Errorf("roomState.ResolveStateEntries(missing state): %w", resolveErr)
+		}
+		if slices.Equal(resolved, repaired) {
+			return withMissing, nil
+		}
+	}
+	logrus.WithField("room_nid", roomInfo.RoomNID).Warn("The repaired state doesn't follow from the room's branches; giving all of them the repaired state")
+	return nil, nil
 }
 
 // repairedStateBefore returns the state to store as the state before a latest
