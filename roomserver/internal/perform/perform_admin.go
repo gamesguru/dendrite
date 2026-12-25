@@ -455,7 +455,8 @@ func (r *Admin) installRepairedState(
 		if err != nil {
 			return err
 		}
-		outputEvents = append(updates, *update)
+		updates = append(updates, *update)
+		outputEvents = updates
 		return nil
 	})
 	if err != nil {
