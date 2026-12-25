@@ -751,6 +751,13 @@ func repairExtremityState(
 	ctx context.Context, updater *shared.RoomUpdater, roomState *state.StateResolution,
 	roomNID types.RoomNID, latestEvents []types.StateAtEventAndReference, resyncState []types.StateEntry,
 ) (repaired, skipped int, err error) {
+	// A shared source snapshot cannot establish which missing tuples were in
+	// each unrelated branch's past. Do not write them into multiple concurrent
+	// extremities, where federation /state would serve them as history.
+	if len(latestEvents) > 1 {
+		logrus.WithField("room_nid", roomNID).Info("Skipping state repair of multiple forward extremities from one shared resync snapshot")
+		return 0, 0, nil
+	}
 	for _, latest := range latestEvents {
 		if latest.BeforeStateSnapshotNID == 0 {
 			// We do not know this extremity's prior state, so copying the

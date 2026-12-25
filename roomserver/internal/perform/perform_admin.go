@@ -438,6 +438,11 @@ func (r *Admin) installRepairedState(
 		if err != nil {
 			return fmt.Errorf("r.Inputer.UpdateMemberships: %w", err)
 		}
+		for i := range updates {
+			if updates[i].RetireInviteEvent != nil {
+				updates[i].RetireInviteEvent.Repaired = true
+			}
+		}
 		for i, latest := range latestEvents {
 			if err := updater.SetState(ctx, latest.EventNID, beforeNIDs[i]); err != nil {
 				return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)

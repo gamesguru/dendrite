@@ -989,8 +989,10 @@ func (s *OutputRoomEventConsumer) onRetireInviteEvent(
 
 	// Only notify clients about retired invite events, if the user didn't accept the invite.
 	// The PDU stream will also receive an event about accepting the invitation, so there should
-	// be a "smooth" transition from invite -> join, and not invite -> leave -> join
-	if msg.Membership == spec.Join {
+	// be a "smooth" transition from invite -> join, and not invite -> leave -> join.
+	// A state repair adds no new PDU for an accepted invite, so advance the
+	// invite stream for its markers.
+	if msg.Membership == spec.Join && !msg.Repaired {
 		return nil
 	}
 

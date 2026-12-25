@@ -255,6 +255,10 @@ type OutputRetireInviteEvent struct {
 	// The "membership" of the user after retiring the invite. One of "join"
 	// "leave" or "ban".
 	Membership string
+	// Repaired marks a retirement produced by a state repair. A repaired join
+	// has no corresponding new room event in the output stream, so consumers
+	// must still advance the invite stream for it.
+	Repaired bool `json:"repaired,omitempty"`
 }
 
 // An OutputRedactedEvent is written whenever a redaction has been /validated/.
