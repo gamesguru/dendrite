@@ -130,6 +130,18 @@ func TestContextEqualDepthPagination(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			return gjson.ParseBytes(rec.Body.Bytes())
 		}
+		createContext := request("/context/"+url.PathEscape(room.Events()[0].EventID()), map[string]string{"limit": "2"})
+		require.True(t, createContext.Get("events_before").IsArray())
+		require.Empty(t, createContext.Get("events_before").Array())
+		latestContext := request("/context/"+url.PathEscape(child.EventID()), map[string]string{"limit": "2"})
+		require.True(t, latestContext.Get("events_after").IsArray())
+		require.Empty(t, latestContext.Get("events_after").Array())
+		emptyState := request("/context/"+url.PathEscape(forkA.EventID()), map[string]string{
+			"limit":  "2",
+			"filter": `{"types":["m.room.message"]}`,
+		})
+		require.True(t, emptyState.Get("state").IsArray())
+		require.Empty(t, emptyState.Get("state").Array())
 
 		// A limit of 1 after the parent stops between forkA and forkB, which
 		// share a topological position but have different stream positions.

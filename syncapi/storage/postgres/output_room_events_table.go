@@ -229,8 +229,8 @@ const selectContextEventSQL = "" +
 const selectContextBeforeEventSQL = "" +
 	"SELECT e.headered_event_json, e.history_visibility FROM syncapi_output_room_events e" +
 	" JOIN syncapi_output_room_events_topology t ON t.event_id = e.event_id AND t.room_id = e.room_id" +
-	" JOIN syncapi_output_room_events_topology target ON target.room_id = $1 AND target.stream_position = $2" +
-	" WHERE e.room_id = $1 AND (t.topological_position, t.stream_position) < (target.topological_position, target.stream_position)" +
+	" WHERE e.room_id = $1 AND (t.topological_position, t.stream_position) <" +
+	" (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)" +
 	" AND ( $4::text[] IS NULL OR     e.sender  = ANY($4)  )" +
 	" AND ( $5::text[] IS NULL OR NOT(e.sender  = ANY($5)) )" +
 	" AND ( $6::text[] IS NULL OR     e.type LIKE ANY($6)  )" +
@@ -240,8 +240,8 @@ const selectContextBeforeEventSQL = "" +
 const selectContextAfterEventSQL = "" +
 	"SELECT e.id, e.headered_event_json, e.history_visibility FROM syncapi_output_room_events e" +
 	" JOIN syncapi_output_room_events_topology t ON t.event_id = e.event_id AND t.room_id = e.room_id" +
-	" JOIN syncapi_output_room_events_topology target ON target.room_id = $1 AND target.stream_position = $2" +
-	" WHERE e.room_id = $1 AND (t.topological_position, t.stream_position) > (target.topological_position, target.stream_position)" +
+	" WHERE e.room_id = $1 AND (t.topological_position, t.stream_position) >" +
+	" (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)" +
 	" AND ( $4::text[] IS NULL OR     e.sender  = ANY($4)  )" +
 	" AND ( $5::text[] IS NULL OR NOT(e.sender  = ANY($5)) )" +
 	" AND ( $6::text[] IS NULL OR     e.type LIKE ANY($6)  )" +

@@ -35,10 +35,10 @@ import (
 type ContextRespsonse struct {
 	End          string                  `json:"end"`
 	Event        *synctypes.ClientEvent  `json:"event,omitempty"`
-	EventsAfter  []synctypes.ClientEvent `json:"events_after,omitempty"`
-	EventsBefore []synctypes.ClientEvent `json:"events_before,omitempty"`
+	EventsAfter  []synctypes.ClientEvent `json:"events_after"`
+	EventsBefore []synctypes.ClientEvent `json:"events_before"`
 	Start        string                  `json:"start"`
-	State        []synctypes.ClientEvent `json:"state,omitempty"`
+	State        []synctypes.ClientEvent `json:"state"`
 }
 
 func Context(
