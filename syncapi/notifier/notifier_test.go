@@ -158,7 +158,7 @@ func TestNewEventAndJoinedToRoom(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 }
@@ -224,7 +224,7 @@ func TestNewInviteEventForUser(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&aliceInviteBobEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &aliceInviteBobEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 }
@@ -253,7 +253,7 @@ func TestEDUWakeup(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&aliceInviteBobEvent, "", nil, syncPositionNewEDU)
+	n.OnNewEvent(context.Background(), &aliceInviteBobEvent, "", nil, syncPositionNewEDU)
 
 	wg.Wait()
 }.
@@ -284,7 +284,7 @@ func TestMultipleRequestWakeup(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 3)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 
@@ -318,7 +318,7 @@ func TestNewEventAndWasPreviouslyJoinedToRoom(t *testing.T) {
 	}()
 	bobStream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(bobStream, 1)
-	n.OnNewEvent(&bobLeaveEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &bobLeaveEvent, "", nil, syncPositionAfter)
 	leaveWG.Wait()
 
 	// send an event into the room. Make sure alice gets it. Bob should not.
@@ -345,7 +345,7 @@ func TestNewEventAndWasPreviouslyJoinedToRoom(t *testing.T) {
 	waitForBlocking(aliceStream, 1)
 	waitForBlocking(bobStream, 1)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter2)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter2)
 	aliceWG.Wait()
 
 	// it's possible that at this point alice has been informed and bob is about to be informed, so wait
@@ -371,7 +371,7 @@ func TestBanWakesTargetWhenNotInJoinedUsers(t *testing.T) {
 
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
-	n.OnNewEvent(&bobBanEvent, roomID, nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &bobBanEvent, roomID, nil, syncPositionAfter)
 
 	select {
 	case pos := <-awoken:

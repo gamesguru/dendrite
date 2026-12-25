@@ -43,6 +43,23 @@ class MergeYAMLTests(unittest.TestCase):
                 else:
                     self.assertEqual("".join(merged), source)
 
+    def test_less_indented_comment_in_list_keeps_its_text(self):
+        source = "values:\n    - one\n# - example\n    - two\n"
+        self.assertEqual(
+            merge_yaml.list_blocks(source)[("values",)],
+            ["    - one\n", "# - example\n", "    - two\n"],
+        )
+        merged, _ = merge_yaml.merge(
+            ["values:\n", "  - old\n"],
+            yaml.safe_load(source),
+            merge_yaml.list_blocks(source),
+        )
+        self.assertEqual(
+            "".join(merged),
+            "values:\n  - one\n  # - example\n  - two\n",
+        )
+        self.assertEqual(yaml.safe_load("".join(merged))["values"], ["one", "two"])
+
     def test_list_comments_from_config_are_preserved(self):
         source = "allow_networks:\n  - '0.0.0.0/0' # IPv4\n  - '::/0' # IPv6\n"
         merged, _ = merge_yaml.merge(
@@ -56,6 +73,15 @@ class MergeYAMLTests(unittest.TestCase):
         sample = ["rtc_foci:\n", "#  - type: livekit\n", "#    url: https://sample.org\n", "\n", "# Next setting\n", "next: true\n"]
         merged, _ = merge_yaml.merge(sample, yaml.safe_load(source), merge_yaml.list_blocks(source))
         self.assertEqual("".join(merged), source + "\n# Next setting\nnext: true\n")
+
+    def test_less_indented_comment_in_list_stays_a_comment(self):
+        source = "values:\n    - first\n  # - commented example\n    - second\n"
+        user = yaml.safe_load(source)
+        merged, _ = merge_yaml.merge(
+            ["values:\n", "  - old\n"], user, merge_yaml.list_blocks(source)
+        )
+        self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
+        self.assertIn("# - commented example", "".join(merged))
 
     def test_list_does_not_capture_following_section(self):
         source = "section:\n  values:\n    - name: one\n      url: example\n\n  # Following setting\n  next: true\n"

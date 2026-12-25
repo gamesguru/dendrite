@@ -328,6 +328,23 @@ func (s *OutputRoomEventConsumer) producePushEvent(msg *nats.Msg) error {
 	return nil
 }
 
+// newInvitePushMsg wraps an invite embedded in a repaired-state output as the
+// standalone invite output userapi consumes. The repaired-state envelope must
+// not be forwarded unchanged: userapi would ignore it.
+func newInvitePushMsg(roomID string, invite *api.OutputNewInviteEvent) (*nats.Msg, error) {
+	data, err := json.Marshal(api.OutputEvent{
+		Type:           api.OutputTypeNewInviteEvent,
+		NewInviteEvent: invite,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal repaired invite output: %w", err)
+	}
+	msg := &nats.Msg{Header: nats.Header{}, Data: data}
+	msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeNewInviteEvent))
+	msg.Header.Set(jetstream.RoomID, roomID)
+	return msg, nil
+}
+
 // rewriteAsStateDelta turns an event that rewrites a room's state into the
 // difference from the state the sync API already has for the room, if any.
 // The event's state change is written to the stream, and incremental syncs
@@ -600,7 +617,7 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	notifyRegion.SetTag("pdu_position", pduPos)
 	s.pduStream.Advance(pduPos)
 	s.advanceSticky(stickyPos)
-	s.notifier.OnNewEvent(ev, ev.RoomID().String(), nil, types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos}) //nolint:contextcheck
+	s.notifier.OnNewEvent(ctx, ev, ev.RoomID().String(), nil, types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos})
 	notifyRegion.EndRegion()
 
 	return nil
@@ -706,7 +723,7 @@ func (s *OutputRoomEventConsumer) onOldRoomEvent(
 
 	s.pduStream.Advance(pduPos)
 	s.advanceSticky(stickyPos)
-	s.notifier.OnNewEvent(ev, ev.RoomID().String(), nil, types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos}) //nolint:contextcheck
+	s.notifier.OnNewEvent(ctx, ev, ev.RoomID().String(), nil, types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos})
 
 	return nil
 }
@@ -1111,14 +1128,24 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 	if err != nil {
 		return err
 	}
-	for i := range msg.NewInviteEvents {
-		if _, err = s.onNewInviteEvent(ctx, msg.NewInviteEvents[i]); err != nil {
-			return err
-		}
-	}
 	for i := range msg.RetireInviteEvents {
 		if err = s.onRetireInviteEvent(ctx, msg.RetireInviteEvents[i]); err != nil {
 			return err
+		}
+	}
+	for i := range msg.NewInviteEvents {
+		var active bool
+		if active, err = s.onNewInviteEvent(ctx, msg.NewInviteEvents[i]); err != nil {
+			return err
+		}
+		if active {
+			pushMsg, pushErr := newInvitePushMsg(msg.RoomID, &msg.NewInviteEvents[i])
+			if pushErr != nil {
+				return pushErr
+			}
+			if err = s.producePushEvent(pushMsg); err != nil {
+				return err
+			}
 		}
 	}
 	if err = s.notifier.ReloadJoinedUsers(ctx, s.db, msg.RoomID); err != nil {
@@ -1128,7 +1155,7 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 		if s.pduStream != nil {
 			s.pduStream.Advance(joinedPos)
 		}
-		s.notifier.OnNewEvent(nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: joinedPos})
+		s.notifier.OnNewEvent(ctx, nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: joinedPos})
 	}
 	return nil
 }
@@ -1238,7 +1265,7 @@ func (s *OutputRoomEventConsumer) onUnPartialStatedRoom(
 		notifyRegion, _ := zendriteInternal.StartRegion(ctx, "NotifySyncClients")
 		notifyRegion.SetTag("pdu_position", lastPos)
 		s.pduStream.Advance(lastPos)
-		s.notifier.OnNewEvent(nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: lastPos}) //nolint:contextcheck
+		s.notifier.OnNewEvent(ctx, nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: lastPos})
 		notifyRegion.EndRegion()
 	}
 	trace.SetTag("notified_position", lastPos)

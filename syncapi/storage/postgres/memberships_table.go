@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS syncapi_memberships (
 	CONSTRAINT syncapi_memberships_unique UNIQUE (room_id, user_id, membership)
 );
 
+CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx
+    ON syncapi_memberships(stream_pos);
+
 CREATE TABLE IF NOT EXISTS syncapi_membership_history (
     room_id TEXT NOT NULL,
     user_id TEXT NOT NULL,

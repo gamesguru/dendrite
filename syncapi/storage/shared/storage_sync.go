@@ -1019,8 +1019,12 @@ func (d *Database) repairRoomState(
 				if mErr != nil || membership != spec.Join {
 					continue
 				}
+				userID := *stateKey
+				if event.StateKeyResolved != nil {
+					userID = *event.StateKeyResolved
+				}
 				currentMembership, currentEventID, selectErr := d.Memberships.SelectMembershipForUserAtStreamPosition(
-					ctx, txn, roomID, *stateKey, math.MaxInt64,
+					ctx, txn, roomID, userID, math.MaxInt64,
 				)
 				if selectErr != nil {
 					return fmt.Errorf("d.Memberships.SelectMembershipForUserAtStreamPosition: %w", selectErr)

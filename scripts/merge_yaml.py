@@ -232,7 +232,8 @@ def merge(sample_lines, user, user_list_blocks=None):  # pylint: disable=too-man
                             rest = body[source_indent:] if len(body) > source_indent else ""
                             out.append((" " * (indent + 2) + rest if rest else "") + eol)
                         else:
-                            out.append(" " * (indent + 2) + ln[source_indent:])
+                            leading_indent = len(ln) - len(ln.lstrip())
+                            out.append(" " * (indent + 2) + ln[min(source_indent, leading_indent):])
                     if not out[-1].endswith(("\n", "\r")):
                         out[-1] += "\n"
                 else:

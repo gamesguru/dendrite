@@ -179,3 +179,25 @@ func TestRepairedInviteTransitionIsNotified(t *testing.T) {
 		require.Equal(t, repaired, stream.advanced)
 	}
 }
+
+// An invite embedded in a repaired-state output reaches userapi as its own
+// invite output, with the headers userapi routes on and the original event.
+func TestRepairedInvitePushMessage(t *testing.T) {
+	alice := test.NewUser(t)
+	bob := test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	invite := room.CreateEvent(t, alice, spec.MRoomMember, map[string]any{"membership": spec.Invite}, test.WithStateKey(bob.ID))
+
+	msg, err := newInvitePushMsg(room.ID, &api.OutputNewInviteEvent{
+		RoomVersion: room.Version,
+		Event:       invite,
+	})
+	require.NoError(t, err)
+	require.Equal(t, string(api.OutputTypeNewInviteEvent), msg.Header.Get(jetstream.RoomEventType))
+	require.Equal(t, room.ID, msg.Header.Get(jetstream.RoomID))
+	var output api.OutputEvent
+	require.NoError(t, json.Unmarshal(msg.Data, &output))
+	require.Equal(t, api.OutputTypeNewInviteEvent, output.Type)
+	require.NotNil(t, output.NewInviteEvent)
+	require.Equal(t, invite.EventID(), output.NewInviteEvent.Event.EventID())
+}
