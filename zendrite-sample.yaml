@@ -535,7 +535,8 @@ media_api:
     user_agent: "Dendrite (embedbot; facebookexternalhit/1.1; +https://git.nutra.tk)"
     # ip_range_whitelist: ["10.20.0.0/16"]
     # ip_range_blacklist: ["203.0.113.0/24"]
-    max_page_size_bytes: 10485760
+    max_page_size_bytes: 2097152
+    max_image_pixels: 50000000
     cache_duration: 1h
 
 # Configuration for enabling experimental MSCs on this homeserver.

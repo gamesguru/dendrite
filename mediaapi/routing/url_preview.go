@@ -42,6 +42,8 @@ const (
 	urlPreviewTimeout     = 20 * time.Second
 	urlPreviewMaxRedirect = 5
 	urlPreviewUserAgent   = "Dendrite (embedbot; facebookexternalhit/1.1; +https://git.nutra.tk)"
+	urlPreviewAccept      = "text/html, application/xhtml+xml, image/webp, image/jpeg, image/png, image/gif;q=0.9, */*;q=0.8"
+	urlPreviewImageAccept = "image/webp, image/jpeg, image/png, image/gif;q=0.8, */*;q=0.5"
 	// UrlPreviewMaxCache bounds the number of cached previews.
 	urlPreviewMaxCache = 4096
 	// UrlPreviewMaxValue truncates long OpenGraph values.
@@ -238,6 +240,14 @@ func (p *URLPreviewer) store(key string, preview map[string]any) {
 
 // get fetches a URL, failing for error statuses.
 func (p *URLPreviewer) get(ctx context.Context, target *url.URL) (*http.Response, error) {
+	return p.getWithAccept(ctx, target, urlPreviewAccept)
+}
+
+func (p *URLPreviewer) getImage(ctx context.Context, target *url.URL) (*http.Response, error) {
+	return p.getWithAccept(ctx, target, urlPreviewImageAccept)
+}
+
+func (p *URLPreviewer) getWithAccept(ctx context.Context, target *url.URL, accept string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, err
@@ -247,7 +257,7 @@ func (p *URLPreviewer) get(ctx context.Context, target *url.URL) (*http.Response
 		userAgent = urlPreviewUserAgent
 	}
 	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "text/html, application/xhtml+xml, image/*;q=0.9, */*;q=0.8")
+	req.Header.Set("Accept", accept)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -272,6 +282,9 @@ func (p *URLPreviewer) fetch(ctx context.Context, target *url.URL, dev *userapi.
 	preview := map[string]any{}
 	switch {
 	case strings.HasPrefix(mediaType, "image/"):
+		if err = p.checkImageContentLength(resp); err != nil {
+			return nil, err
+		}
 		if err = p.addImage(ctx, preview, resp.Body, mediaType, dev); err != nil {
 			return nil, err
 		}
@@ -306,7 +319,7 @@ func (p *URLPreviewer) fetchImage(ctx context.Context, preview map[string]any, b
 	if err = checkPreviewURL(imageURL); err != nil {
 		return err
 	}
-	resp, err := p.get(ctx, imageURL)
+	resp, err := p.getImage(ctx, imageURL)
 	if err != nil {
 		return err
 	}
@@ -315,42 +328,72 @@ func (p *URLPreviewer) fetchImage(ctx context.Context, preview map[string]any, b
 	if !strings.HasPrefix(mediaType, "image/") {
 		return fmt.Errorf("not an image: %q", mediaType)
 	}
+	if err = p.checkImageContentLength(resp); err != nil {
+		return err
+	}
 	return p.addImage(ctx, preview, resp.Body, mediaType, dev)
+}
+
+func (p *URLPreviewer) maxImageBytes() int64 {
+	limit := int64(p.cfg.MaxFileSizeBytes)
+	if limit <= 0 {
+		return int64(config.DefaultMaxFileSizeBytes)
+	}
+	return limit
+}
+
+func (p *URLPreviewer) checkImageContentLength(resp *http.Response) error {
+	limit := p.maxImageBytes()
+	if resp.ContentLength > limit {
+		return fmt.Errorf("image is too large: Content-Length %d exceeds %d bytes", resp.ContentLength, limit)
+	}
+	return nil
 }
 
 // addImage stores an image as local media and describes it in the preview.
 func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, body io.Reader, mediaType string, dev *userapi.Device) error {
 	// Reading one byte more than allowed tells a too large image apart.
-	limit := int64(p.cfg.MaxFileSizeBytes)
-	if limit <= 0 {
-		limit = int64(config.DefaultMaxFileSizeBytes)
+	limit := p.maxImageBytes()
+	limited := &io.LimitedReader{R: body, N: limit + 1}
+	var data bytes.Buffer
+	imageConfig, _, decodeErr := image.DecodeConfig(io.TeeReader(limited, &data))
+	hasImageConfig := decodeErr == nil && imageConfig.Width > 0 && imageConfig.Height > 0
+	if hasImageConfig {
+		pixels := int64(imageConfig.Width) * int64(imageConfig.Height)
+		maxPixels := p.cfg.URLPreview.MaxPixels()
+		if pixels > maxPixels {
+			return fmt.Errorf("image dimensions %dx%d (%d pixels) exceed max_image_pixels %d", imageConfig.Width, imageConfig.Height, pixels, maxPixels)
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(body, limit+1))
-	if err != nil {
+	// DecodeConfig consumes only the image header. Read the rest while
+	// preserving the bytes it already read so accepted images still upload.
+	if _, err := io.Copy(&data, limited); err != nil {
 		return err
 	}
-	if int64(len(data)) > limit {
+	if int64(data.Len()) > limit {
 		return errors.New("image is too large")
 	}
+	imageBytes := data.Bytes()
+
 	r := &uploadRequest{
 		MediaMetadata: &types.MediaMetadata{
 			Origin:        p.cfg.Matrix.ServerName,
 			ContentType:   types.ContentType(mediaType),
-			FileSizeBytes: types.FileSizeBytes(len(data)),
+			FileSizeBytes: types.FileSizeBytes(len(imageBytes)),
 			UploadName:    "preview",
 			UserID:        types.MatrixUserID(dev.UserID),
 		},
 		Logger: util.GetLogger(ctx).WithFields(log.Fields{"user_id": dev.UserID, "purpose": "url_preview"}),
 	}
-	if resErr := r.doUpload(ctx, bytes.NewReader(data), p.cfg, p.db, p.fileStore, p.thumbs); resErr != nil {
+	if resErr := r.doUpload(ctx, bytes.NewReader(imageBytes), p.cfg, p.db, p.fileStore, p.thumbs); resErr != nil {
 		return fmt.Errorf("storing preview image failed with status %d", resErr.Code)
 	}
 	preview["og:image"] = fmt.Sprintf("mxc://%s/%s", p.cfg.Matrix.ServerName, r.MediaMetadata.MediaID)
 	preview["og:image:type"] = mediaType
-	preview["matrix:image:size"] = len(data)
-	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
-		preview["og:image:width"] = cfg.Width
-		preview["og:image:height"] = cfg.Height
+	preview["matrix:image:size"] = len(imageBytes)
+	if hasImageConfig {
+		preview["og:image:width"] = imageConfig.Width
+		preview["og:image:height"] = imageConfig.Height
 	}
 	return nil
 }

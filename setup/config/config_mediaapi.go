@@ -61,8 +61,11 @@ type URLPreview struct {
 	// IPRangeWhitelist lists non-public CIDR ranges that may be fetched
 	// anyway, such as an internal wiki. The blacklist takes precedence.
 	IPRangeWhitelist []string `yaml:"ip_range_whitelist,omitempty"`
-	// MaxPageSizeBytes caps how much of a page is read. Default: 10 MiB.
+	// MaxPageSizeBytes caps how much of a page is read. Default: 2 MiB.
 	MaxPageSizeBytes FileSizeBytes `yaml:"max_page_size_bytes,omitempty"`
+	// MaxImagePixels caps the pixel count of preview images before they are
+	// stored or thumbnailed. Zero uses the default: 50 million pixels.
+	MaxImagePixels int64 `yaml:"max_image_pixels,omitempty"`
 	// CacheDuration is how long a preview is reused for the same URL.
 	// Default: 1h.
 	CacheDuration time.Duration `yaml:"cache_duration,omitempty"`
@@ -70,7 +73,8 @@ type URLPreview struct {
 
 // Defaults for URL previews, also used when a value is unset.
 const (
-	DefaultURLPreviewMaxPageSizeBytes FileSizeBytes = 10 * 1024 * 1024
+	DefaultURLPreviewMaxPageSizeBytes FileSizeBytes = 2 * 1024 * 1024
+	DefaultURLPreviewMaxImagePixels   int64         = 50_000_000
 	DefaultURLPreviewCacheDuration                  = time.Hour
 )
 
@@ -80,6 +84,14 @@ func (c URLPreview) MaxPageSize() FileSizeBytes {
 		return DefaultURLPreviewMaxPageSizeBytes
 	}
 	return c.MaxPageSizeBytes
+}
+
+// MaxPixels returns the pixel cap for preview images.
+func (c URLPreview) MaxPixels() int64 {
+	if c.MaxImagePixels <= 0 {
+		return DefaultURLPreviewMaxImagePixels
+	}
+	return c.MaxImagePixels
 }
 
 // CacheTTL returns how long a preview is reused.
@@ -253,6 +265,7 @@ func (c *MediaAPI) Verify(configErrs *ConfigErrors) {
 	if _, _, err := c.URLPreview.IPRanges(); err != nil {
 		configErrs.Add(err.Error())
 	}
+	checkPositive(configErrs, "media_api.url_preview.max_image_pixels", c.URLPreview.MaxImagePixels)
 
 	for i, size := range c.ThumbnailSizes {
 		checkPositive(configErrs, fmt.Sprintf("media_api.thumbnail_sizes[%d].width", i), int64(size.Width))

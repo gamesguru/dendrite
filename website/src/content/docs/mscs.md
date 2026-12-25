@@ -197,7 +197,7 @@ For an HTML page it returns the `og:` properties of the page's head, falling bac
 
 Only public addresses are fetched: loopback, private, link-local, carrier-grade NAT and similar addresses are refused with 403 `M_FORBIDDEN`, also after redirects (at most five) and DNS changes, because the check applies to the address being connected to.
 `ip_range_whitelist` allows non-public ranges such as an internal wiki, and `ip_range_blacklist` refuses more ranges and takes precedence.
-Pages are read up to `max_page_size_bytes` (default 10 MiB) and images up to `max_file_size_bytes`; a failed fetch returns 502.
+Pages are read up to `max_page_size_bytes` (default 2 MiB) and images up to `max_file_size_bytes` and `max_image_pixels` (default 50 million pixels); a failed fetch returns 502.
 Previews are cached in memory per URL for `cache_duration` (default `1h`), concurrent requests for the same URL share one fetch, and `ts` is ignored, which the spec allows.
 Set `media_api.url_preview.user_agent` to override the default user agent for page and image requests; for example, `WhatsApp/2` can be tested against sites that return generic previews. Changes take effect after restarting the server. Existing cached previews may remain until they expire or the server restarts, but can be evicted earlier.
 

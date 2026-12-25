@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"net/http"
@@ -50,10 +51,63 @@ func TestURLPreviewUserAgent(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 }
 
+func TestURLPreviewAccept(t *testing.T) {
+	var got []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Accept"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	p := &URLPreviewer{client: server.Client(), cfg: &config.MediaAPI{}}
+	resp, err := p.get(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	resp, err = p.getImage(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, []string{urlPreviewAccept, urlPreviewImageAccept}, got)
+}
+
+type failAfterReader struct {
+	data []byte
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, errors.New("read past image header")
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestURLPreviewRejectsLargeDimensionsBeforeFullRead(t *testing.T) {
+	t.Parallel()
+	img := testPNGSize(t, 500, 500)
+	require.Greater(t, len(img), 128)
+
+	p := &URLPreviewer{cfg: &config.MediaAPI{MaxFileSizeBytes: 1 << 20}}
+	p.cfg.URLPreview.MaxImagePixels = 100
+	err := p.addImage(
+		context.Background(), map[string]any{}, &failAfterReader{data: img[:128]},
+		"image/png", asyncAlice,
+	)
+	require.ErrorContains(t, err, "exceed max_image_pixels")
+}
+
 func testPNG(t *testing.T) []byte {
 	t.Helper()
+	return testPNGSize(t, 3, 2)
+}
+
+func testPNGSize(t *testing.T, width, height int) []byte {
+	t.Helper()
 	var buf bytes.Buffer
-	require.NoError(t, png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 2))))
+	require.NoError(t, png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, width, height))))
 	return buf.Bytes()
 }
 
@@ -62,6 +116,7 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
 	img := testPNG(t)
+	largeImg := testPNGSize(t, 100, 100)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/page", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -84,6 +139,27 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	mux.HandleFunc("/broken-image", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="T"><meta property="og:image" content="/missing.png"></head></html>`))
+	})
+	mux.HandleFunc("/large-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Large image"><meta property="og:image" content="/large-dim.png"></head></html>`))
+	})
+	mux.HandleFunc("/large-dim.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(largeImg)
+	})
+	mux.HandleFunc("/chunked-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Chunked image"><meta property="og:image" content="/chunked.png"></head></html>`))
+	})
+	mux.HandleFunc("/chunked.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		half := len(img) / 2
+		_, _ = w.Write(img[:half])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = w.Write(img[half:])
 	})
 	mux.HandleFunc("/img.png", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -185,6 +261,24 @@ func TestURLPreview(t *testing.T) {
 			assert.Equal(t, map[string]any{"og:title": "T"}, got)
 		})
 
+		t.Run("pixel limit rejects image", func(t *testing.T) {
+			old := p.cfg.URLPreview.MaxImagePixels
+			p.cfg.URLPreview.MaxImagePixels = 100
+			defer func() { p.cfg.URLPreview.MaxImagePixels = old }()
+			code, got := preview(t, p, site.URL+"/large-image")
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, map[string]any{"og:title": "Large image"}, got)
+		})
+
+		t.Run("streaming size limit rejects chunked image", func(t *testing.T) {
+			old := p.cfg.MaxFileSizeBytes
+			p.cfg.MaxFileSizeBytes = 10
+			defer func() { p.cfg.MaxFileSizeBytes = old }()
+			code, got := preview(t, p, site.URL+"/chunked-image")
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, map[string]any{"og:title": "Chunked image"}, got)
+		})
+
 		t.Run("error status", func(t *testing.T) {
 			code, got := preview(t, p, site.URL+"/gone")
 			assert.Equal(t, http.StatusBadGateway, code, got)
@@ -220,6 +314,32 @@ func TestURLPreviewBlockedAddresses(t *testing.T) {
 		}
 		assert.Zero(t, hits.Load(), "blocked addresses must never be contacted")
 	})
+}
+
+func TestURLPreviewImageContentLength(t *testing.T) {
+	t.Parallel()
+	p := &URLPreviewer{cfg: &config.MediaAPI{MaxFileSizeBytes: 100}}
+	for _, tc := range []struct {
+		length int64
+		want   bool
+	}{
+		{length: -1},
+		{length: 0},
+		{length: 50},
+		{length: 100},
+		{length: 101, want: true},
+	} {
+		err := p.checkImageContentLength(&http.Response{ContentLength: tc.length})
+		if tc.want {
+			require.ErrorContains(t, err, "Content-Length 101 exceeds 100 bytes")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+
+	p.cfg.MaxFileSizeBytes = 0
+	err := p.checkImageContentLength(&http.Response{ContentLength: int64(config.DefaultMaxFileSizeBytes) + 1})
+	require.ErrorContains(t, err, "exceeds")
 }
 
 func TestURLPreviewAddressAllowed(t *testing.T) {

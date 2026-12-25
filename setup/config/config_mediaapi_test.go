@@ -47,7 +47,12 @@ func TestURLPreviewConfig(t *testing.T) {
 	c.Defaults(DefaultOpts{})
 	assert.False(t, c.URLPreview.Enabled, "URL previews are opt-in")
 	assert.Equal(t, DefaultURLPreviewMaxPageSizeBytes, c.URLPreview.MaxPageSize())
+	assert.EqualValues(t, 2*1024*1024, c.URLPreview.MaxPageSize())
+	assert.Equal(t, DefaultURLPreviewMaxImagePixels, c.URLPreview.MaxPixels())
 	assert.Equal(t, DefaultURLPreviewCacheDuration, c.URLPreview.CacheTTL())
+
+	c.URLPreview.MaxImagePixels = 1234
+	assert.Equal(t, int64(1234), c.URLPreview.MaxPixels())
 
 	c.URLPreview.IPRangeWhitelist = []string{"10.0.0.0/8", "fd00::/8"}
 	c.URLPreview.IPRangeBlacklist = []string{"10.1.0.0/16"}
