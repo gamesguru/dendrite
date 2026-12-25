@@ -94,6 +94,21 @@ def list_blocks(source):
     """Find block lists in the original config, including their inline comments."""
     lines = source.splitlines(keepends=True)
     blocks = {}
+    # Raw aliases can refer to anchors that the sample does not retain. Use
+    # resolved values for any list containing anchors or aliases.
+    anchor_lines = {
+        token.start_mark.line for token in yaml.scan(source)
+        if isinstance(token, (yaml.AnchorToken, yaml.AliasToken))
+    }
+
+    def scalar_end(node):
+        if isinstance(node, yaml.ScalarNode):
+            return node.end_mark.line if node.style in ("|", ">") else 0
+        if isinstance(node, yaml.SequenceNode):
+            return max((scalar_end(child) for child in node.value), default=0)
+        if isinstance(node, yaml.MappingNode):
+            return max((scalar_end(child) for pair in node.value for child in pair), default=0)
+        return 0
 
     def visit(node, path):
         if isinstance(node, yaml.MappingNode):
@@ -105,12 +120,20 @@ def list_blocks(source):
             if node.end_mark.column:
                 end += 1
             block = lines[start:end]
+            if not block or not block[0].lstrip().startswith("-") or any(
+                line in anchor_lines for line in range(start, end)
+            ):
+                return
             list_indent = len(block[0]) - len(block[0].lstrip())
             for index, line in enumerate(block[1:], 1):
-                if line.strip() and not line.lstrip().startswith("#") and len(line) - len(line.lstrip()) < list_indent:
+                indent = len(line) - len(line.lstrip())
+                if line.strip() and not line.lstrip().startswith("#") and (
+                    indent < list_indent or (indent == list_indent and not line.lstrip().startswith("-"))
+                ):
                     block = block[:index]
                     break
-            while block and (not block[-1].strip() or block[-1].lstrip().startswith("#")):
+            protected_end = scalar_end(node)
+            while len(block) + start > protected_end and block and (not block[-1].strip() or block[-1].lstrip().startswith("#")):
                 block.pop()
             blocks[path] = block
 
@@ -200,7 +223,13 @@ def merge(sample_lines, user, user_list_blocks=None):  # pylint: disable=too-man
                 block = (user_list_blocks or {}).get(path) if isinstance(val, list) else None
                 if block:
                     source_indent = len(block[0]) - len(block[0].lstrip())
-                    out.extend(" " * (indent + 2) + ln[source_indent:] for ln in block)
+                    for ln in block:
+                        if not ln.strip():
+                            out.append(ln.lstrip(" \t"))
+                        else:
+                            out.append(" " * (indent + 2) + ln[source_indent:])
+                    if not out[-1].endswith(("\n", "\r")):
+                        out[-1] += "\n"
                 else:
                     out.append(dump_block(val, indent + 2))
             used.update(p for p, _ in leaves(val, path))

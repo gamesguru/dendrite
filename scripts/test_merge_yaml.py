@@ -8,6 +8,21 @@ import yaml
 
 
 class MergeYAMLTests(unittest.TestCase):
+    def test_list_source_boundaries_and_aliases(self):
+        cases = [
+            ("base: &base hello\nvalues:\n  - *base\n", ["values:\n", "  - old\n"]),
+            ("values: &items\n  - one\n", ["values:\n", "  - old\n"]),
+            ("values:\n- one\nnext: value\n", ["values:\n", "- old\n", "next: old\n"]),
+            ("values:\n  - one", ["values:\n", "  - old\n", "next: true\n"]),
+            ("values:\n  - one\n\n  - two\n", ["values:\n", "  - old\n"]),
+            ("values:\n  - |+\n    hello\n    # literal\n\n\nnext: true\n", ["values:\n", "  - old\n", "next: false\n"]),
+        ]
+        for source, sample in cases:
+            with self.subTest(source=source):
+                user = yaml.safe_load(source)
+                merged, _ = merge_yaml.merge(sample, user, merge_yaml.list_blocks(source))
+                self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
+
     def test_list_comments_from_config_are_preserved(self):
         source = "allow_networks:\n  - '0.0.0.0/0' # IPv4\n  - '::/0' # IPv6\n"
         merged, _ = merge_yaml.merge(
