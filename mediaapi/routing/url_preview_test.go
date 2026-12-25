@@ -41,13 +41,13 @@ func TestURLPreviewUserAgent(t *testing.T) {
 	p := &URLPreviewer{client: server.Client(), cfg: &config.MediaAPI{}}
 	resp, err := p.get(context.Background(), target)
 	require.NoError(t, err)
-	resp.Body.Close()
+	require.NoError(t, resp.Body.Close())
 
 	want = "WhatsApp/2"
 	p.cfg.URLPreview.UserAgent = want
 	resp, err = p.get(context.Background(), target)
 	require.NoError(t, err)
-	resp.Body.Close()
+	require.NoError(t, resp.Body.Close())
 }
 
 func testPNG(t *testing.T) []byte {
