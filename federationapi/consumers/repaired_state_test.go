@@ -35,22 +35,45 @@ import (
 // joinedHostStore keeps the joined hosts of one room, as the database does.
 type joinedHostStore struct {
 	storage.Database
-	hosts map[string]spec.ServerName
+	hosts   map[string]spec.ServerName
+	removed map[string]bool
 }
 
 func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove []string, purge bool) (old []types.JoinedHost, err error) {
 	for id, name := range s.hosts {
 		old = append(old, types.JoinedHost{MemberEventID: id, ServerName: name})
 	}
+	if s.removed == nil {
+		s.removed = make(map[string]bool)
+	}
 	if purge {
+		newIDs := make(map[string]bool, len(add))
+		for _, host := range add {
+			newIDs[host.MemberEventID] = true
+		}
+		for id := range s.hosts {
+			if !newIDs[id] {
+				s.removed[id] = true
+			}
+		}
 		clear(s.hosts)
+		for _, host := range add {
+			delete(s.removed, host.MemberEventID)
+			s.hosts[host.MemberEventID] = host.ServerName
+		}
 	} else {
+		for _, id := range remove {
+			s.removed[id] = true
+		}
+		for _, host := range add {
+			if s.removed[host.MemberEventID] {
+				continue
+			}
+			s.hosts[host.MemberEventID] = host.ServerName
+		}
 		for _, id := range remove {
 			delete(s.hosts, id)
 		}
-	}
-	for _, host := range add {
-		s.hosts[host.MemberEventID] = host.ServerName
 	}
 	return old, nil
 }
@@ -195,6 +218,7 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	}
 	reset := func() {
 		db.hosts = map[string]spec.ServerName{"$creator": "test", otherJoin.EventID(): "other.example"}
+		db.removed = nil
 	}
 
 	// The user joined, changed their name and left before the join is retried.
@@ -228,4 +252,15 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	rewrite.NewRoomEvent.RewritesState = true
 	require.True(t, deliverOutput(t, consumer, 2, rewrite))
 	require.Equal(t, []string{"later.example", "other.example", "test"}, db.names())
+
+	// A join retried before later roomserver events are applied must still add
+	// the server, so events sent during its membership reach it.
+	message := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"msgtype": "m.text", "body": "hello"})
+	reset()
+	rsAPI.current = stateAtLeave
+	require.True(t, deliverOutput(t, consumer, 2, output(join)))
+	require.Equal(t, []string{"later.example", "other.example", "test"}, db.names())
+	require.True(t, deliverOutput(t, consumer, 1, output(message)))
+	require.Eventually(t, func() bool { return slices.Contains(client.sentTo("later.example"), message.EventID()) },
+		5*time.Second, 10*time.Millisecond, "the retried join must allow later messages to reach the server")
 }

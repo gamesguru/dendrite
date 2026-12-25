@@ -65,10 +65,31 @@ func (d *Database) UpdateRoom(
 ) (joinedHosts []types.JoinedHost, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if purgeRoomFirst {
+			oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
+			if err != nil {
+				return fmt.Errorf("d.FederationJoinedHosts.SelectJoinedHostsWithTx: %w", err)
+			}
 			if err = d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
 				return fmt.Errorf("d.FederationJoinedHosts.DeleteJoinedHosts: %w", err)
 			}
+			newHosts := make(map[string]struct{}, len(addHosts))
 			for _, add := range addHosts {
+				newHosts[add.MemberEventID] = struct{}{}
+			}
+			for _, oldHost := range oldHosts {
+				if _, ok := newHosts[oldHost.MemberEventID]; ok {
+					continue
+				}
+				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, oldHost.MemberEventID); err != nil {
+					return err
+				}
+			}
+			for _, add := range addHosts {
+				// A rewrite or repair may bring back a state event which was
+				// removed earlier; it is active again in this state.
+				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
+					return err
+				}
 				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
 					return err
 				}
@@ -78,7 +99,21 @@ func (d *Database) UpdateRoom(
 			if joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID); err != nil {
 				return err
 			}
+			for _, eventID := range removeHosts {
+				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, eventID); err != nil {
+					return err
+				}
+			}
 			for _, add := range addHosts {
+				removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
+				if err != nil {
+					return err
+				}
+				if removed {
+					// A redelivered event must not restore a membership event
+					// which a later processed event has already removed.
+					continue
+				}
 				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
 					return err
 				}
@@ -676,6 +711,9 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if err := d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
 			return fmt.Errorf("failed to purge joined hosts: %w", err)
+		}
+		if err := d.FederationJoinedHosts.DeleteRemovedStateEventsForRoom(ctx, txn, roomID); err != nil {
+			return fmt.Errorf("failed to purge removed state events: %w", err)
 		}
 		if err := d.FederationInboundPeeks.DeleteInboundPeeks(ctx, txn, roomID); err != nil {
 			return fmt.Errorf("failed to purge inbound peeks: %w", err)

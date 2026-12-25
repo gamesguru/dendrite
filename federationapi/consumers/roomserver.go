@@ -316,9 +316,14 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		}
 		addsStateEvents = append(addsStateEvents, eventsRes.Events...)
 	}
-	if redelivered {
+	// A redelivered state rewrite may have been overtaken by other events, so
+	// use the room's current state for its complete replacement. Ordinary
+	// redelivered events keep their own additions: the joined-host store
+	// filters each addition already removed by a later processed event, while
+	// still applying a join whose later leave has not been processed yet.
+	if redelivered && rewritesState {
 		var err error
-		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), addsStateEvents, rewritesState); err != nil {
+		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), addsStateEvents, true); err != nil {
 			return err
 		}
 	}

@@ -35,7 +35,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS federatonsender_joined_hosts_event_id_idx
     ON federationsender_joined_hosts (event_id);
 
 CREATE INDEX IF NOT EXISTS federatonsender_joined_hosts_room_id_idx
-    ON federationsender_joined_hosts (room_id)
+    ON federationsender_joined_hosts (room_id);
+
+-- Removed state event IDs must not be re-added by a redelivered event after
+-- the event which removed them has already been processed.
+CREATE TABLE IF NOT EXISTS federationsender_removed_state_events (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+)
 `
 
 const insertJoinedHostsSQL = "" +
@@ -47,6 +55,19 @@ const deleteJoinedHostsSQL = "" +
 
 const deleteJoinedHostsForRoomSQL = "" +
 	"DELETE FROM federationsender_joined_hosts WHERE room_id = $1"
+
+const insertRemovedStateEventSQL = "" +
+	"INSERT INTO federationsender_removed_state_events (room_id, event_id)" +
+	" VALUES ($1, $2) ON CONFLICT DO NOTHING"
+
+const deleteRemovedStateEventSQL = "" +
+	"DELETE FROM federationsender_removed_state_events WHERE room_id = $1 AND event_id = $2"
+
+const isRemovedStateEventSQL = "" +
+	"SELECT 1 FROM federationsender_removed_state_events WHERE room_id = $1 AND event_id = $2 LIMIT 1"
+
+const deleteRemovedStateEventsForRoomSQL = "" +
+	"DELETE FROM federationsender_removed_state_events WHERE room_id = $1"
 
 const selectJoinedHostsSQL = "" +
 	"SELECT event_id, server_name FROM federationsender_joined_hosts" +
@@ -77,6 +98,10 @@ type joinedHostsStatements struct {
 	selectRoomsWithJoinedHostsStmt                    *sql.Stmt
 	selectJoinedHostsForRoomsStmt                     *sql.Stmt
 	selectJoinedHostsForRoomsExcludingBlacklistedStmt *sql.Stmt
+	insertRemovedStateEventStmt                       *sql.Stmt
+	deleteRemovedStateEventStmt                       *sql.Stmt
+	isRemovedStateEventStmt                           *sql.Stmt
+	deleteRemovedStateEventsForRoomStmt               *sql.Stmt
 }
 
 func NewPostgresJoinedHostsTable(db *sql.DB) (s *joinedHostsStatements, err error) {
@@ -96,6 +121,10 @@ func NewPostgresJoinedHostsTable(db *sql.DB) (s *joinedHostsStatements, err erro
 		{&s.selectRoomsWithJoinedHostsStmt, selectRoomsWithJoinedHostsSQL},
 		{&s.selectJoinedHostsForRoomsStmt, selectJoinedHostsForRoomsSQL},
 		{&s.selectJoinedHostsForRoomsExcludingBlacklistedStmt, selectJoinedHostsForRoomsExcludingBlacklistedSQL},
+		{&s.insertRemovedStateEventStmt, insertRemovedStateEventSQL},
+		{&s.deleteRemovedStateEventStmt, deleteRemovedStateEventSQL},
+		{&s.isRemovedStateEventStmt, isRemovedStateEventSQL},
+		{&s.deleteRemovedStateEventsForRoomStmt, deleteRemovedStateEventsForRoomSQL},
 	}.Prepare(db)
 }
 
@@ -139,6 +168,42 @@ func (s *joinedHostsStatements) DeleteJoinedHostsForRoom(
 	ctx context.Context, txn *sql.Tx, roomID string,
 ) error {
 	stmt := sqlutil.TxStmt(txn, s.deleteJoinedHostsForRoomStmt)
+	_, err := stmt.ExecContext(ctx, roomID)
+	return err
+}
+
+func (s *joinedHostsStatements) InsertRemovedStateEvent(
+	ctx context.Context, txn *sql.Tx, roomID, eventID string,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.insertRemovedStateEventStmt)
+	_, err := stmt.ExecContext(ctx, roomID, eventID)
+	return err
+}
+
+func (s *joinedHostsStatements) DeleteRemovedStateEvent(
+	ctx context.Context, txn *sql.Tx, roomID, eventID string,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.deleteRemovedStateEventStmt)
+	_, err := stmt.ExecContext(ctx, roomID, eventID)
+	return err
+}
+
+func (s *joinedHostsStatements) IsRemovedStateEvent(
+	ctx context.Context, txn *sql.Tx, roomID, eventID string,
+) (bool, error) {
+	stmt := sqlutil.TxStmt(txn, s.isRemovedStateEventStmt)
+	rows, err := stmt.QueryContext(ctx, roomID, eventID)
+	if err != nil {
+		return false, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "IsRemovedStateEvent: rows.close() failed")
+	return rows.Next(), rows.Err()
+}
+
+func (s *joinedHostsStatements) DeleteRemovedStateEventsForRoom(
+	ctx context.Context, txn *sql.Tx, roomID string,
+) error {
+	stmt := sqlutil.TxStmt(txn, s.deleteRemovedStateEventsForRoomStmt)
 	_, err := stmt.ExecContext(ctx, roomID)
 	return err
 }
