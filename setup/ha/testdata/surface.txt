@@ -41,6 +41,8 @@ column federationsender_queue_pdus | server_name | text | NO |
 column federationsender_queue_pdus | transaction_id | text | NO |
 column federationsender_relay_servers | relay_server_name | text | NO |
 column federationsender_relay_servers | server_name | text | NO |
+column federationsender_removed_state_events | event_id | text | NO |
+column federationsender_removed_state_events | room_id | text | NO |
 column federationsender_retry_state | failure_count | integer | NO | 0
 column federationsender_retry_state | retry_until | bigint | NO | 0
 column federationsender_retry_state | server_name | text | NO |
@@ -587,6 +589,7 @@ index federationsender_queue_pdus | federationsender_queue_pdus_pdus_json_nid_id
 index federationsender_queue_pdus | federationsender_queue_pdus_server_name_idx | CREATE INDEX federationsender_queue_pdus_server_name_idx ON public.federationsender_queue_pdus USING btree (server_name)
 index federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | CREATE UNIQUE INDEX federationsender_relay_server_server_name_relay_server_name_key ON public.federationsender_relay_servers USING btree (server_name, relay_server_name)
 index federationsender_relay_servers | federationsender_relay_servers_server_name_idx | CREATE INDEX federationsender_relay_servers_server_name_idx ON public.federationsender_relay_servers USING btree (server_name)
+index federationsender_removed_state_events | federationsender_removed_state_events_pkey | CREATE UNIQUE INDEX federationsender_removed_state_events_pkey ON public.federationsender_removed_state_events USING btree (room_id, event_id)
 index federationsender_retry_state | federationsender_retry_state_pkey | CREATE UNIQUE INDEX federationsender_retry_state_pkey ON public.federationsender_retry_state USING btree (server_name)
 index keydb_server_key_bodies | keydb_server_key_bodies_name_and_key_id | CREATE INDEX keydb_server_key_bodies_name_and_key_id ON public.keydb_server_key_bodies USING btree (server_name_and_key_id)
 index keydb_server_key_bodies | keydb_server_key_bodies_pkey | CREATE UNIQUE INDEX keydb_server_key_bodies_pkey ON public.keydb_server_key_bodies USING btree (server_name, server_key_id, server_key)
@@ -792,6 +795,7 @@ constraint federationsender_notary_server_keys_metadata | federationsender_notar
 constraint federationsender_notary_server_keys_retention | federationsender_notary_server_keys_rete_server_name_key_id_key | UNIQUE (server_name, key_id)
 constraint federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | UNIQUE (room_id, server_name, peek_id)
 constraint federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | UNIQUE (server_name, relay_server_name)
+constraint federationsender_removed_state_events | federationsender_removed_state_events_pkey | PRIMARY KEY (room_id, event_id)
 constraint federationsender_retry_state | federationsender_retry_state_pkey | PRIMARY KEY (server_name)
 constraint keydb_server_key_bodies | keydb_server_key_bodies_pkey | PRIMARY KEY (server_name, server_key_id, server_key)
 constraint keydb_server_keys | keydb_server_keys_unique | UNIQUE (server_name, server_key_id)

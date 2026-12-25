@@ -39,7 +39,7 @@ func mustCreateFederationDatabase(t *testing.T, dbType test.DBType) (storage.Dat
 
 func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
-		db, closeDB := mustCreateFederationDatabase(t, dbType) //nolint:contextcheck
+		db, closeDB := mustCreateFederationDatabase(t, dbType)
 		defer closeDB()
 		ctx := context.Background()
 		const roomID = "!room:test"

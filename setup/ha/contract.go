@@ -106,9 +106,11 @@ var release = Contract{
 // whether a delayed event was scheduled through the stable MSC4140 endpoint.
 // An older build ignores the flag and lets anyone holding a delay ID manage
 // any event through the unstable endpoints, including stable ones, so level
-// 35 only rolls back to itself.
+// 35 only rolls back to itself. Level 36 adds the
+// federationsender_removed_state_events table so a redelivered event cannot
+// restore a membership event already removed; older builds ignore it.
 const (
-	releaseLevel           = 35
+	releaseLevel           = 36
 	rollbackToLevel        = 35
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22
