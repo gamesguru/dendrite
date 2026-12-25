@@ -90,7 +90,37 @@ def leaves(v, path=()):
         yield path, v
 
 
-def merge(sample_lines, user):  # pylint: disable=too-many-locals
+def list_blocks(source):
+    """Find block lists in the original config, including their inline comments."""
+    lines = source.splitlines(keepends=True)
+    blocks = {}
+
+    def visit(node, path):
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    visit(value, path + (key.value,))
+        elif isinstance(node, yaml.SequenceNode) and not node.flow_style and node.value:
+            start, end = node.start_mark.line, node.end_mark.line
+            if node.end_mark.column:
+                end += 1
+            block = lines[start:end]
+            list_indent = len(block[0]) - len(block[0].lstrip())
+            for index, line in enumerate(block[1:], 1):
+                if line.strip() and not line.lstrip().startswith("#") and len(line) - len(line.lstrip()) < list_indent:
+                    block = block[:index]
+                    break
+            while block and (not block[-1].strip() or block[-1].lstrip().startswith("#")):
+                block.pop()
+            blocks[path] = block
+
+    root = yaml.compose(source)
+    if root is not None:
+        visit(root, ())
+    return blocks
+
+
+def merge(sample_lines, user, user_list_blocks=None):  # pylint: disable=too-many-locals
     """Overlay user values onto the sample lines; return (lines, used paths)."""
     out, stack, used = [], [], set()
     i, n = 0, len(sample_lines)
@@ -167,9 +197,20 @@ def merge(sample_lines, user):  # pylint: disable=too-many-locals
                 else f"{' ' * indent}{key}: {'[]' if isinstance(val, list) else '{}'}{comment}\n"
             )
             if val:
-                out.append(dump_block(val, indent + 2))
+                block = (user_list_blocks or {}).get(path) if isinstance(val, list) else None
+                if block:
+                    source_indent = len(block[0]) - len(block[0].lstrip())
+                    out.extend(" " * (indent + 2) + ln[source_indent:] for ln in block)
+                else:
+                    out.append(dump_block(val, indent + 2))
             used.update(p for p, _ in leaves(val, path))
             i = child_end
+            # Drop a directly following commented-out list example from the
+            # sample once an actual list has replaced it.
+            if isinstance(val, list) and i < n and re.match(r"^\s*#\s*-\s", sample_lines[i]):
+                i += 1
+                while i < n and re.match(r"^\s*#\s{2,}\S", sample_lines[i]):
+                    i += 1
         else:
             out.append(line)  # dict with sample children: recurse into them
             i += 1
@@ -186,10 +227,11 @@ def main():
     ap.add_argument("-o", "--output", default="dendrite.merged.yaml")
     a = ap.parse_args()
     with open(a.config, encoding="utf-8") as f:
-        user = yaml.safe_load(f) or {}
+        source = f.read()
+    user = yaml.safe_load(source) or {}
     with open(a.sample, encoding="utf-8") as f:
         lines = f.readlines()
-    out, used = merge(lines, user)
+    out, used = merge(lines, user, list_blocks(source))
     missing = [
         p
         for p, _ in leaves(user)
