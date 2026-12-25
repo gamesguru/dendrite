@@ -350,6 +350,15 @@ func (p *URLPreviewer) checkImageContentLength(resp *http.Response) error {
 	return nil
 }
 
+func imagePixelsExceed(width, height int, maxPixels int64) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	// Divide rather than multiplying so untrusted image dimensions cannot
+	// overflow int64 and bypass the limit.
+	return int64(width) > maxPixels/int64(height)
+}
+
 // addImage stores an image as local media and describes it in the preview.
 func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, body io.Reader, mediaType string, dev *userapi.Device) error {
 	// Reading one byte more than allowed tells a too large image apart.
@@ -359,10 +368,9 @@ func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, bod
 	imageConfig, _, decodeErr := image.DecodeConfig(io.TeeReader(limited, &data))
 	hasImageConfig := decodeErr == nil && imageConfig.Width > 0 && imageConfig.Height > 0
 	if hasImageConfig {
-		pixels := int64(imageConfig.Width) * int64(imageConfig.Height)
 		maxPixels := p.cfg.URLPreview.MaxPixels()
-		if pixels > maxPixels {
-			return fmt.Errorf("image dimensions %dx%d (%d pixels) exceed max_image_pixels %d", imageConfig.Width, imageConfig.Height, pixels, maxPixels)
+		if imagePixelsExceed(imageConfig.Width, imageConfig.Height, maxPixels) {
+			return fmt.Errorf("image dimensions %dx%d exceed max_image_pixels %d", imageConfig.Width, imageConfig.Height, maxPixels)
 		}
 	}
 	// DecodeConfig consumes only the image header. Read the rest while

@@ -85,6 +85,29 @@ func (r *failAfterReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func TestImagePixelsExceed(t *testing.T) {
+	t.Parallel()
+	const maxPixels = int64(50_000_000)
+	maxInt := int(^uint(0) >> 1)
+	for name, tc := range map[string]struct {
+		width, height int
+		want          bool
+	}{
+		"small":                 {width: 640, height: 480},
+		"at limit":              {width: 5000, height: 10000},
+		"over limit":            {width: 7072, height: 7071, want: true},
+		"single huge dimension": {width: 50_000_001, height: 1, want: true},
+		"overflowing product": {
+			width: maxInt, height: maxInt, want: true,
+		},
+		"invalid dimensions": {width: 0, height: 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, imagePixelsExceed(tc.width, tc.height, maxPixels))
+		})
+	}
+}
+
 func TestURLPreviewRejectsLargeDimensionsBeforeFullRead(t *testing.T) {
 	t.Parallel()
 	img := testPNGSize(t, 500, 500)
