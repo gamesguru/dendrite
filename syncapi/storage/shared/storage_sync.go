@@ -936,64 +936,17 @@ func (d *Database) RepairRoomState(
 		if err != nil {
 			return fmt.Errorf("d.CurrentRoomState.SelectRoomStateEventIDs: %w", err)
 		}
-		currentEvents, err := d.CurrentRoomState.SelectCurrentState(ctx, txn, roomID, &synctypes.StateFilter{}, nil)
-		if err != nil {
-			return fmt.Errorf("d.CurrentRoomState.SelectCurrentState: %w", err)
-		}
-		currentRows, err := d.CurrentRoomState.SelectEventsWithEventIDs(ctx, txn, currentIDs)
-		if err != nil {
-			return fmt.Errorf("d.CurrentRoomState.SelectEventsWithEventIDs: %w", err)
-		}
-		// A redelivered repair snapshot predates any state output processed after
-		// the repair position. Compare consumer output stream positions, not room
-		// topology, so a later-processed event with lower topology is preserved.
-		addedAt := make(map[string]types.StreamPosition, len(currentRows))
-		for _, row := range currentRows {
-			addedAt[row.EventID()] = row.StreamPosition
-		}
-		newerThanRepair := func(eventID string) bool {
-			position, ok := addedAt[eventID]
-			return ok && position > pos
-		}
-		currentByKey := make(map[gomatrixserverlib.StateKeyTuple]*rstypes.HeaderedEvent, len(currentEvents))
-		for _, event := range currentEvents {
-			if event.StateKey() == nil {
-				continue
-			}
-			key := gomatrixserverlib.StateKeyTuple{EventType: event.Type(), StateKey: *event.StateKey()}
-			currentByKey[key] = event
-		}
 		stale := make(map[string]struct{}, len(currentIDs))
 		for _, id := range currentIDs {
 			stale[id] = struct{}{}
 		}
 		var added []*rstypes.HeaderedEvent
 		for _, event := range stateEvents {
-			if event.StateKey() == nil {
-				continue
-			}
-			key := gomatrixserverlib.StateKeyTuple{EventType: event.Type(), StateKey: *event.StateKey()}
-			current := currentByKey[key]
-			if current != nil {
-				if current.EventID() == event.EventID() {
-					delete(stale, event.EventID())
-					continue
-				}
-				if newerThanRepair(current.EventID()) {
-					delete(stale, current.EventID())
-					continue
-				}
-			}
 			if _, ok := stale[event.EventID()]; ok {
 				delete(stale, event.EventID())
 				continue
 			}
 			added = append(added, event)
-		}
-		for id := range stale {
-			if newerThanRepair(id) {
-				delete(stale, id)
-			}
 		}
 		return d.updateRoomState(ctx, txn, slices.Collect(maps.Keys(stale)), added, pos, depth)
 	})

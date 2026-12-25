@@ -32,6 +32,11 @@ type QueryLatestEventsAndStateRequest struct {
 	// If this list is empty or nil then *ALL* current state events are returned.
 	StateToFetch       []gomatrixserverlib.StateKeyTuple `json:"state_to_fetch"`
 	IncludeMaxEventNID bool                              `json:"include_max_event_nid,omitempty"`
+	// AfterPendingUpdate waits for an update of the room which is in progress
+	// before reading. An update's output is published before the update is
+	// committed, so without this a consumer can read a state which is older
+	// than the output it has already received.
+	AfterPendingUpdate bool `json:"after_pending_update,omitempty"`
 }
 
 // QueryLatestEventsAndStateResponse is a response to QueryLatestEventsAndState

@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"sort"
 	"testing"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
@@ -22,7 +21,6 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/types"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
-	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/test"
 )
@@ -36,35 +34,6 @@ type recordingRepairStore struct {
 func (s *recordingRepairStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, _ []string, purge bool) ([]types.JoinedHost, error) {
 	s.hosts, s.purged = add, purge
 	return nil, nil
-}
-
-type mapRepairStore struct {
-	storage.Database
-	hosts map[string]spec.ServerName
-}
-
-func (s *mapRepairStore) UpdateRoom(
-	_ context.Context, _ string, add []types.JoinedHost, remove []string, purge bool,
-) ([]types.JoinedHost, error) {
-	if s.hosts == nil || purge {
-		s.hosts = map[string]spec.ServerName{}
-	}
-	for _, host := range add {
-		s.hosts[host.MemberEventID] = host.ServerName
-	}
-	for _, id := range remove {
-		delete(s.hosts, id)
-	}
-	return nil, nil
-}
-
-func (s *mapRepairStore) serverNames() []spec.ServerName {
-	result := make([]spec.ServerName, 0, len(s.hosts))
-	for _, server := range s.hosts {
-		result = append(result, server)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
-	return result
 }
 
 type repairedStateRoomserverAPI struct {
@@ -86,8 +55,9 @@ func (f *repairedStateRoomserverAPI) QueryUserIDForSender(_ context.Context, _ s
 	return spec.NewUserID(string(senderID), true)
 }
 
-// A repaired state updates the joined hosts with the state in the message,
-// merges them into existing hosts, and is retried if that state can't be read.
+// A repaired state replaces the joined hosts with those of the state in the
+// message, even if the roomserver is already ahead of it, and is retried if that
+// state can't be read.
 func TestRepairedStateReplacesJoinedHosts(t *testing.T) {
 	user := test.NewUser(t)
 	room := test.NewRoom(t, user)
@@ -119,87 +89,9 @@ func TestRepairedStateReplacesJoinedHosts(t *testing.T) {
 	require.False(t, db.purged)
 
 	require.True(t, deliver(stateIDs))
-	require.False(t, db.purged, "repairs merge into the existing joined hosts instead of replacing them")
+	require.True(t, db.purged)
 	require.Len(t, db.hosts, 1)
 	require.NotEqual(t, spec.ServerName("later.example"), db.hosts[0].ServerName)
-}
-
-// A delayed or retried repair must not remove a join processed after it or
-// resurrect a membership removed by a later event. Corrected repairs must not
-// be blocked behind an earlier invalid repair.
-func TestRepairedStateRetryOrdering(t *testing.T) {
-	user := test.NewUser(t)
-	room := test.NewRoom(t, user)
-	var initialIDs []string
-	for _, ev := range room.CurrentState() {
-		initialIDs = append(initialIDs, ev.EventID())
-	}
-	later := test.NewUser(t, test.WithSigningServer("later.example", "ed25519:later", test.PrivateKeyB))
-	join := room.CreateAndInsert(t, later, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(later.ID))
-	leave := room.CreateAndInsert(t, later, spec.MRoomMember, map[string]any{"membership": spec.Leave}, test.WithStateKey(later.ID))
-
-	send := func(c *OutputRoomEventConsumer, out api.OutputEvent) bool {
-		data, err := json.Marshal(out)
-		require.NoError(t, err)
-		msg := &nats.Msg{Data: data, Header: nats.Header{}}
-		msg.Header.Set(jetstream.RoomEventType, string(out.Type))
-		return c.onMessage(t.Context(), []*nats.Msg{msg})
-	}
-	event := func(ev *rstypes.HeaderedEvent, removes ...string) api.OutputEvent {
-		return api.OutputEvent{Type: api.OutputTypeNewRoomEvent, NewRoomEvent: &api.OutputNewRoomEvent{
-			Event: ev, AddsStateEventIDs: []string{ev.EventID()}, RemovesStateEventIDs: removes,
-			SendAsServer: api.DoNotSendToOtherServers,
-		}}
-	}
-	repair := func(ids []string) api.OutputEvent {
-		return api.OutputEvent{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{
-			RoomID: room.ID, LatestEventID: "$latest", StateEventIDs: ids,
-		}}
-	}
-	fresh := func(db *mapRepairStore) (*OutputRoomEventConsumer, *repairedStateRoomserverAPI) {
-		rs := &repairedStateRoomserverAPI{state: room.Events()}
-		c := &OutputRoomEventConsumer{
-			ctx: t.Context(), rsAPI: rs, db: db, sticky: newStickyTracker(),
-			cfg: &config.FederationAPI{Matrix: &config.Global{}},
-		}
-		return c, rs
-	}
-
-	t.Run("restart preserves later join", func(t *testing.T) {
-		db := &mapRepairStore{}
-		c, rs := fresh(db)
-		rs.err = errors.New("unavailable")
-		require.False(t, send(c, repair(initialIDs)))
-		c, _ = fresh(db)
-		require.True(t, send(c, event(join)))
-		require.True(t, send(c, repair(initialIDs)))
-		require.Contains(t, db.serverNames(), spec.ServerName("later.example"))
-		require.Contains(t, db.serverNames(), spec.ServerName("test"))
-	})
-
-	t.Run("stale join redelivery does not undo later leave", func(t *testing.T) {
-		db := &mapRepairStore{}
-		c, rs := fresh(db)
-		rs.err = errors.New("unavailable")
-		require.False(t, send(c, repair(initialIDs)))
-		rs.err = nil
-		require.True(t, send(c, event(join)))
-		require.True(t, send(c, repair(initialIDs)))
-		require.True(t, send(c, event(leave, join.EventID())))
-		require.NotContains(t, db.serverNames(), spec.ServerName("later.example"))
-		require.True(t, send(c, event(join)), "stale redelivery is acknowledged and discarded")
-		require.NotContains(t, db.serverNames(), spec.ServerName("later.example"))
-		require.Contains(t, db.serverNames(), spec.ServerName("test"))
-	})
-
-	t.Run("corrected repair is not blocked by failed repair", func(t *testing.T) {
-		db := &mapRepairStore{}
-		c, _ := fresh(db)
-		require.False(t, send(c, repair(append([]string{"$missing"}, initialIDs...))))
-		require.True(t, send(c, repair(initialIDs)))
-		require.True(t, send(c, event(join)))
-		require.Contains(t, db.serverNames(), spec.ServerName("later.example"))
-	})
 }
 
 func TestCombineNoOp(t *testing.T) {

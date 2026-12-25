@@ -24,6 +24,50 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
 
+// RepairedStateAPI is the part of the roomserver API RepairedStateEvents needs.
+type RepairedStateAPI interface {
+	QueryLatestEventsAndStateAPI
+	QueryEventsByID(ctx context.Context, req *QueryEventsByIDRequest, res *QueryEventsByIDResponse) error
+}
+
+// RepairedStateEvents returns the state events a consumer must replace its copy
+// of a repaired room's state with. If there are none, there is nothing to apply.
+//
+// The first delivery of a repair comes after all earlier output and before all
+// later output. It must be given the state in the message: the roomserver's
+// current state can be ahead of it, and the next event's changes are relative to
+// the message. Once a repair is redelivered, later output may already have been
+// applied, and the state in the message would undo it. From then on the
+// roomserver's current state is used, which is right however late the repair is.
+func RepairedStateEvents(
+	ctx context.Context, rsAPI RepairedStateAPI, repair OutputRepairedState, redelivered bool,
+) ([]*types.HeaderedEvent, error) {
+	if len(repair.StateEventIDs) == 0 {
+		// Sent by a build which didn't include the state. No room has none.
+		logrus.WithField("room_id", repair.RoomID).Warn("Ignoring a state repair without state; repeat the repair")
+		return nil, nil
+	}
+	if redelivered {
+		res := &QueryLatestEventsAndStateResponse{}
+		if err := rsAPI.QueryLatestEventsAndState(ctx, &QueryLatestEventsAndStateRequest{
+			RoomID: repair.RoomID, AfterPendingUpdate: true,
+		}, res); err != nil {
+			return nil, fmt.Errorf("rsAPI.QueryLatestEventsAndState: %w", err)
+		}
+		// There are none if the room was purged since.
+		return res.StateEvents, nil
+	}
+	res := &QueryEventsByIDResponse{}
+	if err := rsAPI.QueryEventsByID(ctx, &QueryEventsByIDRequest{RoomID: repair.RoomID, EventIDs: repair.StateEventIDs}, res); err != nil {
+		return nil, fmt.Errorf("rsAPI.QueryEventsByID: %w", err)
+	}
+	if len(res.Events) != 0 && len(res.Events) != len(repair.StateEventIDs) {
+		return nil, fmt.Errorf("got %d of %d state events", len(res.Events), len(repair.StateEventIDs))
+	}
+	// There are none if the room was purged since.
+	return res.Events, nil
+}
+
 // SendEvents to the roomserver The events are written with KindNew.
 func SendEvents(
 	ctx context.Context, rsAPI InputRoomEventsAPI,

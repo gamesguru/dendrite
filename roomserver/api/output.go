@@ -323,18 +323,12 @@ type OutputRejectedEvents struct {
 // OutputRepairedState tells consumers to replace their copy of a room's current
 // state with the one an administrator repaired. It is the whole state rather than
 // a difference, so that a repeated repair fixes a consumer whose copy is stale
-// even if the roomserver's state is already right. Consumers must not read the
-// roomserver's current state instead: it can be ahead of this message, and the
-// next room event's changes are relative to the state given here.
+// even if the roomserver's state is already right. Consumers read it with
+// RepairedStateEvents.
 type OutputRepairedState struct {
 	RoomID string `json:"room_id"`
 	// The newest of the room's latest events, which dates the change.
 	LatestEventID string `json:"latest_event_id"`
 	// The event IDs of the room's entire repaired state.
 	StateEventIDs []string `json:"state_event_ids"`
-	// The state entries added and removed by this repair, relative to the
-	// state before it. Consumers apply these as a delta so a redelivered repair
-	// does not overwrite membership changes processed after it.
-	AddsStateEventIDs    []string `json:"adds_state_event_ids,omitempty"`
-	RemovesStateEventIDs []string `json:"removes_state_event_ids,omitempty"`
 }

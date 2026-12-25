@@ -203,8 +203,8 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 // ApplyStateChange is how a room's state changes, both for a new event and for a
 // repair. It updates the memberships for the removed and added state, has the
 // caller store the new state, then publishes the caller's output after any invite
-// changes. The room must be locked by updater. It reports whether a local user
-// left.
+// changes. The room must be locked by updater. If repaired is set, retired invites
+// are marked as such. It reports whether a local user left.
 //
 // PostgreSQL rolls back the updater's transaction if publishing fails. SQLite
 // updaters normally have no transaction, so callers that need rollback (state
@@ -225,11 +225,9 @@ func (r *Inputer) ApplyStateChange(
 		if updates, localLeft, err = r.UpdateMemberships(ctx, updater, removed, added); err != nil {
 			return false, fmt.Errorf("r.UpdateMemberships: %w", err)
 		}
-		if repaired {
-			for i := range updates {
-				if updates[i].RetireInviteEvent != nil {
-					updates[i].RetireInviteEvent.Repaired = true
-				}
+		for i := range updates {
+			if updates[i].RetireInviteEvent != nil {
+				updates[i].RetireInviteEvent.Repaired = repaired
 			}
 		}
 	}

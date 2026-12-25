@@ -261,7 +261,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			return true // non-fatal, as otherwise we end up in a loop of trying to purge the room
 		}
 	case api.OutputTypeRepairedState:
-		err = s.onRepairedState(s.ctx, *output.RepairedState) //nolint:contextcheck
+		err = s.onRepairedState(s.ctx, *output.RepairedState, jetstream.Redelivered(msg)) //nolint:contextcheck
 	case api.OutputTypeUnPartialStatedRoom:
 		err = s.onUnPartialStatedRoom(s.ctx, *output.UnPartialStatedRoom) //nolint:contextcheck
 	case api.OutputTypeRejectedEvents:
@@ -1079,43 +1079,33 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 // Incremental syncs read state changes from the event stream, which a repair
 // adds nothing to, so clients see it on their next initial sync.
 func (s *OutputRoomEventConsumer) onRepairedState(
-	ctx context.Context, msg api.OutputRepairedState,
+	ctx context.Context, msg api.OutputRepairedState, redelivered bool,
 ) error {
-	logger := log.WithField("room_id", msg.RoomID)
-	if len(msg.StateEventIDs) == 0 {
-		// Sent by a build which didn't include the state. No room has none.
-		logger.Warn("Ignoring a state repair without state; repeat the repair")
+	stateEvents, err := api.RepairedStateEvents(ctx, s.rsAPI, msg, redelivered)
+	if err != nil {
+		return fmt.Errorf("api.RepairedStateEvents: %w", err)
+	}
+	if len(stateEvents) == 0 {
 		return nil
 	}
-	res := &api.QueryEventsByIDResponse{}
-	if err := s.rsAPI.QueryEventsByID(ctx, &api.QueryEventsByIDRequest{RoomID: msg.RoomID, EventIDs: msg.StateEventIDs}, res); err != nil {
-		return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
-	}
-	if len(res.Events) == 0 {
-		// The room was purged since.
-		return nil
-	}
-	if len(res.Events) != len(msg.StateEventIDs) {
-		return fmt.Errorf("got %d of %d state events", len(res.Events), len(msg.StateEventIDs))
-	}
-	if err := s.updateStateEvents(ctx, res.Events); err != nil {
+	if err = s.updateStateEvents(ctx, stateEvents); err != nil {
 		return err
 	}
 	visibility := gomatrixserverlib.HistoryVisibilityShared
-	for _, event := range res.Events {
+	for _, event := range stateEvents {
 		if event.Type() == spec.MRoomHistoryVisibility && event.StateKeyEquals("") {
 			if v, err := event.HistoryVisibility(); err == nil {
 				visibility = v
 			}
 		}
 	}
-	for _, event := range res.Events {
+	for _, event := range stateEvents {
 		event.Visibility = visibility
 	}
-	err := s.db.RepairRoomState(ctx, msg.RoomID, msg.LatestEventID, res.Events)
+	err = s.db.RepairRoomState(ctx, msg.RoomID, msg.LatestEventID, stateEvents)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Retrying cannot help and would hold up the events of every other room.
-		logger.Error("Not repairing the sync API's room state: it has no events of the room")
+		log.WithField("room_id", msg.RoomID).Error("Not repairing the sync API's room state: it has no events of the room")
 		return nil
 	}
 	if err != nil {

@@ -1,0 +1,181 @@
+// Copyright 2026 The Zendrite Authors
+//
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
+// Please see LICENSE files in the repository root for full details.
+
+package consumers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/gamesguru/gomatrixserverlib"
+	"github.com/gamesguru/gomatrixserverlib/fclient"
+	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
+
+	"codefloe.com/pat-s/zendrite/internal/sqlutil"
+	"codefloe.com/pat-s/zendrite/roomserver/api"
+	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
+	"codefloe.com/pat-s/zendrite/setup/config"
+	"codefloe.com/pat-s/zendrite/setup/jetstream"
+	"codefloe.com/pat-s/zendrite/syncapi/notifier"
+	"codefloe.com/pat-s/zendrite/syncapi/storage"
+	"codefloe.com/pat-s/zendrite/syncapi/streams"
+	"codefloe.com/pat-s/zendrite/syncapi/types"
+	"codefloe.com/pat-s/zendrite/test"
+)
+
+type repairedStateRoomserverAPI struct {
+	api.SyncRoomserverAPI
+	events, current []*rstypes.HeaderedEvent
+	err             error
+}
+
+func (f *repairedStateRoomserverAPI) QueryEventsByID(_ context.Context, req *api.QueryEventsByIDRequest, res *api.QueryEventsByIDResponse) error {
+	for _, ev := range f.events {
+		if slices.Contains(req.EventIDs, ev.EventID()) {
+			res.Events = append(res.Events, syncEvent(ev))
+		}
+	}
+	return f.err
+}
+
+func (f *repairedStateRoomserverAPI) QueryLatestEventsAndState(_ context.Context, req *api.QueryLatestEventsAndStateRequest, res *api.QueryLatestEventsAndStateResponse) error {
+	if !req.AfterPendingUpdate {
+		return errors.New("the state can predate output which was already received")
+	}
+	for _, ev := range f.current {
+		res.StateEvents = append(res.StateEvents, syncEvent(ev))
+	}
+	return nil
+}
+
+func (*repairedStateRoomserverAPI) QueryUserIDForSender(_ context.Context, _ spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	return spec.NewUserID(string(senderID), true)
+}
+
+func syncEvent(ev *rstypes.HeaderedEvent) *rstypes.HeaderedEvent {
+	c := *ev
+	c.StateKeyResolved = c.StateKey()
+	return &c
+}
+
+// A repair which is redelivered after later state was processed must not undo
+// that state, wherever the state is in the room's topology. It must still
+// replace wrong state, even if that was stored after the room's latest event.
+func TestRedeliveredRepairKeepsLaterState(t *testing.T) {
+	alice := test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	state := func(evType, value string) *rstypes.HeaderedEvent {
+		return room.CreateEvent(t, alice, evType, map[string]any{"value": value}, test.WithStateKey(""))
+	}
+	base := room.CurrentState()
+	repairedTopic, laterTopic := state("m.room.topic", "repaired"), state("m.room.topic", "later")
+	name, wrongName := state("m.room.name", "right"), state("m.room.name", "wrong")
+	latest := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "latest"})
+	repaired := append(slices.Clone(base), repairedTopic, name)
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		db, err := storage.NewSyncServerDatasource(t.Context(), sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		})
+		require.NoError(t, err)
+		write := func(ev *rstypes.HeaderedEvent, removes ...string) {
+			t.Helper()
+			var adds []*rstypes.HeaderedEvent
+			var addIDs []string
+			if ev.StateKey() != nil {
+				adds, addIDs = []*rstypes.HeaderedEvent{syncEvent(ev)}, []string{ev.EventID()}
+			}
+			_, werr := db.WriteEvent(t.Context(), syncEvent(ev), adds, addIDs, removes, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, werr)
+		}
+		require.Equal(t, latest.EventID(), room.Events()[len(room.Events())-1].EventID())
+		for _, ev := range room.Events() {
+			write(ev)
+		}
+		write(wrongName) // stored after the latest event
+
+		rsAPI := &repairedStateRoomserverAPI{
+			events: append(slices.Clone(repaired), laterTopic), current: append(slices.Clone(base), laterTopic, name),
+			err: errors.New("unavailable"),
+		}
+		var ids []string
+		for _, ev := range repaired {
+			ids = append(ids, ev.EventID())
+		}
+		deliver := func(delivery int) bool {
+			data, merr := json.Marshal(api.OutputEvent{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{
+				RoomID: room.ID, LatestEventID: latest.EventID(), StateEventIDs: ids,
+			}})
+			require.NoError(t, merr)
+			msg := &nats.Msg{
+				Data: data, Header: nats.Header{}, Sub: &nats.Subscription{},
+				Reply: fmt.Sprintf("$JS.ACK.stream.consumer.%d.1.1.1.0", delivery),
+			}
+			msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
+			// A new consumer each time, as after a restart.
+			consumer := &OutputRoomEventConsumer{ctx: t.Context(), db: db, rsAPI: rsAPI, notifier: notifier.NewNotifier(rsAPI)}
+			return consumer.onMessage(t.Context(), []*nats.Msg{msg})
+		}
+		has := func(want, unwanted *rstypes.HeaderedEvent) {
+			t.Helper()
+			current, serr := db.CurrentStateEventIDs(t.Context(), room.ID)
+			require.NoError(t, serr)
+			require.Contains(t, current, want.EventID())
+			require.NotContains(t, current, unwanted.EventID())
+		}
+
+		require.False(t, deliver(1))
+		has(wrongName, name)
+		rsAPI.err = nil
+		write(laterTopic)
+		require.True(t, deliver(2))
+		has(laterTopic, repairedTopic)
+		has(name, wrongName)
+
+		// The first delivery is in order, so the later topic is still to come.
+		require.True(t, deliver(1))
+		has(repairedTopic, laterTopic)
+	})
+}
+
+type retiredInviteDatabase struct{ storage.Database }
+
+func (retiredInviteDatabase) RetireInviteEvent(context.Context, string, string) (types.StreamPosition, error) {
+	return 1, nil
+}
+
+type advancedStream struct {
+	streams.StreamProvider
+	advanced bool
+}
+
+func (s *advancedStream) Advance(types.StreamPosition) { s.advanced = true }
+
+// Accepting an invite normally adds the join to the timeline, so clients aren't
+// told that the invite is gone. A repair adds nothing to it, so they must be.
+func TestRepairedInviteTransitionIsNotified(t *testing.T) {
+	alice := test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	for _, repaired := range []bool{false, true} {
+		stream := &advancedStream{}
+		rsAPI := &repairedStateRoomserverAPI{}
+		consumer := &OutputRoomEventConsumer{
+			ctx: t.Context(), db: retiredInviteDatabase{}, rsAPI: rsAPI, inviteStream: stream, notifier: notifier.NewNotifier(rsAPI),
+			cfg: &config.SyncAPI{Matrix: &config.Global{SigningIdentity: fclient.SigningIdentity{ServerName: "test"}}},
+		}
+		require.NoError(t, consumer.onRetireInviteEvent(t.Context(), api.OutputRetireInviteEvent{
+			EventID: "$invite", RoomID: room.ID, TargetSenderID: spec.SenderID(alice.ID), Membership: spec.Join, Repaired: repaired,
+		}))
+		require.Equal(t, repaired, stream.advanced)
+	}
+}

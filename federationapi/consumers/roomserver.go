@@ -8,14 +8,12 @@ package consumers
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -79,11 +77,6 @@ type OutputRoomEventConsumer struct {
 	sticky        *stickyTracker
 	devices       *DeviceListerHolder
 	observeRoom   func(string)
-
-	orderMu            sync.Mutex
-	orderSeq           uint64
-	seenOrders         map[[32]byte]uint64
-	removedStateEvents map[string]map[string]uint64 // room ID -> removed state event ID -> removal order
 }
 
 var errRetryRoomEvent = errors.New("retry room event after federation delivery failure")
@@ -151,26 +144,17 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		log.WithError(err).Errorf("roomserver output log: message parse failure")
 		return true
 	}
-	order := s.messageOrder(msg)
 
 	switch output.Type {
 	case api.OutputTypeRepairedState:
 		// The joined hosts follow from the membership events in the state.
-		if err := s.applyRepairedState(*output.RepairedState, order); err != nil {
+		if err := s.replaceJoinedHosts(*output.RepairedState, jetstream.Redelivered(msg)); err != nil {
 			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
 			return false
 		}
 
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
-		roomID := ev.RoomID().String()
-		if s.hasStaleAddition(roomID, output.NewRoomEvent.AddsStateEventIDs, order) {
-			log.WithFields(log.Fields{
-				"event_id": ev.EventID(),
-				"room_id":  roomID,
-			}).Warn("Ignoring stale re-add of a state event removed by a later room event")
-			return true
-		}
 		// A database that is only unreachable, as during a PostgreSQL
 		// failover, is waited out rather than reaching the panic below.
 		err := sqlutil.RetryTransient(s.ctx, "federation API update for "+ev.EventID(), func() error { //nolint:contextcheck
@@ -219,8 +203,6 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			}).Panicf("roomserver output log: write room event failure")
 		}
 
-		s.recordRemovedStateEvents(roomID, output.NewRoomEvent.RemovesStateEventIDs, order)
-
 		// Only events this server sends are reported. Events received over
 		// federation, including reconciled ones, wait for the catch-up sweep.
 		sendAs := output.NewRoomEvent.SendAsServer
@@ -248,7 +230,6 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		if s.sticky != nil {
 			s.sticky.forget(output.PurgeRoom.RoomID)
 		}
-		s.forgetRoomOrder(output.PurgeRoom.RoomID)
 		if err := s.db.PurgeRoom(ctx, output.PurgeRoom.RoomID); err != nil {
 			log.WithField("room_id", output.PurgeRoom.RoomID).WithError(err).Error("Failed to purge room from federation API")
 		} else {
@@ -287,125 +268,28 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
 }
 
-// messageOrder returns the stream order of a room output message. Real
-// JetStream messages carry their stream sequence, which stays comparable across
-// redelivery and restarts. Tests and non-JetStream callers have no metadata, so
-// identical messages reuse a local sequence number; that keeps a redelivery
-// comparable to removals processed after it.
-func (s *OutputRoomEventConsumer) messageOrder(msg *nats.Msg) uint64 {
-	if meta, err := msg.Metadata(); err == nil && meta != nil && meta.Sequence.Stream > 0 {
-		return meta.Sequence.Stream
+// replaceJoinedHosts replaces a room's joined hosts with those in its repaired
+// state. That is the state which the next room event's changes are relative to,
+// unlike the roomserver's current state, which can already include later joins.
+func (s *OutputRoomEventConsumer) replaceJoinedHosts(msg api.OutputRepairedState, redelivered bool) error {
+	stateEvents, err := api.RepairedStateEvents(s.ctx, s.rsAPI, msg, redelivered)
+	if err != nil {
+		return fmt.Errorf("api.RepairedStateEvents: %w", err)
 	}
-	key := sha256.Sum256(msg.Data)
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
-	if s.seenOrders == nil {
-		s.seenOrders = make(map[[32]byte]uint64)
-	}
-	if order, ok := s.seenOrders[key]; ok {
-		return order
-	}
-	s.orderSeq++
-	s.seenOrders[key] = s.orderSeq
-	return s.orderSeq
-}
-
-func (s *OutputRoomEventConsumer) recordRemovedStateEvents(roomID string, eventIDs []string, order uint64) {
-	if len(eventIDs) == 0 {
-		return
-	}
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
-	if s.removedStateEvents == nil {
-		s.removedStateEvents = make(map[string]map[string]uint64)
-	}
-	removed := s.removedStateEvents[roomID]
-	if removed == nil {
-		removed = make(map[string]uint64, len(eventIDs))
-		s.removedStateEvents[roomID] = removed
-	}
-	for _, id := range eventIDs {
-		if order > removed[id] {
-			removed[id] = order
-		}
-	}
-}
-
-// hasStaleAddition reports whether any event this message adds was removed by
-// a later processed output. Re-adding it would resurrect superseded state (for
-// example, a departed server in the joined-host table).
-func (s *OutputRoomEventConsumer) hasStaleAddition(roomID string, eventIDs []string, order uint64) bool {
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
-	removed := s.removedStateEvents[roomID]
-	for _, id := range eventIDs {
-		if removed[id] > order {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *OutputRoomEventConsumer) forgetRoomOrder(roomID string) {
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
-	delete(s.removedStateEvents, roomID)
-}
-
-// applyRepairedState applies a repaired state to the joined-host table. Newer
-// roomserver messages carry the membership delta relative to the pre-repair
-// state. Applying that delta preserves joins processed after the repair was
-// produced, so a delayed redelivery cannot undo them. Older messages without a
-// delta are merged rather than replacing existing hosts for the same reason.
-func (s *OutputRoomEventConsumer) applyRepairedState(msg api.OutputRepairedState, order uint64) error {
-	if len(msg.StateEventIDs) == 0 {
-		// Sent by a build which didn't include the state. No room has none, and
-		// replacing the hosts would stop events from being sent to them.
-		log.WithField("room_id", msg.RoomID).Warn("Ignoring a state repair without state; repeat the repair")
+	if len(stateEvents) == 0 {
+		// Replacing the hosts would stop events from being sent to them.
 		return nil
 	}
-
-	legacy := len(msg.AddsStateEventIDs) == 0 && len(msg.RemovesStateEventIDs) == 0
-	var candidateAdds []string
-	if legacy {
-		candidateAdds = msg.StateEventIDs
-	} else {
-		candidateAdds = msg.AddsStateEventIDs
-	}
-	addIDs := make([]string, 0, len(candidateAdds))
-	for _, id := range candidateAdds {
-		if !s.hasStaleAddition(msg.RoomID, []string{id}, order) {
-			addIDs = append(addIDs, id)
-		}
-	}
-
-	var events []gomatrixserverlib.PDU
-	if len(addIDs) > 0 {
-		res := &api.QueryEventsByIDResponse{}
-		if err := s.rsAPI.QueryEventsByID(s.ctx, &api.QueryEventsByIDRequest{RoomID: msg.RoomID, EventIDs: addIDs}, res); err != nil {
-			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
-		}
-		if len(res.Events) == 0 && legacy {
-			// The room was purged since.
-			return nil
-		}
-		if len(res.Events) != len(addIDs) {
-			return fmt.Errorf("got %d of %d state events", len(res.Events), len(addIDs))
-		}
-		events = make([]gomatrixserverlib.PDU, len(res.Events))
-		for i := range events {
-			events[i] = res.Events[i].PDU
-		}
+	events := make([]gomatrixserverlib.PDU, len(stateEvents))
+	for i := range events {
+		events[i] = stateEvents[i].PDU
 	}
 	joined, err := JoinedHostsFromEvents(s.ctx, events, s.rsAPI)
 	if err != nil {
 		return err
 	}
-	if _, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, msg.RemovesStateEventIDs, false); err != nil {
-		return err
-	}
-	s.recordRemovedStateEvents(msg.RoomID, msg.RemovesStateEventIDs, order)
-	return nil
+	_, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, nil, true)
+	return err
 }
 
 // processMessage updates the list of currently joined hosts in the room
