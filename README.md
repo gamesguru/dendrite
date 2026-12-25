@@ -19,6 +19,12 @@ See the [documentation site](https://zendrite.pat-s.me) for installation, admini
 
 ## Linting
 
+Initialize the Rezzy submodule before running `make lint`, which builds its native library:
+
+```bash
+git submodule update --init --depth 1 rezzy
+```
+
 Install Staticcheck and golangci-lint, then add the Go binary directory to your PATH:
 
 ```bash

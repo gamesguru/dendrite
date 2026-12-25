@@ -149,6 +149,8 @@ const selectRecentEventsForSyncSQL = selectRecentEventsHead +
 const selectMaxEventIDSQL = "" +
 	"SELECT MAX(id) FROM syncapi_output_room_events"
 
+const nextStreamPositionSQL = "SELECT nextval('syncapi_stream_id')"
+
 const updateEventJSONSQL = "" +
 	"UPDATE syncapi_output_room_events SET headered_event_json=$1, origin_server_ts=$3 WHERE event_id=$2"
 
@@ -291,6 +293,7 @@ type outputRoomEventsStatements struct {
 	selectRoomEventsAfterIDStmt          *sql.Stmt
 	selectEventsWitFilterStmt            *sql.Stmt
 	selectMaxEventIDStmt                 *sql.Stmt
+	nextStreamPositionStmt               *sql.Stmt
 	selectRecentEventsStmt               *sql.Stmt
 	selectRecentEventsForSyncStmt        *sql.Stmt
 	selectStateInRangeFilteredStmt       *sql.Stmt
@@ -360,6 +363,7 @@ func NewPostgresEventsTable(ctx context.Context, db *sql.DB) (tables.Events, err
 		{&s.selectRoomEventsAfterIDStmt, selectRoomEventsAfterIDSQL},
 		{&s.selectEventsWitFilterStmt, selectEventsWithFilterSQL},
 		{&s.selectMaxEventIDStmt, selectMaxEventIDSQL},
+		{&s.nextStreamPositionStmt, nextStreamPositionSQL},
 		{&s.selectRecentEventsStmt, selectRecentEventsSQL},
 		{&s.selectRecentEventsForSyncStmt, selectRecentEventsForSyncSQL},
 		{&s.selectStateInRangeFilteredStmt, selectStateInRangeFilteredSQL},
@@ -525,6 +529,14 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 		id = nullableID.Int64
 	}
 	return
+}
+
+func (s *outputRoomEventsStatements) NextStreamPosition(
+	ctx context.Context, txn *sql.Tx,
+) (types.StreamPosition, error) {
+	var pos types.StreamPosition
+	err := sqlutil.TxStmt(txn, s.nextStreamPositionStmt).QueryRowContext(ctx).Scan(&pos)
+	return pos, err
 }
 
 // InsertEvent inserts an event into the output_room_events table. AddState and removeState are an optional list of state event IDs. Returns the position

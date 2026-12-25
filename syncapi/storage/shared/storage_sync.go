@@ -46,6 +46,13 @@ func (d *DatabaseTransaction) MaxStreamPositionForPDUs(ctx context.Context) (typ
 	if err != nil {
 		return 0, fmt.Errorf("d.OutputEvents.SelectMaxEventID: %w", err)
 	}
+	membershipID, err := d.Memberships.SelectMaxStreamPosition(ctx, d.txn)
+	if err != nil {
+		return 0, fmt.Errorf("d.Memberships.SelectMaxStreamPosition: %w", err)
+	}
+	if int64(membershipID) > id {
+		id = int64(membershipID)
+	}
 	markerID, err := d.UnPartialStatedRooms.SelectMaxUnPartialStatedRoomID(ctx, d.txn)
 	if err != nil {
 		return 0, fmt.Errorf("d.UnPartialStatedRooms.SelectMaxUnPartialStatedRoomID: %w", err)
@@ -645,6 +652,21 @@ func (d *DatabaseTransaction) GetStateDeltas(
 	// Finally, add in currently joined rooms, including those from the
 	// join transitions above.
 	for _, joinedRoomID := range joinedRoomIDs {
+		if !newlyJoinedRooms[joinedRoomID] && !r.Backwards && r.High() > r.Low() {
+			previous, _, previousErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.Low()))
+			current, _, currentErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.High()))
+			if previousErr == nil && currentErr == nil && previous != spec.Join && current == spec.Join {
+				fullState, stateErr := d.currentStateStreamEventsForRoom(ctx, joinedRoomID, stateFilter)
+				if stateErr != nil {
+					if errors.Is(stateErr, sql.ErrNoRows) {
+						continue
+					}
+					return nil, nil, stateErr
+				}
+				stateFiltered[joinedRoomID] = fullState
+				newlyJoinedRooms[joinedRoomID] = true
+			}
+		}
 		deltas = append(deltas, types.StateDelta{
 			Membership:  spec.Join,
 			StateEvents: d.StreamEventsToEvents(ctx, device, stateFiltered[joinedRoomID], rsAPI),
@@ -916,7 +938,23 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 func (d *Database) RepairRoomState(
 	ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent,
 ) error {
-	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+	_, err := d.repairRoomState(ctx, roomID, latestEventID, stateEvents, false)
+	return err
+}
+
+// RepairRoomStateWithJoins is RepairRoomState and also gives newly added join
+// memberships a fresh PDU stream position, so incremental syncs can deliver the
+// join transition even though a repair adds no room event.
+func (d *Database) RepairRoomStateWithJoins(
+	ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent,
+) (types.StreamPosition, error) {
+	return d.repairRoomState(ctx, roomID, latestEventID, stateEvents, true)
+}
+
+func (d *Database) repairRoomState(
+	ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent, markJoins bool,
+) (markerPos types.StreamPosition, err error) {
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		depth, pos, err := d.Topology.SelectPositionInTopology(ctx, txn, latestEventID)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A redaction is not stored until its target arrives, so date the
@@ -948,8 +986,25 @@ func (d *Database) RepairRoomState(
 			}
 			added = append(added, event)
 		}
+		if markJoins {
+			for _, event := range added {
+				if event.Type() != spec.MRoomMember || event.StateKey() == nil {
+					continue
+				}
+				if membership, mErr := event.Membership(); mErr == nil && membership == spec.Join {
+					freshPos, posErr := d.OutputEvents.NextStreamPosition(ctx, txn)
+					if posErr != nil {
+						return fmt.Errorf("d.OutputEvents.NextStreamPosition: %w", posErr)
+					}
+					pos = freshPos
+					markerPos = freshPos
+					break
+				}
+			}
+		}
 		return d.updateRoomState(ctx, txn, slices.Collect(maps.Keys(stale)), added, pos, depth)
 	})
+	return markerPos, err
 }
 
 func (d *Database) PurgeRoomState(

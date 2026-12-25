@@ -608,12 +608,23 @@ func (r *Admin) repairedStateBefore(
 	latest types.StateAtEventAndReference,
 	replacedEventID string,
 ) ([]types.StateEntry, error) {
-	if !slices.Contains(repaired, latest.StateEntry) || latest.BeforeStateSnapshotNID == 0 {
+	if !slices.Contains(repaired, latest.StateEntry) {
 		return repaired, nil
 	}
 	before := slices.DeleteFunc(slices.Clone(repaired), func(entry types.StateEntry) bool {
 		return entry.StateKeyTuple == latest.StateKeyTuple
 	})
+	if latest.BeforeStateSnapshotNID == 0 {
+		if replacedEventID != "" && replacedEventID != latest.EventID {
+			replaced, err := r.DB.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
+			if err != nil {
+				return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
+			}
+			before = append(before, replaced...)
+		}
+		sort.Slice(before, func(i, j int) bool { return before[i].LessThan(before[j]) })
+		return before, nil
+	}
 	oldBefore, err := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
 	if err != nil {
 		return nil, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)

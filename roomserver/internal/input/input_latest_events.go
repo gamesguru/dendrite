@@ -238,6 +238,20 @@ func (r *Inputer) ApplyStateChange(
 	if err != nil {
 		return false, fmt.Errorf("output: %w", err)
 	}
+	if repaired && update.RepairedState != nil {
+		remaining := make([]api.OutputEvent, 0, len(updates))
+		for _, ev := range updates {
+			switch {
+			case ev.RetireInviteEvent != nil:
+				update.RepairedState.RetireInviteEvents = append(update.RepairedState.RetireInviteEvents, *ev.RetireInviteEvent)
+			case ev.NewInviteEvent != nil:
+				update.RepairedState.NewInviteEvents = append(update.RepairedState.NewInviteEvents, *ev.NewInviteEvent)
+			default:
+				remaining = append(remaining, ev)
+			}
+		}
+		updates = remaining
+	}
 	if err = r.OutputProducer.ProduceRoomEvents(roomID, append(updates, *update)); err != nil {
 		return false, fmt.Errorf("r.OutputProducer.ProduceRoomEvents: %w", err)
 	}

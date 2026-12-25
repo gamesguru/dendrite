@@ -383,6 +383,12 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 	return
 }
 
+func (s *outputRoomEventsStatements) NextStreamPosition(
+	ctx context.Context, txn *sql.Tx,
+) (types.StreamPosition, error) {
+	return s.streamIDStatements.nextPDUID(ctx, txn)
+}
+
 // InsertEvent into the output_room_events table. AddState and removeState are an optional list of state event IDs. Returns the position
 // of the inserted event.
 func (s *outputRoomEventsStatements) InsertEvent(

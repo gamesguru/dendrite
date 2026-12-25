@@ -140,6 +140,9 @@ const selectMembershipAtStreamSQL = "" +
 	" WHERE m.room_id = $1 and m.user_id = $2 AND m.stream_pos <= $3" +
 	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
+const selectMaxMembershipStreamPositionSQL = "" +
+	"SELECT COALESCE(MAX(stream_pos), 0) FROM syncapi_memberships"
+
 // Rows written by a partial-state resync carry topological position 0: they
 // are the room's current membership stamped with the resync's stream position,
 // not events at the room's start. Bound them by that stream position for both
@@ -184,6 +187,7 @@ type membershipsStatements struct {
 	selectMembershipForUserStmt         *sql.Stmt
 	selectMembershipCurrentStmt         *sql.Stmt
 	selectMembershipAtStreamStmt        *sql.Stmt
+	selectMaxMembershipStreamPosStmt    *sql.Stmt
 	selectMembersStmt                   *sql.Stmt
 	updateMembershipTopologicalPosStmt  *sql.Stmt
 	purgeMembershipsStmt                *sql.Stmt
@@ -210,6 +214,7 @@ func NewSqliteMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.selectMembershipForUserStmt, selectMembershipBeforeSQL},
 		{&s.selectMembershipCurrentStmt, selectMembershipCurrentSQL},
 		{&s.selectMembershipAtStreamStmt, selectMembershipAtStreamSQL},
+		{&s.selectMaxMembershipStreamPosStmt, selectMaxMembershipStreamPositionSQL},
 		{&s.selectMembersStmt, selectMembersSQL},
 		{&s.updateMembershipTopologicalPosStmt, updateMembershipTopologicalPosSQL},
 		{&s.purgeMembershipsStmt, purgeMembershipsSQL},
@@ -321,6 +326,14 @@ func (s *membershipsStatements) SelectMembershipForUser(
 		return "", 0, err
 	}
 	return membership, topologyPos, nil
+}
+
+func (s *membershipsStatements) SelectMaxStreamPosition(
+	ctx context.Context, txn *sql.Tx,
+) (types.StreamPosition, error) {
+	var pos types.StreamPosition
+	err := sqlutil.TxStmt(txn, s.selectMaxMembershipStreamPosStmt).QueryRowContext(ctx).Scan(&pos)
+	return pos, err
 }
 
 // SelectMembershipForUserAtStreamPosition returns the latest membership

@@ -224,8 +224,13 @@ def merge(sample_lines, user, user_list_blocks=None):  # pylint: disable=too-man
                 if block:
                     source_indent = len(block[0]) - len(block[0].lstrip())
                     for ln in block:
-                        if not ln.strip():
-                            out.append(ln.lstrip(" \t"))
+                        body = ln.rstrip("\r\n")
+                        eol = ln[len(body):]
+                        if not body.strip(" \t"):
+                            # Keep scalar content spaces beyond the indentation
+                            # while dropping indentation on blank separator lines.
+                            rest = body[source_indent:] if len(body) > source_indent else ""
+                            out.append((" " * (indent + 2) + rest if rest else "") + eol)
                         else:
                             out.append(" " * (indent + 2) + ln[source_indent:])
                     if not out[-1].endswith(("\n", "\r")):

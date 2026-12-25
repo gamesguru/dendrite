@@ -1102,7 +1102,7 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 	for _, event := range stateEvents {
 		event.Visibility = visibility
 	}
-	err = s.db.RepairRoomState(ctx, msg.RoomID, msg.LatestEventID, stateEvents)
+	joinedPos, err := s.db.RepairRoomStateWithJoins(ctx, msg.RoomID, msg.LatestEventID, stateEvents)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Retrying cannot help and would hold up the events of every other room.
 		log.WithField("room_id", msg.RoomID).Error("Not repairing the sync API's room state: it has no events of the room")
@@ -1111,7 +1111,26 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 	if err != nil {
 		return err
 	}
-	return s.notifier.ReloadJoinedUsers(ctx, s.db, msg.RoomID)
+	for i := range msg.NewInviteEvents {
+		if _, err = s.onNewInviteEvent(ctx, msg.NewInviteEvents[i]); err != nil {
+			return err
+		}
+	}
+	for i := range msg.RetireInviteEvents {
+		if err = s.onRetireInviteEvent(ctx, msg.RetireInviteEvents[i]); err != nil {
+			return err
+		}
+	}
+	if err = s.notifier.ReloadJoinedUsers(ctx, s.db, msg.RoomID); err != nil {
+		return err
+	}
+	if joinedPos > 0 {
+		if s.pduStream != nil {
+			s.pduStream.Advance(joinedPos)
+		}
+		s.notifier.OnNewEvent(nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: joinedPos})
+	}
+	return nil
 }
 
 // onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).

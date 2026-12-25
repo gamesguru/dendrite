@@ -219,10 +219,42 @@ func TestRepairRepeatedAfterFailedPublishRetiresInvite(t *testing.T) {
 		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(context.Background(), room.ID, alice.ID, remoteServer))
 		require.Equal(t, ban.EventID(), rig.current(room.ID, spec.MRoomMember, charlie.ID))
 		outputs := rig.published()
-		require.Len(t, outputs, 2)
-		require.Equal(t, api.OutputTypeRetireInviteEvent, outputs[0].Type)
-		require.True(t, outputs[0].RetireInviteEvent.Repaired)
-		require.Equal(t, api.OutputTypeRepairedState, outputs[1].Type)
+		require.Len(t, outputs, 1)
+		require.Equal(t, api.OutputTypeRepairedState, outputs[0].Type)
+		require.Len(t, outputs[0].RepairedState.RetireInviteEvents, 1)
+		require.Equal(t, invite.EventID(), outputs[0].RepairedState.RetireInviteEvents[0].EventID)
+		require.True(t, outputs[0].RepairedState.RetireInviteEvents[0].Repaired)
+	})
+}
+
+// When a latest state event has no before-state snapshot, repair must restore a
+// known predecessor rather than report the event's own value as its before-state.
+func TestRepairLatestStateEventWithoutBeforeSnapshot(t *testing.T) {
+	alice := remoteUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	oldTopic := room.CreateAndInsert(t, alice, "m.room.topic", map[string]any{"topic": "old"}, test.WithStateKey(""))
+	remote := &remoteStateFedAPI{state: *respState(room.CurrentState()...)}
+	latest := room.CreateAndInsert(t, alice, "m.room.topic", map[string]any{"topic": "new"}, test.WithStateKey(""))
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		rig := newRepairRig(t, dbType, remote)
+		rig.send(room.Events()...)
+		info, err := rig.db.RoomInfo(context.Background(), room.ID)
+		require.NoError(t, err)
+		updater, err := rig.db.GetRoomUpdater(context.Background(), info)
+		require.NoError(t, err)
+		for _, ev := range updater.LatestEvents() {
+			if ev.EventID == latest.EventID() {
+				require.NoError(t, updater.SetState(context.Background(), ev.EventNID, 0))
+			}
+		}
+		require.NoError(t, updater.Commit())
+
+		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(context.Background(), room.ID, alice.ID, remoteServer))
+		require.Equal(t, latest.EventID(), rig.current(room.ID, "m.room.topic", ""))
+		before := rig.stateBefore(room.ID, latest.EventID())
+		require.NotContains(t, before, latest.EventID(), "state before an event must not contain the event's own value")
+		require.Contains(t, before, oldTopic.EventID())
 	})
 }
 

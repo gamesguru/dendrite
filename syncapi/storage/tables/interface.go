@@ -55,6 +55,8 @@ type Events interface {
 	SelectEventsByTimestamp(ctx context.Context, txn *sql.Tx, roomID string, timestamp int64, afterID types.StreamPosition, backwards bool, limit int) ([]types.StreamEvent, error)
 	SelectStateInRange(ctx context.Context, txn *sql.Tx, r types.Range, stateFilter *synctypes.StateFilter, roomIDs []string) (map[string]map[string]bool, map[string]types.StreamEvent, error)
 	SelectMaxEventID(ctx context.Context, txn *sql.Tx) (id int64, err error)
+	// NextStreamPosition allocates an unused position in the PDU stream.
+	NextStreamPosition(ctx context.Context, txn *sql.Tx) (types.StreamPosition, error)
 	InsertEvent(
 		ctx context.Context, txn *sql.Tx,
 		event *rstypes.HeaderedEvent,
@@ -320,6 +322,8 @@ type Memberships interface {
 	// SelectMembershipForUserAtStreamPosition returns the membership of the
 	// user at or before the given stream position.
 	SelectMembershipForUserAtStreamPosition(ctx context.Context, txn *sql.Tx, roomID, userID string, streamPos int64) (membership, eventID string, err error)
+	// SelectMaxStreamPosition returns the highest membership stream position.
+	SelectMaxStreamPosition(ctx context.Context, txn *sql.Tx) (types.StreamPosition, error)
 	PurgeMemberships(ctx context.Context, txn *sql.Tx, roomID string) error
 	// UpdateMembershipTopologicalPos raises the stored topological position of
 	// the membership rows last changed by the event, when the event is moved

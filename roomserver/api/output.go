@@ -331,4 +331,9 @@ type OutputRepairedState struct {
 	LatestEventID string `json:"latest_event_id"`
 	// The event IDs of the room's entire repaired state.
 	StateEventIDs []string `json:"state_event_ids"`
+	// Membership stream updates produced by the repair are delivered with the
+	// state replacement, so a failed or aborted repair cannot publish only one
+	// of them.
+	RetireInviteEvents []OutputRetireInviteEvent `json:"retire_invite_events,omitempty"`
+	NewInviteEvents    []OutputNewInviteEvent    `json:"new_invite_events,omitempty"`
 }

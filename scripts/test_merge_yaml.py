@@ -23,6 +23,26 @@ class MergeYAMLTests(unittest.TestCase):
                 merged, _ = merge_yaml.merge(sample, user, merge_yaml.list_blocks(source))
                 self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
 
+    def test_whitespace_only_scalar_lines_keep_content_and_terminators(self):
+        cases = [
+            "values:\n  - |\n    first\n      \n    last\n",
+            "values:\r\n  - |\r\n    first\r\n      \r\n    last\r\n",
+        ]
+        for source in cases:
+            with self.subTest(source=source):
+                user = yaml.safe_load(source)
+                merged, _ = merge_yaml.merge(
+                    ["values:\n", "  - old\n"],
+                    user,
+                    merge_yaml.list_blocks(source),
+                )
+                self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
+                if "\r\n" in source:
+                    for line in merged[1:]:
+                        self.assertTrue(line.endswith("\r\n"), repr(line))
+                else:
+                    self.assertEqual("".join(merged), source)
+
     def test_list_comments_from_config_are_preserved(self):
         source = "allow_networks:\n  - '0.0.0.0/0' # IPv4\n  - '::/0' # IPv6\n"
         merged, _ = merge_yaml.merge(
