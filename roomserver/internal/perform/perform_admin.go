@@ -323,7 +323,7 @@ func (r *Admin) PerformAdminDownloadState(
 		return err
 	}
 	// The repair is committed, so a canceled request must not skip this.
-	return r.refreshServerACL(context.WithoutCancel(ctx), roomID, roomInfo)
+	return r.refreshServerACL(process.Lifetime(ctx), roomID, roomInfo)
 }
 
 // refreshServerACL applies the ACL in the room's committed state to the ACL
