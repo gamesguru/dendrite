@@ -158,7 +158,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		// A database that is only unreachable, as during a PostgreSQL
 		// failover, is waited out rather than reaching the panic below.
 		err := sqlutil.RetryTransient(s.ctx, "federation API update for "+ev.EventID(), func() error { //nolint:contextcheck
-			return s.processMessage(*output.NewRoomEvent, output.NewRoomEvent.RewritesState)
+			return s.processMessage(*output.NewRoomEvent, output.NewRoomEvent.RewritesState, jetstream.Redelivered(msg))
 		})
 		if err != nil {
 			// The process context is canceled at shutdown while this consumer
@@ -294,7 +294,10 @@ func (s *OutputRoomEventConsumer) replaceJoinedHosts(msg api.OutputRepairedState
 
 // processMessage updates the list of currently joined hosts in the room
 // and then sends the event to the hosts that were joined before the event.
-func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rewritesState bool) error {
+//
+// If the event was redelivered, later events may already have been processed. It
+// is still sent, but must not add hosts which have left since.
+func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rewritesState, redelivered bool) error {
 	addsStateEvents, missingEventIDs := ore.NeededStateEventIDs()
 
 	// Ask the roomserver and add in the rest of the results into the set.
@@ -312,6 +315,12 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 			return fmt.Errorf("missing state events")
 		}
 		addsStateEvents = append(addsStateEvents, eventsRes.Events...)
+	}
+	if redelivered {
+		var err error
+		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), addsStateEvents, rewritesState); err != nil {
+			return err
+		}
 	}
 
 	evs := make([]gomatrixserverlib.PDU, len(addsStateEvents))
@@ -462,6 +471,27 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	return s.queues.SendEvent(
 		ore.Event, spec.ServerName(ore.SendAsServer), joinedHostsAtEvent,
 	)
+}
+
+// currentMemberships returns the current membership events of the users whose
+// membership events are in added, or of the whole room if all is set.
+func (s *OutputRoomEventConsumer) currentMemberships(roomID string, added []*rstypes.HeaderedEvent, all bool) ([]*rstypes.HeaderedEvent, error) {
+	req := &api.QueryLatestEventsAndStateRequest{RoomID: roomID, AfterPendingUpdate: true}
+	if !all {
+		for _, ev := range added {
+			if ev.Type() == spec.MRoomMember && ev.StateKey() != nil {
+				req.StateToFetch = append(req.StateToFetch, gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomMember, StateKey: *ev.StateKey()})
+			}
+		}
+		if len(req.StateToFetch) == 0 {
+			return nil, nil
+		}
+	}
+	res := &api.QueryLatestEventsAndStateResponse{}
+	if err := s.rsAPI.QueryLatestEventsAndState(s.ctx, req, res); err != nil {
+		return nil, fmt.Errorf("s.rsAPI.QueryLatestEventsAndState: %w", err)
+	}
+	return res.StateEvents, nil
 }
 
 // remoteSelfLeaveServer returns the server of a remote user who left a room
