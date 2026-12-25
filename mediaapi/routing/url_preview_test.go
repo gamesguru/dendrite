@@ -251,3 +251,49 @@ func TestParseOpenGraphTruncates(t *testing.T) {
 	assert.LessOrEqual(t, len(title), urlPreviewMaxValue+len("…"))
 	assert.True(t, strings.HasPrefix(long, strings.TrimSuffix(title, "…")), "cut at a rune boundary")
 }
+
+func TestParseOpenGraphRedditTitle(t *testing.T) {
+	t.Parallel()
+	const generic = `<head><title>Update to Our Content Policy : r/announcements</title><meta property="og:title" content="From the announcements community on Reddit"></head>`
+	for name, tc := range map[string]struct {
+		host string
+		page string
+		want string
+	}{
+		"generic reddit title": {
+			host: "www.reddit.com",
+			page: generic,
+			want: "Update to Our Content Policy : r/announcements",
+		},
+		"old reddit generic title": {
+			host: "old.reddit.com",
+			page: generic,
+			want: "Update to Our Content Policy : r/announcements",
+		},
+		"specific reddit title is kept": {
+			host: "www.reddit.com",
+			page: `<head><title>Post title : r/linux</title><meta property="og:title" content="From the linux community on Reddit: Post title"></head>`,
+			want: "From the linux community on Reddit: Post title",
+		},
+		"other site keeps generic title": {
+			host: "example.com",
+			page: generic,
+			want: "From the announcements community on Reddit",
+		},
+		"lookalike host keeps generic title": {
+			host: "notreddit.com",
+			page: generic,
+			want: "From the announcements community on Reddit",
+		},
+		"reddit title without html title": {
+			host: "www.reddit.com",
+			page: `<head><title></title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
+			want: "From the announcements community on Reddit",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			og := parseOpenGraphForHost(strings.NewReader(tc.page), tc.host)
+			assert.Equal(t, tc.want, og["og:title"])
+		})
+	}
+}

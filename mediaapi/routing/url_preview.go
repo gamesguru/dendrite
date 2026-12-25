@@ -280,7 +280,7 @@ func (p *URLPreviewer) fetch(ctx context.Context, target *url.URL, dev *userapi.
 		if err != nil {
 			return nil, err
 		}
-		og := parseOpenGraph(reader)
+		og := parseOpenGraphForHost(reader, resp.Request.URL.Hostname())
 		imageURL, hasImage := og["og:image"]
 		delete(og, "og:image")
 		for k, v := range og {
@@ -357,6 +357,12 @@ func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, bod
 // parseOpenGraph reads the OpenGraph properties of a page's head, falling
 // back to its title and description.
 func parseOpenGraph(r io.Reader) map[string]string {
+	return parseOpenGraphForHost(r, "")
+}
+
+// parseOpenGraphForHost parses a page's metadata, applying site-specific
+// fallbacks based on the final page host.
+func parseOpenGraphForHost(r io.Reader, host string) map[string]string {
 	og := map[string]string{}
 	var title, description string
 	inTitle := false
@@ -364,13 +370,13 @@ func parseOpenGraph(r io.Reader) map[string]string {
 	for {
 		switch tokenizer.Next() {
 		case html.ErrorToken:
-			return finishOpenGraph(og, title, description)
+			return finishOpenGraph(og, title, description, host)
 		case html.StartTagToken, html.SelfClosingTagToken:
 			name, hasAttr := tokenizer.TagName()
 			switch string(name) {
 			case "body":
 				// OpenGraph data lives in the head.
-				return finishOpenGraph(og, title, description)
+				return finishOpenGraph(og, title, description, host)
 			case "title":
 				inTitle = true
 			case "meta":
@@ -414,20 +420,33 @@ func parseOpenGraph(r io.Reader) map[string]string {
 			case "title":
 				inTitle = false
 			case "head":
-				return finishOpenGraph(og, title, description)
+				return finishOpenGraph(og, title, description, host)
 			}
 		}
 	}
 }
 
-func finishOpenGraph(og map[string]string, title, description string) map[string]string {
-	if _, ok := og["og:title"]; !ok && title != "" {
+func finishOpenGraph(og map[string]string, title, description, host string) map[string]string {
+	// Reddit sometimes uses a generic community Open Graph title on post
+	// pages while providing the real post title in <title>.
+	_, hasTitle := og["og:title"]
+	if title != "" && (!hasTitle || (isRedditHost(host) && isGenericRedditTitle(og["og:title"]))) {
 		og["og:title"] = title
 	}
 	if _, ok := og["og:description"]; !ok && description != "" {
 		og["og:description"] = description
 	}
 	return og
+}
+
+func isRedditHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return host == "reddit.com" || strings.HasSuffix(host, ".reddit.com")
+}
+
+func isGenericRedditTitle(title string) bool {
+	title = strings.ToLower(strings.TrimSpace(title))
+	return strings.HasPrefix(title, "from the ") && strings.HasSuffix(title, " community on reddit")
 }
 
 func truncate(value string) string {
