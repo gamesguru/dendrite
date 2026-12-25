@@ -73,6 +73,51 @@ func TestWriteEvents(t *testing.T) {
 	})
 }
 
+func TestRepairAfterResyncIgnoresOtherRoomsStreamPosition(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		oldTopic := room.CreateAndInsert(t, alice, "m.room.topic", map[string]string{"topic": "old"}, test.WithStateKey(""))
+		latest := room.CreateAndInsert(t, alice, "m.room.message", map[string]string{"body": "latest"})
+		newTopic := room.CreateEvent(t, alice, "m.room.topic", map[string]string{"topic": "repaired"}, test.WithStateKey(""))
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+		MustWriteEvents(t, db, room.Events())
+		other := test.NewRoom(t, alice)
+		MustWriteEvents(t, db, other.Events())
+		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{oldTopic}, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.RepairRoomState(ctx, room.ID, latest.EventID(), []*rstypes.HeaderedEvent{newTopic}))
+		WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
+			state, err := snapshot.GetStateEventsForRoom(ctx, room.ID, &synctypes.StateFilter{})
+			require.NoError(t, err)
+			require.Len(t, state, 1)
+			require.Equal(t, newTopic.EventID(), state[0].EventID())
+		})
+	})
+}
+
+func TestRepairRoomStatePreservesLaterState(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		oldTopic := room.CreateAndInsert(t, alice, "m.room.topic", map[string]string{"topic": "old"}, test.WithStateKey(""))
+		latest := room.CreateAndInsert(t, alice, "m.room.message", map[string]string{"body": "latest"})
+		newTopic := room.CreateEvent(t, alice, "m.room.topic", map[string]string{"topic": "new"}, test.WithStateKey(""))
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{oldTopic, latest})
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{newTopic})
+		require.NoError(t, db.RepairRoomState(ctx, room.ID, latest.EventID(), []*rstypes.HeaderedEvent{oldTopic}))
+		WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
+			state, err := snapshot.GetStateEventsForRoom(ctx, room.ID, &synctypes.StateFilter{})
+			require.NoError(t, err)
+			require.Len(t, state, 1)
+			require.Equal(t, newTopic.EventID(), state[0].EventID())
+		})
+	})
+}
+
 func TestContextUsesTopologyOrder(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)

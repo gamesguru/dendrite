@@ -209,6 +209,13 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		require.Equal(t, ban.EventID(), current(spec.MRoomMember, bob.ID))
 		require.Equal(t, newTopic.EventID(), current("m.room.topic", ""))
 
+		// Local-only state must also survive the next state event, not just the
+		// repaired snapshot.
+		nextState := room.CreateEvent(t, alice, "m.room.canonical_alias", map[string]any{"alias": "#next:test"}, test.WithStateKey(""))
+		require.NoError(t, api.SendEvents(ctx, rsAPI, api.KindNew, []*types.HeaderedEvent{nextState}, "test", "test", "test", nil, false))
+		require.Equal(t, name.EventID(), current("m.room.name", ""), "local-only state must survive later state resolution")
+		require.Equal(t, avatar.EventID(), current("m.room.avatar", ""), "local-only state must survive later state resolution")
+
 		// The roomserver has nothing left to repair, but the sync API does.
 		damageSync()
 		require.NoError(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
@@ -307,10 +314,9 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 
 		producer.JetStream = failingJetStream{}
 		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
-		// Publishing happens only after the commit, so a broker failure leaves
-		// the committed repair and its ACL in place; repeating repairs consumers.
-		require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
-		require.True(t, newServerBanned(), "the committed repair must apply its ACL")
+		// A failed publish must leave the repair unapplied on both databases.
+		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
+		require.False(t, newServerBanned(), "a failed repair must leave the ACL cache alone")
 		producer.JetStream = js
 
 		// The first repair takes the old topic from the remote server, the

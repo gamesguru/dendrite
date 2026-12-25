@@ -880,7 +880,6 @@ func (r *Inputer) processRoomEvent(
 						EventType:    aclEvent.Type(),
 						StateKey:     *aclEvent.StateKey(),
 						ContentValue: string(aclEvent.Content()),
-						EventNID:     int64(aclEvent.EventNID),
 					}
 					r.ACLs.OnServerACLUpdate(strippedEvent)
 				}

@@ -88,6 +88,9 @@ const selectRecentEventsForSyncSQL = "" +
 const selectMaxEventIDSQL = "" +
 	"SELECT MAX(id) FROM syncapi_output_room_events"
 
+const selectMaxEventIDForRoomSQL = "" +
+	"SELECT COALESCE(MAX(id), 0) FROM syncapi_output_room_events WHERE room_id = $1"
+
 const updateEventJSONSQL = "" +
 	"UPDATE syncapi_output_room_events SET headered_event_json=$1 WHERE event_id=$2"
 
@@ -163,6 +166,7 @@ type outputRoomEventsStatements struct {
 	streamIDStatements            *StreamIDStatements
 	insertEventStmt               *sql.Stmt
 	selectMaxEventIDStmt          *sql.Stmt
+	selectMaxEventIDForRoomStmt   *sql.Stmt
 	updateEventJSONStmt           *sql.Stmt
 	updateUnredactedEventJSONStmt *sql.Stmt
 	deleteEventsForRoomStmt       *sql.Stmt
@@ -204,6 +208,7 @@ func NewSqliteEventsTable(ctx context.Context, db *sql.DB, streamID *StreamIDSta
 		{&s.selectTimestampBackwardStmt, selectTimestampBackwardSQL},
 		{&s.insertEventStmt, insertEventSQL},
 		{&s.selectMaxEventIDStmt, selectMaxEventIDSQL},
+		{&s.selectMaxEventIDForRoomStmt, selectMaxEventIDForRoomSQL},
 		{&s.updateEventJSONStmt, updateEventJSONSQL},
 		{&s.updateUnredactedEventJSONStmt, updateUnredactedEventJSONSQL},
 		{&s.deleteEventsForRoomStmt, deleteEventsForRoomSQL},
@@ -380,6 +385,14 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 	if nullableID.Valid {
 		id = nullableID.Int64
 	}
+	return
+}
+
+func (s *outputRoomEventsStatements) SelectMaxEventIDForRoom(
+	ctx context.Context, txn *sql.Tx, roomID string,
+) (id int64, err error) {
+	stmt := sqlutil.TxStmt(txn, s.selectMaxEventIDForRoomStmt)
+	err = stmt.QueryRowContext(ctx, roomID).Scan(&id)
 	return
 }
 

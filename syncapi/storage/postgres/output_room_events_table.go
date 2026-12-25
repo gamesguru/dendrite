@@ -149,6 +149,9 @@ const selectRecentEventsForSyncSQL = selectRecentEventsHead +
 const selectMaxEventIDSQL = "" +
 	"SELECT MAX(id) FROM syncapi_output_room_events"
 
+const selectMaxEventIDForRoomSQL = "" +
+	"SELECT COALESCE(MAX(id), 0) FROM syncapi_output_room_events WHERE room_id = $1"
+
 const updateEventJSONSQL = "" +
 	"UPDATE syncapi_output_room_events SET headered_event_json=$1, origin_server_ts=$3 WHERE event_id=$2"
 
@@ -291,6 +294,7 @@ type outputRoomEventsStatements struct {
 	selectRoomEventsAfterIDStmt          *sql.Stmt
 	selectEventsWitFilterStmt            *sql.Stmt
 	selectMaxEventIDStmt                 *sql.Stmt
+	selectMaxEventIDForRoomStmt          *sql.Stmt
 	selectRecentEventsStmt               *sql.Stmt
 	selectRecentEventsForSyncStmt        *sql.Stmt
 	selectStateInRangeFilteredStmt       *sql.Stmt
@@ -360,6 +364,7 @@ func NewPostgresEventsTable(ctx context.Context, db *sql.DB) (tables.Events, err
 		{&s.selectRoomEventsAfterIDStmt, selectRoomEventsAfterIDSQL},
 		{&s.selectEventsWitFilterStmt, selectEventsWithFilterSQL},
 		{&s.selectMaxEventIDStmt, selectMaxEventIDSQL},
+		{&s.selectMaxEventIDForRoomStmt, selectMaxEventIDForRoomSQL},
 		{&s.selectRecentEventsStmt, selectRecentEventsSQL},
 		{&s.selectRecentEventsForSyncStmt, selectRecentEventsForSyncSQL},
 		{&s.selectStateInRangeFilteredStmt, selectStateInRangeFilteredSQL},
@@ -524,6 +529,14 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 	if nullableID.Valid {
 		id = nullableID.Int64
 	}
+	return
+}
+
+func (s *outputRoomEventsStatements) SelectMaxEventIDForRoom(
+	ctx context.Context, txn *sql.Tx, roomID string,
+) (id int64, err error) {
+	stmt := sqlutil.TxStmt(txn, s.selectMaxEventIDForRoomStmt)
+	err = stmt.QueryRowContext(ctx, roomID).Scan(&id)
 	return
 }
 

@@ -55,6 +55,9 @@ type Events interface {
 	SelectEventsByTimestamp(ctx context.Context, txn *sql.Tx, roomID string, timestamp int64, afterID types.StreamPosition, backwards bool, limit int) ([]types.StreamEvent, error)
 	SelectStateInRange(ctx context.Context, txn *sql.Tx, r types.Range, stateFilter *synctypes.StateFilter, roomIDs []string) (map[string]map[string]bool, map[string]types.StreamEvent, error)
 	SelectMaxEventID(ctx context.Context, txn *sql.Tx) (id int64, err error)
+	// SelectMaxEventIDForRoom returns the room's newest output stream position,
+	// or zero if the room has no output events yet.
+	SelectMaxEventIDForRoom(ctx context.Context, txn *sql.Tx, roomID string) (id int64, err error)
 	InsertEvent(
 		ctx context.Context, txn *sql.Tx,
 		event *rstypes.HeaderedEvent,

@@ -405,9 +405,6 @@ type StrippedEvent struct {
 	EventType    string
 	StateKey     string
 	ContentValue string
-	// EventNID orders ACL cache updates by the stored event's insertion ID so
-	// an older repair cannot overwrite a newer ACL. Zero means unordered.
-	EventNID int64
 }
 
 // ExtractContentValue from the given state event. For example, given an m.room.name event with:

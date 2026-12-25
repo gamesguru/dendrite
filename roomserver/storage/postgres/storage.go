@@ -12,7 +12,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
 
 	// Import the postgres database driver.
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -21,43 +20,12 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/postgres/deltas"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
-	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 )
 
 // A Database is used to store room events and stream offsets.
 type Database struct {
 	shared.Database
-	updaterLocks sync.Map // room NID -> chan struct{}
-}
-
-// GetRoomUpdater holds an in-process per-room lock until the updater commits or
-// rolls back, in addition to PostgreSQL's row lock. Successful-commit hooks
-// then update ordered derived state (such as the ACL cache) before a later
-// room update can start in this process.
-func (d *Database) GetRoomUpdater(
-	ctx context.Context, roomInfo *types.RoomInfo,
-) (*shared.RoomUpdater, error) {
-	if roomInfo == nil {
-		return d.Database.GetRoomUpdater(ctx, roomInfo)
-	}
-	lockAny, _ := d.updaterLocks.LoadOrStore(roomInfo.RoomNID, make(chan struct{}, 1))
-	lock, ok := lockAny.(chan struct{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected room updater lock type %T", lockAny)
-	}
-	select {
-	case lock <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	updater, err := d.Database.GetRoomUpdater(ctx, roomInfo)
-	if err != nil {
-		<-lock
-		return nil, err
-	}
-	updater.OnFinish(func() { <-lock })
-	return updater, nil
 }
 
 // Open a postgres database.

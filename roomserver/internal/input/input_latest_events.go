@@ -177,7 +177,7 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 	// send the event asynchronously but we would need to ensure that 1) the events are written to the log in
 	// the correct order, 2) that pending writes are resent across restarts. In order to avoid writing all the
 	// necessary bookkeeping we'll keep the event sending synchronous for now.
-	localLeft, err := u.api.ApplyStateChange(u.ctx, u.updater, u.event.RoomID().String(), u.removed, u.added,
+	localLeft, err := u.api.ApplyStateChange(u.ctx, u.updater, u.event.RoomID().String(), u.removed, u.added, false,
 		func() error {
 			if err := u.updater.SetLatestEvents(u.roomInfo.RoomNID, u.latest, u.stateAtEvent.EventNID, u.newStateNID); err != nil {
 				return fmt.Errorf("u.updater.SetLatestEvents: %w", err)
@@ -216,6 +216,7 @@ func (r *Inputer) ApplyStateChange(
 	updater *shared.RoomUpdater,
 	roomID string,
 	removed, added []types.StateEntry,
+	repaired bool,
 	store func() error,
 	output func() (*api.OutputEvent, error),
 ) (localLeft bool, err error) {
@@ -223,6 +224,13 @@ func (r *Inputer) ApplyStateChange(
 	if len(removed) > 0 || len(added) > 0 {
 		if updates, localLeft, err = r.UpdateMemberships(ctx, updater, removed, added); err != nil {
 			return false, fmt.Errorf("r.UpdateMemberships: %w", err)
+		}
+		if repaired {
+			for i := range updates {
+				if updates[i].RetireInviteEvent != nil {
+					updates[i].RetireInviteEvent.Repaired = true
+				}
+			}
 		}
 	}
 	if err = store(); err != nil {
@@ -607,7 +615,6 @@ func (u *latestEventsUpdater) makeOutputNewRoomEvent() (*api.OutputEvent, error)
 	}
 
 	ore := api.OutputNewRoomEvent{
-		EventNID:          int64(u.stateAtEvent.EventNID),
 		Event:             &types.HeaderedEvent{PDU: u.event},
 		RewritesState:     u.rewritesState,
 		LastSentEventID:   u.lastEventIDSent,

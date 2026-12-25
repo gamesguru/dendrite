@@ -1578,11 +1578,14 @@ func (d *Database) PopulateRoomStateAfterResync(
 	}
 
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
-		// Get the current max PDU position as reference for state tracking
-		// We don't insert events into the timeline, just populate current state
-		maxEventID, selectErr := d.OutputEvents.SelectMaxEventID(ctx, txn)
+		roomID := stateEvents[0].RoomID().String()
+		// Date the resynced rows at this room's newest stream event, not the
+		// server-wide maximum. Otherwise unrelated traffic in other rooms makes
+		// an administrative state repair look older than these rows and get
+		// skipped.
+		maxEventID, selectErr := d.OutputEvents.SelectMaxEventIDForRoom(ctx, txn, roomID)
 		if selectErr != nil {
-			return fmt.Errorf("d.OutputEvents.SelectMaxEventID: %w", selectErr)
+			return fmt.Errorf("d.OutputEvents.SelectMaxEventIDForRoom: %w", selectErr)
 		}
 		pduPosition = types.StreamPosition(maxEventID)
 
@@ -1596,7 +1599,6 @@ func (d *Database) PopulateRoomStateAfterResync(
 		// current local users' joined interval; later known membership changes
 		// remain authoritative at their own positions.
 		var joinPosition types.StreamPosition
-		roomID := stateEvents[0].RoomID().String()
 		for _, userID := range joinedUserIDs {
 			pos, posErr := d.Memberships.LatestJoinStreamPosition(ctx, txn, roomID, userID)
 			if errors.Is(posErr, sql.ErrNoRows) {

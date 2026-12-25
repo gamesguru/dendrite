@@ -118,8 +118,6 @@ const (
 // event IDs in the room. The state before an event is the state after its
 // prev_events.
 type OutputNewRoomEvent struct {
-	// EventNID is the stored insertion order of the new event.
-	EventNID int64 `json:"event_nid,omitempty"`
 	// The Event.
 	Event *types.HeaderedEvent `json:"event"`
 	// Does the event completely rewrite the room state? If so, then AddsStateEventIDs
@@ -334,4 +332,9 @@ type OutputRepairedState struct {
 	LatestEventID string `json:"latest_event_id"`
 	// The event IDs of the room's entire repaired state.
 	StateEventIDs []string `json:"state_event_ids"`
+	// The state entries added and removed by this repair, relative to the
+	// state before it. Consumers apply these as a delta so a redelivered repair
+	// does not overwrite membership changes processed after it.
+	AddsStateEventIDs    []string `json:"adds_state_event_ids,omitempty"`
+	RemovesStateEventIDs []string `json:"removes_state_event_ids,omitempty"`
 }
