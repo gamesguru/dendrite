@@ -53,6 +53,8 @@ type URLPreview struct {
 	// Enabled turns URL previews on. Default: false, as previews make the
 	// server fetch arbitrary URLs for its users.
 	Enabled bool `yaml:"enabled"`
+	// UserAgent overrides the user agent used for preview and image requests.
+	UserAgent string `yaml:"user_agent,omitempty"`
 	// IPRangeBlacklist lists CIDR ranges that are never fetched, in addition
 	// to loopback, private, link-local and other non-public addresses.
 	IPRangeBlacklist []string `yaml:"ip_range_blacklist,omitempty"`

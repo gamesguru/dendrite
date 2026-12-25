@@ -40,7 +40,7 @@ import (
 const (
 	urlPreviewTimeout     = 20 * time.Second
 	urlPreviewMaxRedirect = 5
-	urlPreviewUserAgent   = "Zendrite URL preview (+https://codefloe.com/pat-s/zendrite)"
+	urlPreviewUserAgent   = "Dendrite (embedbot; facebookexternalhit/1.1; +https://git.nutra.tk)"
 	// UrlPreviewMaxCache bounds the number of cached previews.
 	urlPreviewMaxCache = 4096
 	// UrlPreviewMaxValue truncates long OpenGraph values.
@@ -241,7 +241,11 @@ func (p *URLPreviewer) get(ctx context.Context, target *url.URL) (*http.Response
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", urlPreviewUserAgent)
+	userAgent := p.cfg.URLPreview.UserAgent
+	if userAgent == "" {
+		userAgent = urlPreviewUserAgent
+	}
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html, application/xhtml+xml, image/*;q=0.9, */*;q=0.8")
 	resp, err := p.client.Do(req)
 	if err != nil {

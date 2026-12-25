@@ -7,6 +7,7 @@ package routing
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -24,8 +25,30 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
+	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/test"
 )
+
+func TestURLPreviewUserAgent(t *testing.T) {
+	want := urlPreviewUserAgent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, want, r.UserAgent())
+	}))
+	defer server.Close()
+
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	p := &URLPreviewer{client: server.Client(), cfg: &config.MediaAPI{}}
+	resp, err := p.get(context.Background(), target)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	want = "WhatsApp/2"
+	p.cfg.URLPreview.UserAgent = want
+	resp, err = p.get(context.Background(), target)
+	require.NoError(t, err)
+	resp.Body.Close()
+}
 
 func testPNG(t *testing.T) []byte {
 	t.Helper()
