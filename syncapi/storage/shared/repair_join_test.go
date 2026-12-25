@@ -69,6 +69,12 @@ func TestRepairedJoinIsDeliveredIncrementally(t *testing.T) {
 		require.NoError(t, err)
 		require.Greater(t, newPos, oldPos)
 
+		// Retrying after the repair committed must still provide a position for
+		// the consumer to advance to if its earlier notification was lost.
+		retryPos, err := db.RepairRoomStateWithJoins(ctx, room.ID, invite.EventID(), repaired)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, retryPos, newPos)
+
 		snapshot, err = db.NewDatabaseSnapshot(ctx)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, snapshot.Rollback()) }()

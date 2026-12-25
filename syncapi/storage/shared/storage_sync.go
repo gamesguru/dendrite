@@ -1002,7 +1002,41 @@ func (d *Database) repairRoomState(
 				}
 			}
 		}
-		return d.updateRoomState(ctx, txn, slices.Collect(maps.Keys(stale)), added, pos, depth)
+		if err = d.updateRoomState(ctx, txn, slices.Collect(maps.Keys(stale)), added, pos, depth); err != nil {
+			return err
+		}
+		if markJoins && markerPos == 0 {
+			// A redelivery can arrive after the state transaction committed but
+			// before the consumer advanced its in-memory PDU stream. Reuse the
+			// stored position of the current repaired join so the retry advances
+			// and wakes sync again.
+			for _, event := range stateEvents {
+				stateKey := event.StateKey()
+				if event.Type() != spec.MRoomMember || stateKey == nil {
+					continue
+				}
+				membership, mErr := event.Membership()
+				if mErr != nil || membership != spec.Join {
+					continue
+				}
+				currentMembership, currentEventID, selectErr := d.Memberships.SelectMembershipForUserAtStreamPosition(
+					ctx, txn, roomID, *stateKey, math.MaxInt64,
+				)
+				if selectErr != nil {
+					return fmt.Errorf("d.Memberships.SelectMembershipForUserAtStreamPosition: %w", selectErr)
+				}
+				if currentMembership == spec.Join && currentEventID == event.EventID() {
+					currentPos, posErr := d.Memberships.SelectMaxStreamPosition(ctx, txn)
+					if posErr != nil {
+						return fmt.Errorf("d.Memberships.SelectMaxStreamPosition: %w", posErr)
+					}
+					if currentPos > markerPos {
+						markerPos = currentPos
+					}
+				}
+			}
+		}
+		return nil
 	})
 	return markerPos, err
 }
