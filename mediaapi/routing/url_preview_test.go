@@ -148,6 +148,22 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(largeImg)
 	})
+	mux.HandleFunc("/malformed-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Malformed image"><meta property="og:image" content="/malformed.png"></head></html>`))
+	})
+	mux.HandleFunc("/malformed.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("not a png"))
+	})
+	mux.HandleFunc("/unsupported-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Unsupported image"><meta property="og:image" content="/unsupported.bmp"></head></html>`))
+	})
+	mux.HandleFunc("/unsupported.bmp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/bmp")
+		_, _ = w.Write([]byte("BM unsupported image data"))
+	})
 	mux.HandleFunc("/chunked-image", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Chunked image"><meta property="og:image" content="/chunked.png"></head></html>`))
@@ -268,6 +284,28 @@ func TestURLPreview(t *testing.T) {
 			code, got := preview(t, p, site.URL+"/large-image")
 			require.Equal(t, http.StatusOK, code)
 			assert.Equal(t, map[string]any{"og:title": "Large image"}, got)
+		})
+
+		t.Run("malformed and unsupported images are stored without dimensions", func(t *testing.T) {
+			for _, tc := range []struct {
+				path      string
+				title     string
+				mediaType string
+			}{
+				{path: "/malformed-image", title: "Malformed image", mediaType: "image/png"},
+				{path: "/unsupported-image", title: "Unsupported image", mediaType: "image/bmp"},
+			} {
+				t.Run(tc.title, func(t *testing.T) {
+					code, got := preview(t, p, site.URL+tc.path)
+					require.Equal(t, http.StatusOK, code)
+					assert.Equal(t, tc.title, got["og:title"])
+					assert.Equal(t, tc.mediaType, got["og:image:type"])
+					mxc, _ := got["og:image"].(string)
+					assert.True(t, strings.HasPrefix(mxc, "mxc://localhost/"), mxc)
+					assert.NotContains(t, got, "og:image:width")
+					assert.NotContains(t, got, "og:image:height")
+				})
+			}
 		})
 
 		t.Run("streaming size limit rejects chunked image", func(t *testing.T) {
