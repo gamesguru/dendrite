@@ -160,7 +160,7 @@ func TestContextEqualDepthPagination(t *testing.T) {
 			chunk.Get("0.event_id").String(), chunk.Get("1.event_id").String(),
 		})
 
-		// The same-depth sibling is also the immediate neighbour on either side.
+		// The same-depth sibling is also the immediate neighbor on either side.
 		fromB := request("/context/"+url.PathEscape(forkB.EventID()), map[string]string{"limit": "2"})
 		require.Equal(t, forkA.EventID(), fromB.Get("events_before.0.event_id").String())
 		require.Equal(t, child.EventID(), fromB.Get("events_after.0.event_id").String())

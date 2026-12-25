@@ -92,7 +92,7 @@ func TestContextUsesTopologyOrder(t *testing.T) {
 		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{forkA, forkB})
 		snapshot, err := db.NewDatabaseSnapshot(ctx)
 		require.NoError(t, err)
-		defer snapshot.Rollback()
+		defer func() { require.NoError(t, snapshot.Rollback()) }()
 		filter := synctypes.DefaultRoomEventFilter()
 		id, _, err := snapshot.SelectContextEvent(ctx, room.ID, events[0].EventID())
 		require.NoError(t, err)

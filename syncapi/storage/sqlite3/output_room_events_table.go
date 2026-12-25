@@ -115,7 +115,7 @@ const deleteEventsForRoomSQL = "" +
 const selectContextEventSQL = "" +
 	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND event_id = $2"
 
-// /context neighbours follow the room's topology rather than the local stream
+// /context neighbors follow the room's topology rather than the local stream
 // position: backfilled events can be inserted after events that follow them in
 // the room. USING merges event_id and room_id so the filters and ordering
 // appended by prepareWithFilters stay unambiguous. Events excluded from sync
