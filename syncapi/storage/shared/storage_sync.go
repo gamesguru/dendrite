@@ -940,19 +940,20 @@ func (d *Database) RepairRoomState(
 		if err != nil {
 			return fmt.Errorf("d.CurrentRoomState.SelectCurrentState: %w", err)
 		}
-		positions, err := d.Topology.SelectPositionsInTopology(ctx, txn, currentIDs)
+		currentRows, err := d.CurrentRoomState.SelectEventsWithEventIDs(ctx, txn, currentIDs)
 		if err != nil {
-			return fmt.Errorf("d.Topology.SelectPositionsInTopology: %w", err)
+			return fmt.Errorf("d.CurrentRoomState.SelectEventsWithEventIDs: %w", err)
 		}
 		// A redelivered repair snapshot predates any state output processed after
-		// the repair position. Keep those newer rows per state key instead of
-		// restoring the superseded value from the repaired snapshot.
+		// the repair position. Compare consumer output stream positions, not room
+		// topology, so a later-processed event with lower topology is preserved.
+		addedAt := make(map[string]types.StreamPosition, len(currentRows))
+		for _, row := range currentRows {
+			addedAt[row.EventID()] = row.StreamPosition
+		}
 		newerThanRepair := func(eventID string) bool {
-			position, ok := positions[eventID]
-			if !ok {
-				return false
-			}
-			return position.Depth > depth || (position.Depth == depth && position.PDUPosition > pos)
+			position, ok := addedAt[eventID]
+			return ok && position > pos
 		}
 		currentByKey := make(map[gomatrixserverlib.StateKeyTuple]*rstypes.HeaderedEvent, len(currentEvents))
 		for _, event := range currentEvents {

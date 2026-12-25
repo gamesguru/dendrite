@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,7 +80,7 @@ type OutputRoomEventConsumer struct {
 	devices       *DeviceListerHolder
 	observeRoom   func(string)
 	repairMu      sync.Mutex
-	repairBlocked map[string]bool
+	repairBlocked map[string]string
 }
 
 var errRetryRoomEvent = errors.New("retry room event after federation delivery failure")
@@ -148,23 +149,31 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
-	if roomID := outputRoomID(output); roomID != "" && output.Type != api.OutputTypeRepairedState && s.isRepairBlocked(roomID) {
-		// A repair for this room failed and will be retried. Hold later output
-		// for the same room so the repaired snapshot cannot overwrite a join
-		// that those outputs already applied. Other rooms keep flowing.
-		log.WithField("room_id", roomID).Debug("Holding room output behind a retrying state repair")
-		return false
+	if roomID := outputRoomID(output); roomID != "" {
+		if blockedKey, blocked := s.blockedRepair(roomID); blocked &&
+			(output.Type != api.OutputTypeRepairedState || output.RepairedState == nil ||
+				(len(output.RepairedState.StateEventIDs) > 0 && repairKey(output.RepairedState.LatestEventID, output.RepairedState.StateEventIDs) != blockedKey)) {
+			// A repair for this room failed and will be retried. Hold later
+			// output, and other repairs, for the same room so the earlier
+			// snapshot is applied in order. Other rooms keep flowing.
+			log.WithField("room_id", roomID).Debug("Holding room output behind a retrying state repair")
+			return false
+		}
 	}
 
 	switch output.Type {
 	case api.OutputTypeRepairedState:
+		if len(output.RepairedState.StateEventIDs) == 0 {
+			log.WithField("room_id", output.RepairedState.RoomID).Warn("Ignoring a state repair without state; repeat the repair")
+			return true
+		}
 		// The joined hosts follow from the membership events in the state.
 		if err := s.replaceJoinedHosts(*output.RepairedState); err != nil {
-			s.setRepairBlocked(output.RepairedState.RoomID, true)
+			s.setRepairBlocked(output.RepairedState.RoomID, repairKey(output.RepairedState.LatestEventID, output.RepairedState.StateEventIDs))
 			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
 			return false
 		}
-		s.setRepairBlocked(output.RepairedState.RoomID, false)
+		s.clearRepairBlocked(output.RepairedState.RoomID)
 
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
@@ -300,23 +309,30 @@ func outputRoomID(output api.OutputEvent) string {
 	return ""
 }
 
-func (s *OutputRoomEventConsumer) isRepairBlocked(roomID string) bool {
-	s.repairMu.Lock()
-	defer s.repairMu.Unlock()
-	return s.repairBlocked[roomID]
+func repairKey(latest string, stateEventIDs []string) string {
+	return latest + "\x00" + strings.Join(stateEventIDs, "\x00")
 }
 
-func (s *OutputRoomEventConsumer) setRepairBlocked(roomID string, blocked bool) {
+func (s *OutputRoomEventConsumer) blockedRepair(roomID string) (string, bool) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	key, ok := s.repairBlocked[roomID]
+	return key, ok
+}
+
+func (s *OutputRoomEventConsumer) setRepairBlocked(roomID, key string) {
 	s.repairMu.Lock()
 	defer s.repairMu.Unlock()
 	if s.repairBlocked == nil {
-		s.repairBlocked = make(map[string]bool)
+		s.repairBlocked = make(map[string]string)
 	}
-	if blocked {
-		s.repairBlocked[roomID] = true
-	} else {
-		delete(s.repairBlocked, roomID)
-	}
+	s.repairBlocked[roomID] = key
+}
+
+func (s *OutputRoomEventConsumer) clearRepairBlocked(roomID string) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	delete(s.repairBlocked, roomID)
 }
 
 // replaceJoinedHosts replaces a room's joined hosts with those in its repaired

@@ -79,12 +79,11 @@ The Lease annotation `zendrite.codefloe.com/compatibility` pins the election sco
 An existing Lease with a missing or mismatched annotation fails closed, including a manually precreated Lease.
 The initial candidate creates the annotated Lease; do not replace an existing Lease to bypass a mismatch.
 Owner history is retained independently of the Lease in `zendrite_ha_ownership_history`.
-After fenced ownership, a dedicated PostgreSQL connection obtains an advisory migration lock, checks the deployment identity and upgrade contract against `zendrite_ha_compatibility`, and records its own level there before component constructors run.
-The raised rollback floor is recorded only after component initialization and migrations complete, just before listeners bind, so an activation that fails earlier still leaves it possible for an older admitted standby to take over.
+After fenced ownership, a dedicated PostgreSQL connection obtains an advisory migration lock, checks the deployment identity and upgrade contract against `zendrite_ha_compatibility`, and records its own level and the raised floor there before component constructors run.
 Standbys read this record, but never write it.
 That connection holds the lock through initialization, recovery, and listener binding.
 It carries the activation marker as well, so a successor's sweep terminates it like any other application backend.
-Application initialization failure stops readiness and leaves the compatibility record at its prepared level; if the floor was already raised, requires a fresh compatible process to finish activation or the offline recovery procedure.
+Application initialization failure leaves the compatibility record pinned, stops readiness, and requires a fresh process.
 Migration transactions retain their existing rollback behavior; a partially completed sequence is retried only by a build the record admits, under safe ownership.
 Incompatible schema errors during initialization prevent readiness.
 

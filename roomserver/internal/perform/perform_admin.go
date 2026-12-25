@@ -410,23 +410,18 @@ func (r *Admin) installRepairedState(
 				return entry == latest.StateEntry
 			})
 		}
-		// Remote's state before this extremity is authoritative for keys it
-		// knows, which also repairs a branch whose stored before-state was
-		// polluted by a prior room-wide repair. Keep local-only keys.
-		merged := make(map[types.StateKeyTuple]types.StateEntry, len(oldBefore)+len(beforeSets[latest.EventID]))
-		for _, entry := range oldBefore {
-			merged[entry.StateKeyTuple] = entry
+		// Remote's state before this extremity is authoritative for its
+		// ancestry. Rebuilding from it, rather than retaining unknown local
+		// keys, prevents a prior room-wide repair from leaving another branch's
+		// state in this branch's history. Fall back to the stored snapshot only
+		// if the remote returned no state.
+		beforeEntries := slices.Clone(beforeSets[latest.EventID])
+		if len(beforeEntries) == 0 {
+			beforeEntries = slices.Clone(oldBefore)
 		}
-		for _, entry := range beforeSets[latest.EventID] {
-			merged[entry.StateKeyTuple] = entry
-		}
-		beforeEntries := make([]types.StateEntry, 0, len(merged))
-		for _, entry := range merged {
-			if latest.IsStateEvent() && entry == latest.StateEntry {
-				continue
-			}
-			beforeEntries = append(beforeEntries, entry)
-		}
+		beforeEntries = slices.DeleteFunc(beforeEntries, func(entry types.StateEntry) bool {
+			return latest.IsStateEvent() && entry == latest.StateEntry
+		})
 		sort.Slice(beforeEntries, func(i, j int) bool { return beforeEntries[i].LessThan(beforeEntries[j]) })
 		if beforeNIDs[i], err = updater.AddState(ctx, roomInfo.RoomNID, beforeEntries); err != nil {
 			return fmt.Errorf("updater.AddState(%d): %w", latest.EventNID, err)

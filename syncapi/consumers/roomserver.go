@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -68,6 +70,8 @@ type OutputRoomEventConsumer struct {
 	asProducer      *producers.AppserviceEventProducer
 	pushProducer    *producers.PushEventProducer
 	metadataQueuer  internal.RoomMetadataQueuer
+	repairMu        sync.Mutex
+	repairBlocked   map[string]string
 }
 
 // NewOutputRoomEventConsumer creates a new OutputRoomEventConsumer. Call Start() to begin consuming from room servers.
@@ -182,6 +186,14 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
+	if roomID := outputRoomID(output); roomID != "" {
+		if blockedKey, blocked := s.blockedRepair(roomID); blocked &&
+			(output.Type != api.OutputTypeRepairedState || output.RepairedState == nil ||
+				(len(output.RepairedState.StateEventIDs) > 0 && repairKey(output.RepairedState.LatestEventID, output.RepairedState.StateEventIDs) != blockedKey)) {
+			log.WithField("room_id", roomID).Debug("Holding sync output behind a retrying state repair")
+			return false
+		}
+	}
 	switch output.Type {
 	case api.OutputTypeNewRoomEvent:
 		// Ignore redaction events. We will add them to the database when they are
@@ -275,6 +287,13 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		log.WithField("type", output.Type).Debug(
 			"roomserver output log: ignoring unknown output type",
 		)
+	}
+	if output.Type == api.OutputTypeRepairedState && output.RepairedState != nil {
+		if err != nil {
+			s.setRepairBlocked(output.RepairedState.RoomID, repairKey(output.RepairedState.LatestEventID, output.RepairedState.StateEventIDs))
+		} else {
+			s.clearRepairBlocked(output.RepairedState.RoomID)
+		}
 	}
 	if err != nil {
 		if errors.As(err, new(base64.CorruptInputError)) {
@@ -1071,6 +1090,54 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 		log.WithField("room_id", req.RoomID).Info("Room purged from sync API")
 		return nil
 	}
+}
+
+func outputRoomID(output api.OutputEvent) string {
+	switch output.Type {
+	case api.OutputTypeNewRoomEvent:
+		if output.NewRoomEvent != nil && output.NewRoomEvent.Event != nil {
+			return output.NewRoomEvent.Event.RoomID().String()
+		}
+	case api.OutputTypeOldRoomEvent:
+		if output.OldRoomEvent != nil && output.OldRoomEvent.Event != nil {
+			return output.OldRoomEvent.Event.RoomID().String()
+		}
+	case api.OutputTypePurgeRoom:
+		if output.PurgeRoom != nil {
+			return output.PurgeRoom.RoomID
+		}
+	case api.OutputTypeRepairedState:
+		if output.RepairedState != nil {
+			return output.RepairedState.RoomID
+		}
+	}
+	return ""
+}
+
+func repairKey(latest string, stateEventIDs []string) string {
+	return latest + "\x00" + strings.Join(stateEventIDs, "\x00")
+}
+
+func (s *OutputRoomEventConsumer) blockedRepair(roomID string) (string, bool) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	key, ok := s.repairBlocked[roomID]
+	return key, ok
+}
+
+func (s *OutputRoomEventConsumer) setRepairBlocked(roomID, key string) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	if s.repairBlocked == nil {
+		s.repairBlocked = make(map[string]string)
+	}
+	s.repairBlocked[roomID] = key
+}
+
+func (s *OutputRoomEventConsumer) clearRepairBlocked(roomID string) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	delete(s.repairBlocked, roomID)
 }
 
 // onRepairedState replaces a room's current state with the repaired one.

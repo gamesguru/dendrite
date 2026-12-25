@@ -319,7 +319,6 @@ These changes still need an offline upgrade:
    A rollout that stalls on an unready new pod whose status reports `compatible: false` needs the offline procedure; undo the rollout with `kubectl rollout undo`, and the running candidates are untouched.
 5. When the rollout stops the active candidate, it hands over and a prepared candidate takes over.
    The successor logs `HA deployment level changed` when it activates a new level.
-   If it fails before initialization and migrations finish, the previous floor remains in place and an older admitted candidate can still take over; if it fails after raising the floor, only a compatible candidate that can finish activation or the offline procedure can recover it.
 
 ### Planned handover
 
