@@ -1222,10 +1222,13 @@ func testContext(t *testing.T, dbType test.DBType) {
 
 	room := test.NewRoom(t, user)
 
-	room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world 1!"})
+	initialLast := room.Events()[len(room.Events())-1]
+	firstMsg := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world 1!"})
 	room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world 2!"})
 	thirdMsg := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world3!"})
 	lastMsg := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world4!"})
+	fifthMsg := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world5!"})
+	sixthMsg := room.CreateAndInsert(t, user, "m.room.message", map[string]any{"body": "hello world6!"})
 
 	if err := rsapi.SendEvents(context.Background(), rsAPI, rsapi.KindNew, room.Events(), "test", "test", "test", nil, false); err != nil {
 		t.Fatalf("failed to send events: %v", err)
@@ -1239,7 +1242,7 @@ func testContext(t *testing.T, dbType test.DBType) {
 		// centered on: "all events are limited" expects an event after thirdMsg,
 		// so gating on thirdMsg lets the request run while lastMsg is still in
 		// flight and /context legitimately returns no after-events.
-		path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, lastMsg.EventID())
+		path := fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id=="%s")`, room.ID, sixthMsg.EventID())
 		return gjson.Get(syncBody, path).Exists()
 	})
 
@@ -1289,6 +1292,27 @@ func testContext(t *testing.T, dbType test.DBType) {
 			}
 		})
 	}
+	t.Run("context pagination boundaries", func(t *testing.T) {
+		request := func(path string, params map[string]string) *httptest.ResponseRecorder {
+			params["access_token"] = alice.AccessToken
+			w := httptest.NewRecorder()
+			routers.Client.ServeHTTP(w, test.NewRequest(t, "GET", path, test.WithQueryParams(params)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+			}
+			return w
+		}
+		path := fmt.Sprintf("/_matrix/client/v3/rooms/%s/context/%s", room.ID, thirdMsg.EventID())
+		body := request(path, map[string]string{"limit": "4"}).Body.String()
+		assert.Equal(t, lastMsg.EventID(), gjson.Get(body, "events_after.0.event_id").String())
+		assert.Equal(t, fifthMsg.EventID(), gjson.Get(body, "events_after.1.event_id").String())
+		assert.Equal(t, firstMsg.EventID(), gjson.Get(body, "events_before.1.event_id").String())
+		messages := fmt.Sprintf("/_matrix/client/v3/rooms/%s/messages", room.ID)
+		back := request(messages, map[string]string{"from": gjson.Get(body, "start").String(), "dir": "b", "limit": "1"}).Body.String()
+		forward := request(messages, map[string]string{"from": gjson.Get(body, "end").String(), "dir": "f", "limit": "1"}).Body.String()
+		assert.Equal(t, initialLast.EventID(), gjson.Get(back, "chunk.0.event_id").String())
+		assert.Equal(t, sixthMsg.EventID(), gjson.Get(forward, "chunk.0.event_id").String())
+	})
 }
 
 func TestUpdateRelations(t *testing.T) {

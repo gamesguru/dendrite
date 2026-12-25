@@ -332,13 +332,19 @@ func applyHistoryVisibilityOnContextEvents(
 
 func getStartEnd(ctx context.Context, snapshot storage.DatabaseTransaction, startEvents, endEvents []*rstypes.HeaderedEvent) (start, end types.TopologyToken, err error) {
 	if len(startEvents) > 0 {
-		start, err = snapshot.EventPositionInTopology(ctx, startEvents[0].EventID())
+		// events_before is ordered nearest first, so the last event is its
+		// outer edge. A backward /messages range includes its own token, so
+		// step before that event to avoid returning it again.
+		start, err = snapshot.EventPositionInTopology(ctx, startEvents[len(startEvents)-1].EventID())
 		if err != nil {
 			return
 		}
+		start.Decrement()
 	}
 	if len(endEvents) > 0 {
-		end, err = snapshot.EventPositionInTopology(ctx, endEvents[0].EventID())
+		// events_after is ordered nearest first too; its last event is the
+		// furthest forward. Forward ranges already exclude the token's event.
+		end, err = snapshot.EventPositionInTopology(ctx, endEvents[len(endEvents)-1].EventID())
 	}
 	return
 }

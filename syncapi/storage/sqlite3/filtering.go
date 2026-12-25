@@ -13,6 +13,8 @@ const (
 	FilterOrderNone = iota
 	FilterOrderAsc
 	FilterOrderDesc
+	FilterOrderTopologyAsc
+	FilterOrderTopologyDesc
 )
 
 // prepareWithFilters returns a prepared statement with the
@@ -83,6 +85,10 @@ func prepareWithFilters(
 		query += " ORDER BY id ASC"
 	case FilterOrderDesc:
 		query += " ORDER BY id DESC"
+	case FilterOrderTopologyAsc:
+		query += " ORDER BY topological_position ASC, stream_position ASC"
+	case FilterOrderTopologyDesc:
+		query += " ORDER BY topological_position DESC, stream_position DESC"
 	}
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT $%d", offset+1)

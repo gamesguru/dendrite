@@ -115,13 +115,18 @@ const deleteEventsForRoomSQL = "" +
 const selectContextEventSQL = "" +
 	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND event_id = $2"
 
+// /context neighbours follow the room's topology rather than the local stream
+// position: backfilled events can be inserted after events that follow them in
+// the room. USING merges event_id and room_id so the filters and ordering
+// appended by prepareWithFilters stay unambiguous. Events excluded from sync
+// are still part of the room history for /context and must not be filtered out.
 const selectContextBeforeEventSQL = "" +
-	"SELECT headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND id < $2"
+	"SELECT headered_event_json, history_visibility FROM syncapi_output_room_events JOIN syncapi_output_room_events_topology USING (event_id, room_id) WHERE room_id = $1 AND (topological_position, stream_position) < (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)"
 
 // WHEN, ORDER BY and LIMIT are appended by prepareWithFilters.
 
 const selectContextAfterEventSQL = "" +
-	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND id > $2"
+	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events JOIN syncapi_output_room_events_topology USING (event_id, room_id) WHERE room_id = $1 AND (topological_position, stream_position) > (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)"
 
 // WHEN, ORDER BY and LIMIT are appended by prepareWithFilters.
 
@@ -162,8 +167,6 @@ type outputRoomEventsStatements struct {
 	updateUnredactedEventJSONStmt *sql.Stmt
 	deleteEventsForRoomStmt       *sql.Stmt
 	selectContextEventStmt        *sql.Stmt
-	selectContextBeforeEventStmt  *sql.Stmt
-	selectContextAfterEventStmt   *sql.Stmt
 	purgeEventsStmt               *sql.Stmt
 	deleteEventStmt               *sql.Stmt
 	// selectSearchStmt             *sql.Stmt - prepared at runtime
@@ -205,8 +208,6 @@ func NewSqliteEventsTable(ctx context.Context, db *sql.DB, streamID *StreamIDSta
 		{&s.updateUnredactedEventJSONStmt, updateUnredactedEventJSONSQL},
 		{&s.deleteEventsForRoomStmt, deleteEventsForRoomSQL},
 		{&s.selectContextEventStmt, selectContextEventSQL},
-		{&s.selectContextBeforeEventStmt, selectContextBeforeEventSQL},
-		{&s.selectContextAfterEventStmt, selectContextAfterEventSQL},
 		{&s.purgeEventsStmt, purgeEventsSQL},
 		{&s.deleteEventStmt, deleteEventSQL},
 		// {&s.selectSearchStmt, selectSearchSQL}, - prepared at runtime
@@ -690,7 +691,7 @@ func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 		},
 		filter.Senders, filter.NotSenders,
 		filter.Types, filter.NotTypes,
-		nil, filter.ContainsURL, filter.Limit, FilterOrderDesc,
+		nil, filter.ContainsURL, filter.Limit, FilterOrderTopologyDesc,
 	)
 	if err != nil {
 		return
@@ -732,7 +733,7 @@ func (s *outputRoomEventsStatements) SelectContextAfterEvent(
 		},
 		filter.Senders, filter.NotSenders,
 		filter.Types, filter.NotTypes,
-		nil, filter.ContainsURL, filter.Limit, FilterOrderAsc,
+		nil, filter.ContainsURL, filter.Limit, FilterOrderTopologyAsc,
 	)
 	if err != nil {
 		return
