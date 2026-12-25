@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -427,10 +428,19 @@ func parseOpenGraphForHost(r io.Reader, host string) map[string]string {
 }
 
 func finishOpenGraph(og map[string]string, title, description, host string) map[string]string {
-	// Reddit sometimes uses a generic community Open Graph title on post
-	// pages while providing the real post title in <title>.
-	_, hasTitle := og["og:title"]
-	if title != "" && (!hasTitle || (isRedditHost(host) && isGenericRedditTitle(og["og:title"]))) {
+	// Reddit uses boilerplate community/profile titles and promo descriptions
+	// on post pages while providing the real title and excerpt elsewhere in
+	// the head. Replace them only when there is a useful replacement.
+	if isRedditHost(host) {
+		if current := og["og:description"]; isRedditBoilerplateDescription(current) {
+			delete(og, "og:description")
+		}
+		if current := og["og:title"]; isRedditBoilerplateTitle(current) &&
+			title != "" && !isGenericRedditHTMLTitle(title) {
+			delete(og, "og:title")
+		}
+	}
+	if _, ok := og["og:title"]; !ok && title != "" {
 		og["og:title"] = title
 	}
 	if _, ok := og["og:description"]; !ok && description != "" {
@@ -444,9 +454,22 @@ func isRedditHost(host string) bool {
 	return host == "reddit.com" || strings.HasSuffix(host, ".reddit.com")
 }
 
-func isGenericRedditTitle(title string) bool {
-	title = strings.ToLower(strings.TrimSpace(title))
-	return strings.HasPrefix(title, "from the ") && strings.HasSuffix(title, " community on reddit")
+var redditBoilerplateTitleRE = regexp.MustCompile(`(?i)^from (?:the .+ community|.+?'s profile) on reddit(?:: |$)`)
+
+func isRedditBoilerplateTitle(title string) bool {
+	return redditBoilerplateTitleRE.MatchString(strings.TrimSpace(title))
+}
+
+func isRedditBoilerplateDescription(description string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(description)), "explore this post and more from ")
+}
+
+func isGenericRedditHTMLTitle(title string) bool {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "", "reddit", "reddit - dive into anything":
+		return true
+	}
+	return false
 }
 
 func truncate(value string) string {

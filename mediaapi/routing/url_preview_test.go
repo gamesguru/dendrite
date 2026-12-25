@@ -256,44 +256,81 @@ func TestParseOpenGraphRedditTitle(t *testing.T) {
 	t.Parallel()
 	const generic = `<head><title>Update to Our Content Policy : r/announcements</title><meta property="og:title" content="From the announcements community on Reddit"></head>`
 	for name, tc := range map[string]struct {
-		host string
-		page string
-		want string
+		host      string
+		page      string
+		wantTitle string
+		wantDesc  string
 	}{
 		"generic reddit title": {
-			host: "www.reddit.com",
-			page: generic,
-			want: "Update to Our Content Policy : r/announcements",
+			host:      "www.reddit.com",
+			page:      generic,
+			wantTitle: "Update to Our Content Policy : r/announcements",
 		},
 		"old reddit generic title": {
-			host: "old.reddit.com",
-			page: generic,
-			want: "Update to Our Content Policy : r/announcements",
+			host:      "old.reddit.com",
+			page:      generic,
+			wantTitle: "Update to Our Content Policy : r/announcements",
 		},
-		"specific reddit title is kept": {
+		"community title with post title": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Post title : r/linux</title><meta property="og:title" content="From the linux community on Reddit: Post title"></head>`,
+			wantTitle: "Post title : r/linux",
+		},
+		"profile title": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Profile post : r/u_bob</title><meta property="og:title" content="From bob's profile on Reddit"></head>`,
+			wantTitle: "Profile post : r/u_bob",
+		},
+		"subreddit index is unchanged": {
 			host: "www.reddit.com",
-			page: `<head><title>Post title : r/linux</title><meta property="og:title" content="From the linux community on Reddit: Post title"></head>`,
-			want: "From the linux community on Reddit: Post title",
+			page: `<head><title>Linux, GNU/Linux, free software... : r/linux</title>
+<meta property="og:title" content="r/linux">
+<meta property="og:description" content="Welcome to /r/Linux!"></head>`,
+			wantTitle: "r/linux",
+			wantDesc:  "Welcome to /r/Linux!",
 		},
-		"other site keeps generic title": {
-			host: "example.com",
-			page: generic,
-			want: "From the announcements community on Reddit",
+		"generic html title does not replace og title": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Reddit - Dive into anything</title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+		},
+		"empty html title keeps og title": {
+			host:      "www.reddit.com",
+			page:      `<head><title></title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+		},
+		"generic description uses meta description": {
+			host: "www.reddit.com",
+			page: `<head><title>Post title : r/linux</title>
+<meta property="og:title" content="From the linux community on Reddit">
+<meta property="og:description" content="Explore this post and more from the linux community">
+<meta name="description" content="A real post excerpt"></head>`,
+			wantTitle: "Post title : r/linux",
+			wantDesc:  "A real post excerpt",
+		},
+		"generic description is removed without replacement": {
+			host: "www.reddit.com",
+			page: `<head><title>Post title : r/linux</title>
+<meta property="og:title" content="From the linux community on Reddit">
+<meta property="og:description" content="Explore this post and more from the linux community"></head>`,
+			wantTitle: "Post title : r/linux",
+		},
+		"other site keeps generic metadata": {
+			host:      "example.com",
+			page:      `<head><title>Title</title><meta property="og:title" content="From the announcements community on Reddit"><meta property="og:description" content="Explore this post and more from the announcements community"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+			wantDesc:  "Explore this post and more from the announcements community",
 		},
 		"lookalike host keeps generic title": {
-			host: "notreddit.com",
-			page: generic,
-			want: "From the announcements community on Reddit",
-		},
-		"reddit title without html title": {
-			host: "www.reddit.com",
-			page: `<head><title></title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
-			want: "From the announcements community on Reddit",
+			host:      "notreddit.com",
+			page:      generic,
+			wantTitle: "From the announcements community on Reddit",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			og := parseOpenGraphForHost(strings.NewReader(tc.page), tc.host)
-			assert.Equal(t, tc.want, og["og:title"])
+			assert.Equal(t, tc.wantTitle, og["og:title"])
+			assert.Equal(t, tc.wantDesc, og["og:description"])
 		})
 	}
 }
