@@ -454,7 +454,7 @@ func isRedditHost(host string) bool {
 	return host == "reddit.com" || strings.HasSuffix(host, ".reddit.com")
 }
 
-var redditBoilerplateTitleRE = regexp.MustCompile(`(?i)^from (?:the .+ community|.+?'s profile) on reddit(?:: |$)`)
+var redditBoilerplateTitleRE = regexp.MustCompile(`(?i)^from (?:the .+ community|.+?'s profile) on reddit$`)
 
 func isRedditBoilerplateTitle(title string) bool {
 	return redditBoilerplateTitleRE.MatchString(strings.TrimSpace(title))

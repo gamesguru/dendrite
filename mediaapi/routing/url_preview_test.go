@@ -271,15 +271,20 @@ func TestParseOpenGraphRedditTitle(t *testing.T) {
 			page:      generic,
 			wantTitle: "Update to Our Content Policy : r/announcements",
 		},
-		"community title with post title": {
+		"community title with post title is kept": {
 			host:      "www.reddit.com",
 			page:      `<head><title>Post title : r/linux</title><meta property="og:title" content="From the linux community on Reddit: Post title"></head>`,
-			wantTitle: "Post title : r/linux",
+			wantTitle: "From the linux community on Reddit: Post title",
 		},
 		"profile title": {
 			host:      "www.reddit.com",
 			page:      `<head><title>Profile post : r/u_bob</title><meta property="og:title" content="From bob's profile on Reddit"></head>`,
 			wantTitle: "Profile post : r/u_bob",
+		},
+		"profile title with post title is kept": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Profile post : r/u_bob</title><meta property="og:title" content="From bob's profile on Reddit: Profile post"></head>`,
+			wantTitle: "From bob's profile on Reddit: Profile post",
 		},
 		"subreddit index is unchanged": {
 			host: "www.reddit.com",
