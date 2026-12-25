@@ -70,6 +70,7 @@ func TestUpgradeContractRecord(t *testing.T) {
 		require.NoError(t, gate.Acquire(t.Context(), Candidate{Identity: identity, LeaseName: "matrix", LeaseNamespace: "example"}))
 		release, err := PrepareStorage(t.Context(), cfg, gate)
 		require.NoError(t, err)
+		require.NoError(t, FinalizeStorage(t.Context(), cfg, gate))
 		release()
 	}
 	standby := func() (Recorded, error) {

@@ -34,6 +34,7 @@ type ServerACLDatabase interface {
 
 type ServerACLs struct {
 	acls               map[string]*serverACL      // room ID -> ACL
+	aclOrders          map[string]int64           // room ID -> latest applied event NID
 	aclsMutex          sync.RWMutex               // protects the above
 	aclRegexCache      map[string]**regexp.Regexp // Cache from "serverName" -> pointer to a regex
 	aclRegexCacheMutex sync.RWMutex               // protects the above
@@ -52,7 +53,8 @@ func NewServerACLs(db ServerACLDatabase) *ServerACLs {
 	}()
 	ctx := context.TODO()
 	acls := &ServerACLs{
-		acls: make(map[string]*serverACL),
+		acls:      make(map[string]*serverACL),
+		aclOrders: make(map[string]int64),
 		// Be generous when creating the cache, as in reality
 		// there are hundreds of servers in an ACL.
 		aclRegexCache: make(map[string]**regexp.Regexp, 100),
@@ -161,14 +163,40 @@ func (s *ServerACLs) OnServerACLUpdate(strippedEvent tables.StrippedEvent) {
 	acls.Allowed = nil
 	s.aclsMutex.Lock()
 	defer s.aclsMutex.Unlock()
+	if !s.acceptOrderLocked(strippedEvent.RoomID, strippedEvent.EventNID) {
+		return
+	}
 	s.acls[strippedEvent.RoomID] = acls
+}
+
+// acceptOrderLocked reports whether an update at order is newer than the last
+// applied update for the room. Unordered updates (order <= 0) keep the previous
+// behavior so callers that do not track an order are never rejected.
+func (s *ServerACLs) acceptOrderLocked(roomID string, order int64) bool {
+	if order <= 0 {
+		return true
+	}
+	if previous, ok := s.aclOrders[roomID]; ok && order < previous {
+		return false
+	}
+	s.aclOrders[roomID] = order
+	return true
 }
 
 // OnServerACLRemove clears a room's ACL from the cache when its current state
 // no longer contains an m.room.server_acl event.
 func (s *ServerACLs) OnServerACLRemove(roomID string) {
+	s.OnServerACLRemoveAt(roomID, 0)
+}
+
+// OnServerACLRemoveAt clears a room's ACL if order is not older than the last
+// applied ACL update for the room.
+func (s *ServerACLs) OnServerACLRemoveAt(roomID string, order int64) {
 	s.aclsMutex.Lock()
 	defer s.aclsMutex.Unlock()
+	if !s.acceptOrderLocked(roomID, order) {
+		return
+	}
 	delete(s.acls, roomID)
 }
 

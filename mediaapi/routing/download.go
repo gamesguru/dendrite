@@ -199,9 +199,10 @@ func Download(
 		return
 	}
 
+	allowRemote := !strings.EqualFold(req.URL.Query().Get("allow_remote"), "false")
 	metadata, err := dReq.doDownload(
 		req.Context(), w, cfg, db, fileStore,
-		client, activeRemoteRequests, activeThumbnailGeneration,
+		client, activeRemoteRequests, activeThumbnailGeneration, allowRemote,
 	)
 	if err != nil {
 		if errors.Is(err, errNotYetUploaded) {
@@ -346,7 +347,7 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			break
 		}
 		downloadURL := fmt.Sprintf(
-			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=true",
+			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=false",
 			candidate,
 			url.PathEscape(string(r.MediaMetadata.Origin)),
 			url.PathEscape(string(r.MediaMetadata.MediaID)),
@@ -532,6 +533,7 @@ func (r *downloadRequest) doDownload(
 	client *fclient.Client,
 	activeRemoteRequests *types.ActiveRemoteRequests,
 	activeThumbnailGeneration *types.ActiveThumbnailGeneration,
+	allowRemote bool,
 ) (*types.MediaMetadata, error) {
 	// check if we have a record of the media in our database
 	mediaMetadata, err := db.GetMediaMetadata(
@@ -553,8 +555,8 @@ func (r *downloadRequest) doDownload(
 		}
 	}
 	if mediaMetadata == nil {
-		if r.MediaMetadata.Origin == cfg.Matrix.ServerName {
-			// If we do not have a record and the origin is local, the file is not found
+		if r.MediaMetadata.Origin == cfg.Matrix.ServerName || !allowRemote {
+			// Unknown locally, or a cache-only request: never fetch the origin.
 			return nil, nil
 		}
 		// If we do not have a record and the origin is remote, we need to fetch it and respond with that file
@@ -578,6 +580,9 @@ func (r *downloadRequest) doDownload(
 	// This handles the case where the media storage was wiped but the database
 	// still has stale records.
 	if errors.Is(err, filestore.ErrNotFound) && r.MediaMetadata.Origin != cfg.Matrix.ServerName {
+		if !allowRemote {
+			return nil, err
+		}
 		r.Logger.WithError(err).Warn("Media file missing for remote media, re-fetching from remote server")
 		if delErr := db.DeleteMediaMetadata(ctx, r.MediaMetadata.MediaID, r.MediaMetadata.Origin); delErr != nil {
 			r.Logger.WithError(delErr).Error("Failed to delete stale media metadata")

@@ -118,6 +118,8 @@ const (
 // event IDs in the room. The state before an event is the state after its
 // prev_events.
 type OutputNewRoomEvent struct {
+	// EventNID is the stored insertion order of the new event.
+	EventNID int64 `json:"event_nid,omitempty"`
 	// The Event.
 	Event *types.HeaderedEvent `json:"event"`
 	// Does the event completely rewrite the room state? If so, then AddsStateEventIDs

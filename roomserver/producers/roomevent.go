@@ -73,6 +73,7 @@ func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.Outpu
 					EventType:    ev.Type(),
 					StateKey:     *ev.StateKey(),
 					ContentValue: string(ev.Content()),
+					EventNID:     update.NewRoomEvent.EventNID,
 				}
 				defer r.ACLs.OnServerACLUpdate(strippedEvent)
 			}

@@ -1373,9 +1373,11 @@ func (v *StateResolution) loadStateEvents(
 	result := make([]gomatrixserverlib.PDU, 0, len(entries))
 	eventEntries := make([]types.StateEntry, 0, len(entries))
 	eventNIDs := make(types.EventNIDs, 0, len(entries))
+	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range entries {
 		if e, ok := v.events[entry.EventNID]; ok {
 			result = append(result, e)
+			eventIDMap[e.EventID()] = entry
 		} else {
 			eventEntries = append(eventEntries, entry)
 			eventNIDs = append(eventNIDs, entry.EventNID)
@@ -1389,7 +1391,6 @@ func (v *StateResolution) loadStateEvents(
 	if err != nil {
 		return nil, nil, err
 	}
-	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range eventEntries {
 		event, ok := eventMap(events).lookup(entry.EventNID)
 		if !ok {

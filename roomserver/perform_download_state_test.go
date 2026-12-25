@@ -307,9 +307,10 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 
 		producer.JetStream = failingJetStream{}
 		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
-		// A failed publish must leave the repair unapplied on both databases.
-		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
-		require.False(t, newServerBanned(), "a failed repair must leave the ACL cache alone")
+		// Publishing happens only after the commit, so a broker failure leaves
+		// the committed repair and its ACL in place; repeating repairs consumers.
+		require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
+		require.True(t, newServerBanned(), "the committed repair must apply its ACL")
 		producer.JetStream = js
 
 		// The first repair takes the old topic from the remote server, the

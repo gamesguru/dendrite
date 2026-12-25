@@ -32,7 +32,10 @@ func SetCompatibility(cfg *config.Zendrite, version string) error {
 
 // PrepareStorage runs only after fenced ownership. Its dedicated connection holds
 // a migration lock until startup completes. This lock is not an ownership fence.
-// The compatibility record is committed before any component migration can run.
+// It records the candidate's level before component migrations run but keeps the
+// previous rollback floor until FinalizeStorage confirms initialization and
+// migrations succeeded. A failed activation before then can still be replaced by
+// an older admitted standby.
 //
 // The connection carries the activation marker and ownership guard, because it
 // can commit schema changes: a successor's sweep must be able to terminate it
@@ -90,13 +93,20 @@ func PrepareStorage(ctx context.Context, cfg *config.Zendrite, gate *PostgresGat
 		return nil, fmt.Errorf("HA storage: %w", err)
 	}
 	next := contract.Next(cfg.Global.HA.Compatibility, cfg.Global.HA.Version, recorded)
+	persisted := next
+	if !recorded.Empty() {
+		// Raising the floor proves migrations have run. Keep the old floor
+		// until FinalizeStorage, so a failed activation before then still
+		// admits an older standby.
+		persisted.Floor = recorded.Floor
+	}
 	if _, err = conn.Exec(ctx, `INSERT INTO zendrite_ha_compatibility (id, fingerprint, protocol, level, floor, version, updated_at)
 		VALUES (1, $1, $2, $3, $4, $5, now())
 		ON CONFLICT (id) DO UPDATE SET fingerprint = $1, protocol = $2, level = $3, floor = $4, version = $5, updated_at = now()`,
-		next.Fingerprint, next.Protocol, next.Level, next.Floor, next.Version); err != nil {
+		persisted.Fingerprint, persisted.Protocol, persisted.Level, persisted.Floor, persisted.Version); err != nil {
 		return fail("cannot persist compatibility record")
 	}
-	fields := logrus.Fields{"deployment_level": next.Level, "deployment_floor": next.Floor, "version": next.Version}
+	fields := logrus.Fields{"deployment_level": persisted.Level, "deployment_floor": persisted.Floor, "version": persisted.Version}
 	switch {
 	case recorded.Empty():
 		logrus.WithFields(fields).Info("HA deployment compatibility recorded")
@@ -104,10 +114,50 @@ func PrepareStorage(ctx context.Context, cfg *config.Zendrite, gate *PostgresGat
 		fields["previous_level"], fields["previous_version"] = recorded.Level, recorded.Version
 		logrus.WithFields(fields).Info("HA deployment level changed")
 	}
-	if !recorded.Empty() && next.Floor > recorded.Floor {
-		logrus.WithFields(fields).Warn("HA deployment floor raised; builds below it can no longer take over, and rolling back to one needs the offline procedure")
-	}
 	return closeConn, nil
+}
+
+// FinalizeStorage raises the deployment's rollback floor after component
+// initialization and migrations have succeeded, before listeners start serving.
+// Until this commits, an activation that failed leaves the previous floor in
+// place so an older admitted candidate can still take over.
+func FinalizeStorage(ctx context.Context, cfg *config.Zendrite, gate *PostgresGate) error {
+	if !cfg.Global.HA.Enabled {
+		return nil
+	}
+	if cfg.Global.HA.Compatibility == "" {
+		return fmt.Errorf("missing HA compatibility identity")
+	}
+	if gate == nil || gate.Activation() == nil {
+		return fmt.Errorf("HA storage: ownership has not been established")
+	}
+	conn, err := connectAs(ctx, string(cfg.Global.DatabaseOptions.ConnectionString), gate)
+	if err != nil {
+		return fmt.Errorf("HA PostgreSQL connection failed: %w", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}()
+	recorded, err := readCompatibility(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("HA storage: cannot read compatibility record: %w", err)
+	}
+	next := Release().Next(cfg.Global.HA.Compatibility, cfg.Global.HA.Version, recorded)
+	if _, err = conn.Exec(ctx, `UPDATE zendrite_ha_compatibility
+		SET fingerprint = $1, protocol = $2, level = $3, floor = $4, version = $5, updated_at = now()
+		WHERE id = 1`, next.Fingerprint, next.Protocol, next.Level, next.Floor, next.Version); err != nil {
+		return fmt.Errorf("HA storage: cannot persist compatibility record: %w", err)
+	}
+	if recorded.Floor > 0 && next.Floor > recorded.Floor {
+		logrus.WithFields(logrus.Fields{
+			"deployment_level": next.Level,
+			"deployment_floor": next.Floor,
+			"version":          next.Version,
+		}).Warn("HA deployment floor raised; builds below it can no longer take over, and rolling back to one needs the offline procedure")
+	}
+	return nil
 }
 
 // compatibilitySchema creates the compatibility record, and upgrades one

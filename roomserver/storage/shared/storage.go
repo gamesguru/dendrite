@@ -1642,7 +1642,7 @@ func (d *Database) GetStateEvent(ctx context.Context, roomID, evType, stateKey s
 		if e.EventTypeNID == eventTypeNID && e.EventStateKeyNID == stateKeyNID {
 			cachedEvent, ok := d.Cache.GetRoomServerEvent(e.EventNID)
 			if ok {
-				return &types.HeaderedEvent{PDU: cachedEvent}, nil
+				return &types.HeaderedEvent{PDU: cachedEvent, EventNID: e.EventNID}, nil
 			}
 			data, err := d.EventJSONTable.BulkSelectEventJSON(ctx, nil, []types.EventNID{e.EventNID})
 			if err != nil {
@@ -1655,7 +1655,7 @@ func (d *Database) GetStateEvent(ctx context.Context, roomID, evType, stateKey s
 			if err != nil {
 				return nil, err
 			}
-			return &types.HeaderedEvent{PDU: ev}, nil
+			return &types.HeaderedEvent{PDU: ev, EventNID: e.EventNID}, nil
 		}
 	}
 
@@ -1865,6 +1865,7 @@ func (d *Database) GetBulkStateACLs(ctx context.Context, roomIDs []string) ([]ta
 			RoomID:       ev.RoomID().String(),
 			StateKey:     *ev.StateKey(),
 			ContentValue: tables.ExtractContentValue(&types.HeaderedEvent{PDU: ev}),
+			EventNID:     int64(events[i].EventNID),
 		}
 	}
 

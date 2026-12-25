@@ -172,6 +172,12 @@ func startHomeserver(processCtx *process.ProcessContext, cfg *config.Zendrite, h
 		}
 		phases.done("sync backlog")
 	}
+	// Migrations and recovery have completed; only now make the new rollback
+	// floor effective, before listeners can accept traffic.
+	if err := ha.FinalizeStorage(processCtx.Context(), cfg, gate); err != nil {
+		return err
+	}
+	phases.done("compatibility")
 	// Admission is evaluated per request so a candidate that loses ownership
 	// rejects traffic immediately, including on established keep-alive
 	// connections, rather than waiting for Kubernetes to remove its endpoint.

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -77,6 +78,8 @@ type OutputRoomEventConsumer struct {
 	sticky        *stickyTracker
 	devices       *DeviceListerHolder
 	observeRoom   func(string)
+	repairMu      sync.Mutex
+	repairBlocked map[string]bool
 }
 
 var errRetryRoomEvent = errors.New("retry room event after federation delivery failure")
@@ -145,13 +148,23 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 		return true
 	}
 
+	if roomID := outputRoomID(output); roomID != "" && output.Type != api.OutputTypeRepairedState && s.isRepairBlocked(roomID) {
+		// A repair for this room failed and will be retried. Hold later output
+		// for the same room so the repaired snapshot cannot overwrite a join
+		// that those outputs already applied. Other rooms keep flowing.
+		log.WithField("room_id", roomID).Debug("Holding room output behind a retrying state repair")
+		return false
+	}
+
 	switch output.Type {
 	case api.OutputTypeRepairedState:
 		// The joined hosts follow from the membership events in the state.
 		if err := s.replaceJoinedHosts(*output.RepairedState); err != nil {
+			s.setRepairBlocked(output.RepairedState.RoomID, true)
 			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
 			return false
 		}
+		s.setRepairBlocked(output.RepairedState.RoomID, false)
 
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
@@ -266,6 +279,44 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	// This is making the tests flakey.
 
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
+}
+
+// outputRoomID returns the room an output event applies to when it has one.
+func outputRoomID(output api.OutputEvent) string {
+	switch output.Type {
+	case api.OutputTypeNewRoomEvent:
+		if output.NewRoomEvent != nil && output.NewRoomEvent.Event != nil {
+			return output.NewRoomEvent.Event.RoomID().String()
+		}
+	case api.OutputTypePurgeRoom:
+		if output.PurgeRoom != nil {
+			return output.PurgeRoom.RoomID
+		}
+	case api.OutputTypeRepairedState:
+		if output.RepairedState != nil {
+			return output.RepairedState.RoomID
+		}
+	}
+	return ""
+}
+
+func (s *OutputRoomEventConsumer) isRepairBlocked(roomID string) bool {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	return s.repairBlocked[roomID]
+}
+
+func (s *OutputRoomEventConsumer) setRepairBlocked(roomID string, blocked bool) {
+	s.repairMu.Lock()
+	defer s.repairMu.Unlock()
+	if s.repairBlocked == nil {
+		s.repairBlocked = make(map[string]bool)
+	}
+	if blocked {
+		s.repairBlocked[roomID] = true
+	} else {
+		delete(s.repairBlocked, roomID)
+	}
 }
 
 // replaceJoinedHosts replaces a room's joined hosts with those in its repaired

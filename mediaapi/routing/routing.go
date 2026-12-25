@@ -283,15 +283,8 @@ func makeDownloadAPI(
 		vars, _ := httputil.URLDecodeMapValues(httputil.Vars(req))
 		serverName := spec.ServerName(vars["serverName"])
 
-		// For the purposes of loop avoidance, we will return a 404 if allow_remote is set to
-		// false in the query string and the target server name isn't our own.
-		// https://github.com/matrix-org/matrix-doc/pull/1265
-		if allowRemote := req.URL.Query().Get("allow_remote"); strings.ToLower(allowRemote) == "false" {
-			if serverName != cfg.Matrix.ServerName {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-		}
+		// allow_remote=false is enforced in Download: cached media is still served,
+		// but a cache miss never fetches from the origin or another peer.
 
 		// allow_redirect (MSC3860) is accepted and ignored: media is always
 		// served from our own store, never redirected.

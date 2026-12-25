@@ -20,6 +20,7 @@ type RoomUpdater struct {
 	currentStateSnapshotNID types.StateSnapshotNID
 	roomExists              bool
 	release                 func()
+	onCommit                []func() error
 }
 
 func rollback(txn *sql.Tx) {
@@ -37,7 +38,7 @@ func NewRoomUpdater(ctx context.Context, d *Database, txn *sql.Tx, roomInfo *typ
 	// succeed, processing a create event which creates the room, or it won't.
 	if roomInfo == nil {
 		return &RoomUpdater{
-			transaction{ctx, txn}, d, nil, nil, "", 0, false, nil,
+			transaction{ctx, txn}, d, nil, nil, "", 0, false, nil, nil,
 		}, nil
 	}
 
@@ -60,7 +61,7 @@ func NewRoomUpdater(ctx context.Context, d *Database, txn *sql.Tx, roomInfo *typ
 		}
 	}
 	return &RoomUpdater{
-		transaction{ctx, txn}, d, roomInfo, stateAndRefs, lastEventIDSent, currentStateSnapshotNID, true, nil,
+		transaction{ctx, txn}, d, roomInfo, stateAndRefs, lastEventIDSent, currentStateSnapshotNID, true, nil, nil,
 	}, nil
 }
 
@@ -76,6 +77,13 @@ func (u *RoomUpdater) OnFinish(f func()) {
 	u.release = f
 }
 
+// OnCommit registers work that runs only after the updater's transaction has
+// committed, before its room lock is released. Returned errors do not roll the
+// commit back, but are reported to the caller of Commit.
+func (u *RoomUpdater) OnCommit(f func() error) {
+	u.onCommit = append(u.onCommit, f)
+}
+
 func (u *RoomUpdater) finish() {
 	if u.release != nil {
 		u.release()
@@ -84,17 +92,28 @@ func (u *RoomUpdater) finish() {
 }
 
 // Implements sqlutil.Transaction.
-func (u *RoomUpdater) Commit() error {
-	defer u.finish()
-	if u.txn == nil { // SQLite mode probably
-		return nil
+func (u *RoomUpdater) Commit() (err error) {
+	if u.txn != nil {
+		if err = u.txn.Commit(); err != nil {
+			u.onCommit = nil
+			u.finish()
+			return err
+		}
 	}
-	return u.txn.Commit()
+	for _, f := range u.onCommit {
+		if commitErr := f(); commitErr != nil && err == nil {
+			err = commitErr
+		}
+	}
+	u.onCommit = nil
+	u.finish()
+	return err
 }
 
 // Implements sqlutil.Transaction.
 func (u *RoomUpdater) Rollback() error {
 	defer u.finish()
+	u.onCommit = nil
 	if u.txn == nil { // SQLite mode probably
 		return nil
 	}
