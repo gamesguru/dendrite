@@ -94,11 +94,11 @@ def list_blocks(source):
     """Find block lists in the original config, including their inline comments."""
     lines = source.splitlines(keepends=True)
     blocks = {}
-    # Raw aliases can refer to anchors that the sample does not retain. Use
-    # resolved values for any list containing anchors or aliases.
-    anchor_lines = {
+    # Raw aliases and tags can refer to anchors and %TAG directives that the
+    # sample does not retain. Use resolved values for any list containing them.
+    unresolved_lines = {
         token.start_mark.line for token in yaml.scan(source)
-        if isinstance(token, (yaml.AnchorToken, yaml.AliasToken))
+        if isinstance(token, (yaml.AnchorToken, yaml.AliasToken, yaml.TagToken))
     }
 
     def needs_dump(node):
@@ -130,7 +130,7 @@ def list_blocks(source):
                 end += 1
             block = lines[start:end]
             if not block or not block[0].lstrip().startswith("-") or any(
-                line in anchor_lines for line in range(start, end)
+                line in unresolved_lines for line in range(start, end)
             ):
                 return
             # Quoted/flow continuation lines can share the list indentation. Dump

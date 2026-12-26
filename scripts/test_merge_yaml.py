@@ -23,6 +23,22 @@ class MergeYAMLTests(unittest.TestCase):
                 merged, _ = merge_yaml.merge(sample, user, merge_yaml.list_blocks(source))
                 self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
 
+    def test_list_items_with_declared_tags(self):
+        directive = "%TAG !e! tag:yaml.org,2002:\n---\n"
+        for items in (
+            "  - !e!str 5\n",
+            "  - name: x\n    ids:\n      - !e!str 5\n",
+            "  - - 1\n    - !e!str 5\n",
+            "  - {id: !e!str 5}\n",
+        ):
+            with self.subTest(items=items):
+                source = directive + "values:\n" + items
+                user = yaml.safe_load(source)
+                merged, _ = merge_yaml.merge(
+                    ["values:\n", "  - old\n"], user, merge_yaml.list_blocks(source)
+                )
+                self.assertEqual(yaml.safe_load("".join(merged)), user)
+
     def test_multiline_quoted_list_items(self):
         for quote in ('"', "'"):
             source = f"values:\n  - {quote}first\n  continuation{quote}\nnext: true\n"
