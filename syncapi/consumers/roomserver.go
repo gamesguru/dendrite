@@ -957,7 +957,9 @@ func (s *OutputRoomEventConsumer) addPendingMembershipEvent(
 	}
 
 	s.inviteStream.Advance(pduPos)
-	s.notifier.OnNewInvite(types.StreamingToken{InvitePosition: pduPos}, *event.StateKey())
+	// The raw state key is a sender ID in pseudo-ID rooms, not the target's
+	// Matrix user ID. Wake the resolved local account whose invite was stored.
+	s.notifier.OnNewInvite(types.StreamingToken{InvitePosition: pduPos}, userID.String())
 	return active, nil
 }
 
