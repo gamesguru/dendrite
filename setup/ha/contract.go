@@ -108,9 +108,10 @@ var release = Contract{
 // any event through the unstable endpoints, including stable ones, so level
 // 35 only rolls back to itself. Level 36 adds the
 // federationsender_removed_state_events table so a redelivered event cannot
-// restore a membership event already removed; older builds ignore it.
+// restore a membership event already removed; older builds ignore it. Level 37
+// indexes syncapi memberships by stream position; older builds ignore it.
 const (
-	releaseLevel           = 36
+	releaseLevel           = 37
 	rollbackToLevel        = 35
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

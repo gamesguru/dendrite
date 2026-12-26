@@ -25,6 +25,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/syncapi/notifier"
+	"codefloe.com/pat-s/zendrite/syncapi/producers"
 	"codefloe.com/pat-s/zendrite/syncapi/storage"
 	"codefloe.com/pat-s/zendrite/syncapi/streams"
 	"codefloe.com/pat-s/zendrite/syncapi/types"
@@ -200,4 +201,97 @@ func TestRepairedInvitePushMessage(t *testing.T) {
 	require.Equal(t, api.OutputTypeNewInviteEvent, output.Type)
 	require.NotNil(t, output.NewInviteEvent)
 	require.Equal(t, invite.EventID(), output.NewInviteEvent.Event.EventID())
+}
+
+// failingPublisher records the messages published to it, unless err is set.
+type failingPublisher struct {
+	nats.JetStreamContext
+	published []*nats.Msg
+	err       error
+}
+
+func (p *failingPublisher) PublishMsg(msg *nats.Msg, _ ...nats.PubOpt) (*nats.PubAck, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	p.published = append(p.published, msg)
+	return &nats.PubAck{}, nil
+}
+
+// An invite which replaces a knock in a repair is what sync shows afterwards. It
+// is pushed until that succeeds, but not once the invite is retired.
+func TestRepairedInviteReplacesKnockAndIsPushed(t *testing.T) {
+	alice, bob := test.NewUser(t), test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	room.CreateAndInsert(t, alice, spec.MRoomJoinRules, map[string]any{"join_rule": spec.Knock}, test.WithStateKey(""))
+	member := func(sender *test.User, membership string) *rstypes.HeaderedEvent {
+		return room.CreateEvent(t, sender, spec.MRoomMember, map[string]any{"membership": membership}, test.WithStateKey(bob.ID))
+	}
+	knock, invite := member(bob, spec.Knock), member(alice, spec.Invite)
+	state := append(slices.Clone(room.CurrentState()), invite)
+	var ids []string
+	for _, ev := range state {
+		ids = append(ids, ev.EventID())
+	}
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		db, err := storage.NewSyncServerDatasource(t.Context(), sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		})
+		require.NoError(t, err)
+		for _, ev := range room.Events() {
+			_, err = db.WriteEvent(t.Context(), syncEvent(ev), []*rstypes.HeaderedEvent{syncEvent(ev)}, []string{ev.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+		}
+
+		rsAPI := &repairedStateRoomserverAPI{events: state, current: state}
+		publisher := &failingPublisher{err: errors.New("unavailable")}
+		consumer := &OutputRoomEventConsumer{
+			ctx: t.Context(), db: db, rsAPI: rsAPI, inviteStream: &advancedStream{}, notifier: notifier.NewNotifier(rsAPI),
+			cfg:          &config.SyncAPI{Matrix: &config.Global{SigningIdentity: fclient.SigningIdentity{ServerName: "test"}}},
+			pushProducer: &producers.PushEventProducer{Topic: "push", JetStream: publisher},
+		}
+		_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(knock))
+		require.NoError(t, err)
+
+		data, err := json.Marshal(api.OutputEvent{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{
+			RoomID: room.ID, LatestEventID: room.Events()[len(room.Events())-1].EventID(), StateEventIDs: ids,
+			RetireInviteEvents: []api.OutputRetireInviteEvent{{
+				EventID: knock.EventID(), RoomID: room.ID, TargetSenderID: spec.SenderID(bob.ID), Membership: spec.Invite, Repaired: true,
+			}},
+			NewInviteEvents: []api.OutputNewInviteEvent{{RoomVersion: room.Version, Event: invite}},
+		}})
+		require.NoError(t, err)
+		deliver := func(delivery int) bool {
+			msg := &nats.Msg{
+				Data: data, Header: nats.Header{}, Sub: &nats.Subscription{},
+				Reply: fmt.Sprintf("$JS.ACK.stream.consumer.%d.1.1.1.0", delivery),
+			}
+			msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeRepairedState))
+			return consumer.onMessage(t.Context(), []*nats.Msg{msg})
+		}
+
+		require.False(t, deliver(1), "a failed push must be retried")
+		publisher.err = nil
+		require.True(t, deliver(2))
+		require.Len(t, publisher.published, 1)
+		require.Equal(t, "push", publisher.published[0].Subject)
+		require.Equal(t, string(api.OutputTypeNewInviteEvent), publisher.published[0].Header.Get(jetstream.RoomEventType))
+
+		snapshot, err := db.NewDatabaseSnapshot(t.Context())
+		require.NoError(t, err)
+		invites, retired, _, err := snapshot.InviteEventsInRange(t.Context(), bob.ID, types.Range{From: 0, To: 1000})
+		require.NoError(t, err)
+		require.NoError(t, snapshot.Rollback())
+		require.Empty(t, retired)
+		require.Contains(t, invites, room.ID)
+		require.Equal(t, invite.EventID(), invites[room.ID].EventID())
+
+		_, err = db.RetireInviteEvent(t.Context(), invite.EventID(), room.ID)
+		require.NoError(t, err)
+		require.True(t, deliver(3))
+		require.Len(t, publisher.published, 1, "a retired invite must not be pushed")
+	})
 }

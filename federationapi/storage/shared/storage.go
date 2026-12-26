@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -60,7 +61,7 @@ func (d *Database) UpdateRoom(
 	ctx context.Context,
 	roomID string,
 	addHosts []types.JoinedHost,
-	removeHosts []string,
+	removeHosts, keepRemoved []string,
 	purgeRoomFirst bool,
 ) (joinedHosts []types.JoinedHost, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
@@ -105,14 +106,19 @@ func (d *Database) UpdateRoom(
 				}
 			}
 			for _, add := range addHosts {
-				removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
-				if err != nil {
-					return err
+				if slices.Contains(keepRemoved, add.MemberEventID) {
+					removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
+					if err != nil {
+						return err
+					}
+					if removed {
+						continue
+					}
 				}
-				if removed {
-					// A redelivered event must not restore a membership event
-					// which a later processed event has already removed.
-					continue
+				// State resolution can bring back a state event which was
+				// removed earlier; it is active again in this state.
+				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
+					return err
 				}
 				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
 					return err

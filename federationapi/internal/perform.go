@@ -285,7 +285,7 @@ func (r *FederationInternalAPI) performJoinUsingServer(
 
 	updateRoomStartTime := time.Now()
 	logrus.WithField("room", roomID).Infof("Joined federated room with %d hosts", len(joinedHosts))
-	if _, err = r.db.UpdateRoom(context.Background(), roomID, joinedHosts, nil, true); err != nil { //nolint:contextcheck
+	if _, err = r.db.UpdateRoom(context.Background(), roomID, joinedHosts, nil, nil, true); err != nil { //nolint:contextcheck
 		return fmt.Errorf("UpdatedRoom: failed to update room with joined hosts: %w", err)
 	}
 	traceLogger.WithFields(logrus.Fields{

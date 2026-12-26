@@ -39,7 +39,7 @@ type joinedHostStore struct {
 	removed map[string]bool
 }
 
-func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove []string, purge bool) (old []types.JoinedHost, err error) {
+func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove, keepRemoved []string, purge bool) (old []types.JoinedHost, err error) {
 	for id, name := range s.hosts {
 		old = append(old, types.JoinedHost{MemberEventID: id, ServerName: name})
 	}
@@ -66,9 +66,10 @@ func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.Jo
 			s.removed[id] = true
 		}
 		for _, host := range add {
-			if s.removed[host.MemberEventID] {
+			if s.removed[host.MemberEventID] && slices.Contains(keepRemoved, host.MemberEventID) {
 				continue
 			}
+			delete(s.removed, host.MemberEventID)
 			s.hosts[host.MemberEventID] = host.ServerName
 		}
 		for _, id := range remove {
@@ -263,6 +264,28 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	require.True(t, deliverOutput(t, consumer, 1, output(message)))
 	require.Eventually(t, func() bool { return slices.Contains(client.sentTo("later.example"), message.EventID()) },
 		5*time.Second, 10*time.Millisecond, "the retried join must allow later messages to reach the server")
+
+	// State resolution can bring back a join which an earlier event removed.
+	restored := func() api.OutputEvent {
+		out := output(message, leave.EventID())
+		out.NewRoomEvent.AddsStateEventIDs = []string{join.EventID()}
+		out.NewRoomEvent.StateBeforeAddsEventIDs = []string{leave.EventID()}
+		out.NewRoomEvent.StateBeforeRemovesEventIDs = []string{join.EventID()}
+		return out
+	}
+	for _, delivery := range []int{1, 2} { // 2: the first one failed before it was stored
+		reset()
+		rsAPI.current = stateAtJoin
+		require.True(t, deliverOutput(t, consumer, 1, output(join)))
+		require.True(t, deliverOutput(t, consumer, 1, output(leave, join.EventID())))
+		require.Equal(t, []string{"other.example", "test"}, db.names())
+		require.True(t, deliverOutput(t, consumer, delivery, restored()))
+		require.Equal(t, []string{"later.example", "other.example", "test"}, db.names(), "delivery %d", delivery)
+
+		// Retrying the leave must not remove the join again.
+		require.True(t, deliverOutput(t, consumer, 2, output(leave, join.EventID())))
+		require.Equal(t, []string{"later.example", "other.example", "test"}, db.names(), "delivery %d", delivery)
+	}
 
 	// Non-membership state removals do not need redelivery tombstones.
 	topic := room.CreateAndInsert(t, user, spec.MRoomTopic, map[string]any{"topic": "first"}, test.WithStateKey(""))

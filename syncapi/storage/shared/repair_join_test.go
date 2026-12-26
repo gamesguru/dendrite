@@ -93,6 +93,36 @@ func TestRepairedJoinIsDeliveredIncrementally(t *testing.T) {
 	})
 }
 
+// Memberships are stored under the user ID, which is not the state key in rooms
+// with pseudo IDs. Retrying a repair must find the join there too.
+func TestRetriedRepairFindsJoinByResolvedUserID(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, cleanup := newSyncDB(t, dbType)
+		defer cleanup()
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		create := repairedStateEvent(room.Events()[0])
+		_, err := db.WriteEvent(t.Context(), create, []*rstypes.HeaderedEvent{create}, []string{create.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+		require.NoError(t, err)
+
+		var repaired []*rstypes.HeaderedEvent
+		userID := "@resolved:test"
+		for _, ev := range room.CurrentState() {
+			ev = repairedStateEvent(ev)
+			if ev.Type() == spec.MRoomMember {
+				ev.StateKeyResolved = &userID
+			}
+			repaired = append(repaired, ev)
+		}
+		pos, err := db.RepairRoomStateWithJoins(t.Context(), room.ID, create.EventID(), repaired)
+		require.NoError(t, err)
+		require.Positive(t, pos)
+		retryPos, err := db.RepairRoomStateWithJoins(t.Context(), room.ID, create.EventID(), repaired)
+		require.NoError(t, err)
+		require.Equal(t, pos, retryPos)
+	})
+}
+
 func eventIDs(events []*rstypes.HeaderedEvent) []string {
 	ids := make([]string, len(events))
 	for i, ev := range events {

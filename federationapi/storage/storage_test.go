@@ -45,13 +45,13 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 		const roomID = "!room:test"
 		join := types.JoinedHost{MemberEventID: "$join", ServerName: "later.example"}
 
-		_, err := db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, false)
+		_, err := db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, false)
 		require.NoError(t, err)
 		hosts, err := db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
 		require.Equal(t, []types.JoinedHost{join}, hosts)
 
-		_, err = db.UpdateRoom(ctx, roomID, nil, []string{join.MemberEventID}, false)
+		_, err = db.UpdateRoom(ctx, roomID, nil, []string{join.MemberEventID}, nil, false)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
@@ -59,14 +59,24 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 
 		// A redelivered join must not restore a state event which a later
 		// processed event has already removed.
-		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, false)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, []string{join.MemberEventID}, false)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
 		require.Empty(t, hosts)
 
+		// State resolution can bring the join back, which also makes a later
+		// redelivery of it add the host.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, false)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+		_, err = db.UpdateRoom(ctx, roomID, nil, []string{join.MemberEventID}, nil, false)
+		require.NoError(t, err)
+
 		newJoin := types.JoinedHost{MemberEventID: "$join2", ServerName: "later.example"}
-		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, false)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, nil, false)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
@@ -74,12 +84,12 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 
 		// A state rewrite can activate the event again and removes hosts
 		// dropped by the rewrite.
-		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, true)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, true)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
 		require.Equal(t, []types.JoinedHost{join}, hosts)
-		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, false)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, []string{newJoin.MemberEventID}, false)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)
@@ -87,7 +97,7 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 
 		// A purge clears removed markers too.
 		require.NoError(t, db.PurgeRoom(ctx, roomID))
-		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, false)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, []string{newJoin.MemberEventID}, false)
 		require.NoError(t, err)
 		hosts, err = db.GetJoinedHosts(ctx, roomID)
 		require.NoError(t, err)

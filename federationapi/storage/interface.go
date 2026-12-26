@@ -22,7 +22,11 @@ type Database interface {
 	P2PDatabase
 	gomatrixserverlib.KeyDatabase
 
-	UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts []string, purgeRoomFirst bool) (joinedHosts []types.JoinedHost, err error)
+	// UpdateRoom updates the joined hosts of a room and returns those from
+	// before the update. Added hosts whose member event is in keepRemoved are
+	// left out if that event was removed before. If purgeRoomFirst is set,
+	// addHosts replace all of the room's hosts.
+	UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool) (joinedHosts []types.JoinedHost, err error)
 
 	GetJoinedHosts(ctx context.Context, roomID string) ([]types.JoinedHost, error)
 	GetAllJoinedHosts(ctx context.Context) ([]spec.ServerName, error)

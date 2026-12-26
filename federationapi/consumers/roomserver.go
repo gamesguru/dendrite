@@ -288,7 +288,7 @@ func (s *OutputRoomEventConsumer) replaceJoinedHosts(msg api.OutputRepairedState
 	if err != nil {
 		return err
 	}
-	_, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, nil, true)
+	_, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, nil, nil, true)
 	return err
 }
 
@@ -317,13 +317,10 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		addsStateEvents = append(addsStateEvents, eventsRes.Events...)
 	}
 	// A redelivered state rewrite may have been overtaken by other events, so
-	// use the room's current state for its complete replacement. Ordinary
-	// redelivered events keep their own additions: the joined-host store
-	// filters each addition already removed by a later processed event, while
-	// still applying a join whose later leave has not been processed yet.
+	// use the room's current state for its complete replacement.
 	if redelivered && rewritesState {
 		var err error
-		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), addsStateEvents, true); err != nil {
+		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), nil, true); err != nil {
 			return err
 		}
 	}
@@ -340,18 +337,38 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	// The joined-host store only tracks join membership events. Keep tombstones
 	// for those removals so a late redelivery cannot restore an obsolete join,
 	// without retaining unrelated state-event IDs such as topic changes.
-	removeJoinedHostIDs := make([]string, 0, len(ore.RemovesStateEventIDs))
-	if len(ore.RemovesStateEventIDs) > 0 {
-		removedEvents, lookupErr := s.lookupStateEvents(ore.RemovesStateEventIDs, ore.Event.PDU)
-		if lookupErr != nil {
-			return fmt.Errorf("s.lookupStateEvents for removed state: %w", lookupErr)
+	removedEvents, err := s.lookupStateEvents(ore.RemovesStateEventIDs, ore.Event.PDU)
+	if err != nil {
+		return fmt.Errorf("s.lookupStateEvents for removed state: %w", err)
+	}
+	removedJoinedHosts, err := JoinedHostsFromEvents(s.ctx, removedEvents, s.rsAPI)
+	if err != nil {
+		return err
+	}
+	// Later events may already have undone the changes of a redelivered event.
+	// A join in the room's current state must stay, or be added even if it was
+	// removed before. Any other join is only added if it was not removed: the
+	// event which removes it may still be to come, and is sent to its server.
+	overtakable := redelivered && !rewritesState && len(addsJoinedHosts)+len(removedJoinedHosts) > 0
+	current := make(map[string]bool)
+	if overtakable {
+		currentEvents, currentErr := s.currentMemberships(ore.Event.RoomID().String(), slices.Concat(evs, removedEvents), false)
+		if currentErr != nil {
+			return currentErr
 		}
-		removedJoinedHosts, joinedHostsErr := JoinedHostsFromEvents(s.ctx, removedEvents, s.rsAPI)
-		if joinedHostsErr != nil {
-			return joinedHostsErr
+		for _, ev := range currentEvents {
+			current[ev.EventID()] = true
 		}
-		for _, host := range removedJoinedHosts {
+	}
+	var removeJoinedHostIDs, keepRemovedIDs []string
+	for _, host := range removedJoinedHosts {
+		if !current[host.MemberEventID] {
 			removeJoinedHostIDs = append(removeJoinedHostIDs, host.MemberEventID)
+		}
+	}
+	for _, host := range addsJoinedHosts {
+		if overtakable && !current[host.MemberEventID] {
+			keepRemovedIDs = append(keepRemovedIDs, host.MemberEventID)
 		}
 	}
 	// Update our copy of the current state.
@@ -364,6 +381,7 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		ore.Event.RoomID().String(),
 		addsJoinedHosts,
 		removeJoinedHostIDs,
+		keepRemovedIDs,
 		rewritesState, // if we're re-writing state, nuke all joined hosts before adding
 	)
 	if err != nil {
@@ -496,11 +514,11 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 }
 
 // currentMemberships returns the current membership events of the users whose
-// membership events are in added, or of the whole room if all is set.
-func (s *OutputRoomEventConsumer) currentMemberships(roomID string, added []*rstypes.HeaderedEvent, all bool) ([]*rstypes.HeaderedEvent, error) {
+// membership events are in changed, or of the whole room if all is set.
+func (s *OutputRoomEventConsumer) currentMemberships(roomID string, changed []gomatrixserverlib.PDU, all bool) ([]*rstypes.HeaderedEvent, error) {
 	req := &api.QueryLatestEventsAndStateRequest{RoomID: roomID, AfterPendingUpdate: true}
 	if !all {
-		for _, ev := range added {
+		for _, ev := range changed {
 			if ev.Type() == spec.MRoomMember && ev.StateKey() != nil {
 				req.StateToFetch = append(req.StateToFetch, gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomMember, StateKey: *ev.StateKey()})
 			}

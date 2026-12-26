@@ -31,7 +31,7 @@ type recordingRepairStore struct {
 	purged bool
 }
 
-func (s *recordingRepairStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, _ []string, purge bool) ([]types.JoinedHost, error) {
+func (s *recordingRepairStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, _, _ []string, purge bool) ([]types.JoinedHost, error) {
 	s.hosts, s.purged = add, purge
 	return nil, nil
 }
