@@ -613,6 +613,11 @@ func (a *UserInternalAPI) queryRemoteKeys(
 func (a *UserInternalAPI) queryKeysFromServer(
 	ctx, fedCtx context.Context, serverName string, devKeys map[string][]string,
 ) (fclient.RespQueryKeys, error) {
+	// Without time left the query cannot reach the server, so its failure would say
+	// nothing about the server either.
+	if err := fedCtx.Err(); err != nil {
+		return fclient.RespQueryKeys{}, fmt.Errorf("no time left to query keys from %s: %w", serverName, err)
+	}
 	wait, ok := a.keyQueryBackoff.acquire(serverName)
 	if !ok {
 		return fclient.RespQueryKeys{}, fmt.Errorf("remote key queries to %s are backing off for another %s", serverName, wait.Round(time.Second))
@@ -648,11 +653,15 @@ func (a *UserInternalAPI) queryRemoteKeysOnServer(
 	res *api.QueryKeysResponse, refreshedDeviceLists map[string]struct{},
 ) {
 	defer wg.Done()
-	fedCtx := ctx
+	fedCtx, refreshCtx := ctx, ctx
 	if timeout > 0 {
-		var cancel context.CancelFunc
+		var cancel, cancelRefresh context.CancelFunc
 		fedCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+		// Waiting for device lists may take at most half of the time, for all users
+		// together, so that the /keys/query fallback below can still be answered.
+		refreshCtx, cancelRefresh = context.WithTimeout(ctx, timeout/2) //nolint:mnd
+		defer cancelRefresh()
 	}
 	// for users who we do not have any knowledge about, try to start doing device list updates for them
 	// by hitting /users/devices - otherwise fallback to /keys/query which has nicer bulk properties but
@@ -687,7 +696,7 @@ func (a *UserInternalAPI) queryRemoteKeysOnServer(
 		if _, ok := crossSigningOnly[userID]; ok {
 			continue
 		}
-		err := a.Updater.ManualUpdate(context.Background(), spec.ServerName(serverName), userID) //nolint:contextcheck
+		err := a.Updater.ManualUpdate(refreshCtx, spec.ServerName(serverName), userID)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return

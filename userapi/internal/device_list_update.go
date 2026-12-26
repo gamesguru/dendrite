@@ -243,7 +243,7 @@ func (u *DeviceListUpdater) Start() error {
 		step = (time.Second * 120) / time.Duration(max) //nolint:mnd
 	}
 	process.Stagger(u.process.Context(), newStaleLists, offset, step, func(userID string) {
-		u.process.Go(func() { u.notifyWorkers(userID) })
+		u.process.Go(func() { u.notifyWorkers(u.process.Context(), userID) })
 	})
 	return nil
 }
@@ -288,7 +288,8 @@ func (u *DeviceListUpdater) bumpUpdateGenerationLocked(userID string) {
 }
 
 // ManualUpdate invalidates the device list for the given user and fetches the latest and tracks it.
-// Blocks until the device list is synced or the timeout is reached.
+// Blocks until the device list is synced, its server is found to be awaiting a retry, the timeout
+// is reached or ctx is done. The list is marked stale and fetched even if ctx ends first.
 func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
 	// A refresh request carries no newer device information, so it does not
 	// supersede a fetch that is already in flight. Discarding that fetch would
@@ -301,7 +302,8 @@ func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.Se
 // user's devices changed, such as by seeing an unknown device. A fetch already
 // in flight may predate that change, so its result is discarded.
 func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
-	return u.markStaleAndNotify(ctx, userID, true)
+	// The wake-up must not be lost: nothing else is sure to fetch the change.
+	return u.markStaleAndNotify(context.WithoutCancel(ctx), userID, true)
 }
 
 func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
@@ -310,12 +312,13 @@ func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID strin
 	if supersede {
 		u.bumpUpdateGenerationLocked(userID)
 	}
-	err := u.db.MarkDeviceListStale(ctx, userID, true)
+	// ctx only limits how long the caller waits, not whether the list is refreshed.
+	err := u.db.MarkDeviceListStale(context.WithoutCancel(ctx), userID, true)
 	mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
 	}
-	u.notifyWorkers(userID)
+	u.notifyWorkers(ctx, userID)
 	return nil
 }
 
@@ -329,7 +332,9 @@ func (u *DeviceListUpdater) Update(ctx context.Context, event gomatrixserverlib.
 	if isDeviceListStale {
 		// poke workers to handle stale device lists
 		notifyStart := time.Now()
-		u.notifyWorkers(event.UserID)
+		// The wake-up must not be lost: clients only hear of the change once the
+		// list was fetched.
+		u.notifyWorkers(context.WithoutCancel(ctx), event.UserID)
 		util.GetLogger(ctx).WithFields(logrus.Fields{
 			"user_id":   event.UserID,
 			"device_id": event.DeviceID,
@@ -707,7 +712,9 @@ func (u *DeviceListUpdater) replayLocalDeviceLists(ctx context.Context, roomID s
 	return nil
 }
 
-func (u *DeviceListUpdater) notifyWorkers(userID string) {
+// notifyWorkers wakes the worker for the user's server and waits until it has dealt
+// with the user, for at most 10 seconds or until ctx is done.
+func (u *DeviceListUpdater) notifyWorkers(ctx context.Context, userID string) {
 	_, remoteServer, err := gomatrixserverlib.SplitID('@', userID)
 	if err != nil {
 		return
@@ -731,19 +738,33 @@ func (u *DeviceListUpdater) notifyWorkers(userID string) {
 	})
 	// Since workerChans are buffered, we only increment here and let the worker
 	// decrement it once it is done processing.
-	deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)}).Inc()
+	backpressure := deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)})
+	backpressure.Inc()
 	enqueuedAt := time.Now()
+	// Wake the worker even if the caller has no time left to wait for it.
 	select {
 	case u.workerChans[index] <- remoteServer:
-	case <-u.process.Context().Done():
-		u.clearChannel(userID)
-		return
+	default:
+		select {
+		case u.workerChans[index] <- remoteServer:
+		case <-ctx.Done():
+			// The queue is full. Only ManualUpdate can give up here: its caller asks
+			// the server directly instead, and the list stays marked stale, so the
+			// next query tries again.
+			backpressure.Dec()
+			return
+		case <-u.process.Context().Done():
+			u.clearChannel(userID)
+			return
+		}
 	}
 	logger.WithField("enqueue_ms", time.Since(enqueuedAt).Milliseconds()).Trace("Queued device list worker")
 	waitStart := time.Now()
 	select {
 	case <-ch:
 		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Trace("Device list worker finished")
+	case <-ctx.Done():
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Debug("Stopped waiting for device list worker")
 	case <-u.process.Context().Done():
 		return
 	case <-time.After(10 * time.Second):
@@ -770,6 +791,20 @@ func (u *DeviceListUpdater) clearChannel(userID string) {
 	if ch, ok := u.userIDToChan[userID]; ok {
 		close(ch)
 		delete(u.userIDToChan, userID)
+	}
+}
+
+// releaseServerWaiters unblocks everyone waiting for a device list of the server,
+// because it will not be asked again until its retry is due. Their lists stay
+// marked stale and are fetched then.
+func (u *DeviceListUpdater) releaseServerWaiters(serverName spec.ServerName) {
+	u.userIDToChanMu.Lock()
+	defer u.userIDToChanMu.Unlock()
+	for userID, ch := range u.userIDToChan {
+		if _, domain, err := gomatrixserverlib.SplitID('@', userID); err == nil && domain == serverName {
+			close(ch)
+			delete(u.userIDToChan, userID)
+		}
 	}
 }
 
@@ -844,6 +879,7 @@ func (u *DeviceListUpdater) worker(ch chan spec.ServerName, workerID int) {
 
 		// Don't retry a server that we're already waiting for or is blacklisted by now.
 		if exists || isBlacklisted {
+			u.releaseServerWaiters(serverName)
 			deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(workerID)}).Dec()
 			continue
 		}
@@ -854,6 +890,8 @@ func (u *DeviceListUpdater) worker(ch chan spec.ServerName, workerID int) {
 				retries[serverName] = time.Now().Add(waitTime)
 			}
 			retriesMu.Unlock()
+			// One failure ends the round, so other users may not have been tried.
+			u.releaseServerWaiters(serverName)
 		}
 		deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(workerID)}).Dec()
 	}
