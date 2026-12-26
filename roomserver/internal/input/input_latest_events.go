@@ -255,6 +255,9 @@ func (r *Inputer) ApplyStateChange(
 		if err = updater.StoreRepairOutput(ctx, roomID, append(updates, *update)); err != nil {
 			return false, fmt.Errorf("updater.StoreRepairOutput: %w", err)
 		}
+		if err = updater.StoreRepairACL(ctx, roomID); err != nil {
+			return false, fmt.Errorf("updater.StoreRepairACL: %w", err)
+		}
 		// Mark before commit so later output for the room cannot overtake a
 		// committed repair when the room lock is released.
 		if r.OutputProducer != nil {

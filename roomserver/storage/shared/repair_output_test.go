@@ -47,6 +47,9 @@ func TestRepairOutputAtomicityAndRecovery(t *testing.T) {
 				if err := updater.StoreRepairOutput(ctx, room.ID, output); err != nil {
 					return err
 				}
+				if err := updater.StoreRepairACL(ctx, room.ID); err != nil {
+					return err
+				}
 				if !commit {
 					return aborted
 				}
@@ -61,6 +64,9 @@ func TestRepairOutputAtomicityAndRecovery(t *testing.T) {
 				pending, err := db.PendingRepairRooms(ctx)
 				require.NoError(t, err)
 				require.Empty(t, pending)
+				pendingACL, err := db.PendingRepairACLRooms(ctx)
+				require.NoError(t, err)
+				require.Empty(t, pendingACL)
 				continue
 			}
 			require.NoError(t, err)
@@ -99,5 +105,15 @@ func TestRepairOutputAtomicityAndRecovery(t *testing.T) {
 		pending, err = resumed.PendingRepairRooms(ctx)
 		require.NoError(t, err)
 		require.Empty(t, pending)
+		pendingACL, err := resumed.PendingRepairACLRooms(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{room.ID}, pendingACL)
+		updater, err := db.GetRoomUpdater(ctx, info)
+		require.NoError(t, err)
+		require.NoError(t, updater.ClearRepairACL(ctx, room.ID))
+		require.NoError(t, updater.Commit())
+		pendingACL, err = resumed.PendingRepairACLRooms(ctx)
+		require.NoError(t, err)
+		require.Empty(t, pendingACL)
 	})
 }

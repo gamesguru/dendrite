@@ -111,9 +111,11 @@ var release = Contract{
 // restore a membership event already removed; older builds ignore it. Level 37
 // indexes syncapi memberships by stream position; older builds ignore it.
 // Level 38 commits repair output in a durable outbox. Older writers cannot
-// drain it before later room output, so rollback stops at level 38.
+// drain it before later room output, so rollback stops at level 38. Level 39
+// records pending server-ACL reconciliation alongside repair output; older
+// builds ignore the table, so it rolls back to level 38.
 const (
-	releaseLevel           = 38
+	releaseLevel           = 39
 	rollbackToLevel        = 38
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

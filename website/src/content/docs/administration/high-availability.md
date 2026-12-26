@@ -303,6 +303,9 @@ Level 38 stores committed room-repair notices in a durable output queue.
 Its rollback floor is 38: older writers cannot drain pending notices before
 publishing later room output. Once a level-38 owner activates, replacement
 candidates must also support that level.
+Level 39 records pending server-ACL reconciliation for repairs in its own table,
+so ACL reconciliation retries independently of repair-notice delivery. It is
+additive and rolls back to level 38.
 
 Builds of the same level are always interchangeable, so patch releases and rebuilds roll without restrictions.
 A new level lists how far back it can upgrade from; unless its `upgrade_from` says so, only adjacent levels are supported, and skipping a level needs an intermediate rollout or an offline upgrade.

@@ -24,6 +24,7 @@ import (
 
 type RepairOutputDatabase interface {
 	PendingRepairRooms(ctx context.Context) ([]string, error)
+	PendingRepairACLRooms(ctx context.Context) ([]string, error)
 	FlushRepairOutput(ctx context.Context, roomID string, publish func(string, []api.OutputEvent) error) error
 }
 

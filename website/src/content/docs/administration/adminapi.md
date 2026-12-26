@@ -220,9 +220,17 @@ Gets information about a particular user.
 ## State repair delivery
 
 Administrative state repairs commit the repaired state and its output notice in
-one database transaction. A failed database commit publishes no repair notice.
+one database transaction. A repair that is rolled back changes nothing and
+publishes no notice. If the commit itself returns an error, for example because
+the database connection was lost before the confirmation arrived, the repair may
+still have been stored. Zendrite then goes by what the database holds: if the
+repair is there, its notice is published by the retries described below.
+
 If the broker is unavailable after commit, the request reports a delivery error
 but the repair remains committed. Zendrite retains the notice in a durable
 outbox and retries delivery automatically, including after restart and for rooms
 with no new events. Later room state changes flush this notice first. Repeating
 the administrative repair is unnecessary to recover delivery.
+
+The server ACL that Zendrite enforces is read from the committed state after a
+repair, and is retried separately from the notice if that fails.

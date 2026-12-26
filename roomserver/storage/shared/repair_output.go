@@ -18,11 +18,54 @@ import (
 
 // CreateRepairOutputTable creates the repair outbox on either database backend.
 func CreateRepairOutputTable(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS roomserver_repair_output (
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS roomserver_repair_output (
  room_id TEXT PRIMARY KEY NOT NULL,
  output_json TEXT NOT NULL
+ )`); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS roomserver_repair_acl (
+ room_id TEXT PRIMARY KEY NOT NULL
  )`)
 	return err
+}
+
+// PendingRepairACLRooms returns rooms whose cached ACL may not match the
+// committed state after a repair.
+func (d *Database) PendingRepairACLRooms(ctx context.Context) ([]string, error) {
+	rows, err := d.DB.QueryContext(ctx, `SELECT room_id FROM roomserver_repair_acl ORDER BY room_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "failed to close pending repair ACL rows")
+	var rooms []string
+	for rows.Next() {
+		var roomID string
+		if err = rows.Scan(&roomID); err != nil {
+			return nil, err
+		}
+		rooms = append(rooms, roomID)
+	}
+	return rooms, rows.Err()
+}
+
+// StoreRepairACL records that this repair transaction needs its room's server
+// ACL reconciled from committed state after commit.
+func (u *RoomUpdater) StoreRepairACL(ctx context.Context, roomID string) error {
+	if u.txn == nil {
+		return errors.New("repair ACL reconciliation requires a transaction")
+	}
+	_, err := u.txn.ExecContext(ctx, `INSERT INTO roomserver_repair_acl (room_id) VALUES ($1) ON CONFLICT (room_id) DO NOTHING`, roomID)
+	return err
+}
+
+// ClearRepairACL records that the room's cached server ACL now matches its
+// committed state. Callers hold the room updater lock while updating the cache.
+func (u *RoomUpdater) ClearRepairACL(ctx context.Context, roomID string) error {
+	return u.Atomically(func() error {
+		_, err := u.txn.ExecContext(ctx, `DELETE FROM roomserver_repair_acl WHERE room_id = $1`, roomID)
+		return err
+	})
 }
 
 // PendingRepairRooms includes quiet rooms, whose output must also be recovered

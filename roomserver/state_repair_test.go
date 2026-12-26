@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -24,11 +25,13 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver"
+	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/postgres"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/sqlite3"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/test"
@@ -492,6 +495,73 @@ func TestRepairCommitFailurePublishesNothing(t *testing.T) {
 		require.Equal(t, ban.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
 		require.Len(t, rig.published(), 1)
 	})
+}
+
+// The cached server ACL must end up matching the committed state, also if it could
+// not be read right after a repair or if the repair's commit returned an error, in
+// which case the repair itself must not be assumed to have been stored.
+func TestServerACLIsRefreshedAfterFailure(t *testing.T) {
+	alice := remoteUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	acl := func(denied string) map[string]any {
+		return map[string]any{"allow": []string{"*"}, "deny": []string{denied}}
+	}
+	old := room.CreateEvent(t, alice, acls.MRoomServerACL, acl("old.example"), test.WithStateKey(""))
+	committed := room.CreateAndInsert(t, alice, acls.MRoomServerACL, acl("committed.example"), test.WithStateKey(""))
+	remoteEvents := slices.DeleteFunc(room.CurrentState(), func(ev *types.HeaderedEvent) bool { return ev.Type() == acls.MRoomServerACL })
+	assumed := room.CreateEvent(t, alice, acls.MRoomServerACL, acl("assumed.example"), test.WithStateKey(""))
+	remote := &remoteStateFedAPI{state: *respState(append(remoteEvents, assumed)...)}
+	room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "latest"})
+
+	for name, fail := range map[string]func(*testing.T, *repairRig){
+		"refresh failed": func(t *testing.T, rig *repairRig) {
+			info, err := rig.db.RoomInfo(t.Context(), room.ID)
+			require.NoError(t, err)
+			updater, err := rig.db.GetRoomUpdater(t.Context(), info)
+			require.NoError(t, err)
+			require.NoError(t, updater.Atomically(func() error {
+				return updater.StoreRepairACL(t.Context(), room.ID)
+			}))
+			require.NoError(t, updater.Commit())
+			canceled, cancel := context.WithCancelCause(t.Context())
+			cancel(errors.New("the database went away"))
+			require.Error(t, rig.rsAPI.RefreshServerACL(canceled, room.ID))
+			pending, err := rig.db.PendingRepairACLRooms(t.Context())
+			require.NoError(t, err)
+			require.Contains(t, pending, room.ID)
+		},
+		"commit returned an error": func(t *testing.T, rig *repairRig) {
+			db, ok := rig.db.(*postgres.Database)
+			if !ok {
+				t.Skip("SQLite has no connection to lose")
+			}
+			_, err := db.DB.ExecContext(t.Context(), failRepairCommitSQL)
+			require.NoError(t, err)
+			require.ErrorContains(t, rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, alice.ID, remoteServer), "forced repair commit failure")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+				rig := newRepairRig(t, dbType, remote)
+				rig.send(room.Events()...)
+				cache := rig.rsAPI.ACLs
+				cache.OnServerACLUpdate(tables.StrippedEvent{
+					RoomID: room.ID, EventType: acls.MRoomServerACL, ContentValue: string(old.Content()),
+				})
+				fail(t, rig)
+				require.Eventually(t, func() bool {
+					return cache.IsServerBannedFromRoom("committed.example", room.ID)
+				}, 15*time.Second, 20*time.Millisecond, "the ACL in the committed state must be in force")
+				require.False(t, cache.IsServerBannedFromRoom("old.example", room.ID))
+				require.False(t, cache.IsServerBannedFromRoom("assumed.example", room.ID), "a repair which was not stored must not be applied")
+				require.Equal(t, committed.EventID(), rig.current(room.ID, acls.MRoomServerACL, ""))
+				require.Eventually(t, func() bool {
+					pending, pendingErr := rig.db.PendingRepairACLRooms(t.Context())
+					return pendingErr == nil && !slices.Contains(pending, room.ID)
+				}, 15*time.Second, 20*time.Millisecond, "the reconciled room must leave the retry queue")
+			})
+		})
+	}
 }
 
 // A commit can be stored although it returned an error, if the connection is lost

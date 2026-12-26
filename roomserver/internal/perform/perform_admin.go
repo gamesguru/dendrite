@@ -28,14 +28,12 @@ import (
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
-	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/input"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/query"
 	"codefloe.com/pat-s/zendrite/roomserver/state"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -322,63 +320,6 @@ func (r *Admin) PerformAdminDownloadState(
 	return r.installRepairedState(ctx, roomID, roomInfo, remoteStates)
 }
 
-// refreshServerACL applies the ACL in the room's committed state to the ACL
-// cache. It holds the room lock, as event input does when it applies an ACL, so
-// that it cannot replace a newer one. A repair's own lock can't be used for
-// this: PostgreSQL releases it on commit, before the cache could be updated.
-func (r *Admin) refreshServerACL(ctx context.Context, roomID string, roomInfo *types.RoomInfo) (err error) {
-	if r.Inputer.ACLs == nil {
-		return nil
-	}
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
-	if err != nil {
-		return fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
-	}
-	var succeeded bool
-	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
-
-	typeNIDs, err := updater.EventTypeNIDs(ctx, []string{acls.MRoomServerACL})
-	if err != nil {
-		return fmt.Errorf("updater.EventTypeNIDs: %w", err)
-	}
-	typeNID, ok := typeNIDs[acls.MRoomServerACL]
-	if !ok {
-		r.Inputer.ACLs.OnServerACLRemove(roomID)
-		succeeded = true
-		return nil
-	}
-	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
-	entries, err := roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
-	if err != nil {
-		return fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
-	}
-	found := false
-	for _, entry := range entries {
-		if entry.EventTypeNID != typeNID || entry.EventStateKeyNID != types.EmptyStateKeyNID {
-			continue
-		}
-		events, eventsErr := updater.Events(ctx, roomInfo.RoomVersion, []types.EventNID{entry.EventNID})
-		if eventsErr != nil {
-			return fmt.Errorf("updater.Events: %w", eventsErr)
-		}
-		if len(events) != 1 {
-			return fmt.Errorf("missing server ACL event for event NID %d", entry.EventNID)
-		}
-		r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
-			RoomID:       roomID,
-			EventType:    acls.MRoomServerACL,
-			ContentValue: string(events[0].Content()),
-		})
-		found = true
-		break
-	}
-	if !found {
-		r.Inputer.ACLs.OnServerACLRemove(roomID)
-	}
-	succeeded = true
-	return nil
-}
-
 // installRepairedState resolves the room's current state with the remote states
 // and makes the result the state of the room and of its latest events, as a new
 // event would, while the room is locked. The state and output notice commit
@@ -421,16 +362,21 @@ func (r *Admin) installRepairedState(
 			r.Inputer.OutputProducer.ClearRepairPending(roomID)
 		}
 		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
-		if !succeeded || err != nil {
-			// A commit which returned an error can still have been stored, if only
-			// its confirmation was lost. The marker stays, so that later output
-			// looks for the repair's notice first.
+		if !succeeded {
 			return
 		}
 		// Both actions concern committed state and must survive cancellation of
-		// the administrator's request. Refresh the ACL even if publication fails.
+		// the administrator's request. Reconcile each independently: a commit
+		// error can still have stored the repair, so read the ACL from whichever
+		// state is committed rather than assuming the requested one was stored.
 		lifetime := process.Lifetime(ctx)
-		aclErr := r.refreshServerACL(lifetime, roomID, roomInfo)
+		aclErr := r.Inputer.RefreshServerACL(lifetime, roomID)
+		if err != nil {
+			if aclErr != nil {
+				logrus.WithField("room_id", roomID).WithError(aclErr).Warn("Failed to reconcile the server ACL after an uncertain repair commit")
+			}
+			return
+		}
 		publishErr := r.Inputer.FlushRepairOutput(lifetime, roomID)
 		err = errors.Join(aclErr, publishErr)
 	}()

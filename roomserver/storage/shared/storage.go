@@ -2371,6 +2371,9 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 		if _, err = txn.ExecContext(ctx, `DELETE FROM roomserver_repair_output WHERE room_id = $1`, roomID); err != nil {
 			return err
 		}
+		if _, err = txn.ExecContext(ctx, `DELETE FROM roomserver_repair_acl WHERE room_id = $1`, roomID); err != nil {
+			return err
+		}
 		return d.Purge.PurgeRoom(ctx, txn, roomNID, roomID)
 	})
 	if err != nil {
