@@ -23,6 +23,28 @@ class MergeYAMLTests(unittest.TestCase):
                 merged, _ = merge_yaml.merge(sample, user, merge_yaml.list_blocks(source))
                 self.assertEqual(yaml.safe_load("".join(merged))["values"], user["values"])
 
+    def test_multiline_quoted_list_items(self):
+        for quote in ('"', "'"):
+            source = f"values:\n  - {quote}first\n  continuation{quote}\nnext: true\n"
+            with self.subTest(quote=quote):
+                user = yaml.safe_load(source)
+                merged, _ = merge_yaml.merge(
+                    ["values:\n", "  - old\n", "next: false\n"],
+                    user, merge_yaml.list_blocks(source),
+                )
+                self.assertEqual(yaml.safe_load("".join(merged)), user)
+
+    def test_multiline_flow_list_items(self):
+        for item in ("[first,\n  second]", "{first: one,\n  second: two}"):
+            source = f"values:\n  - {item}\nnext: true\n"
+            with self.subTest(item=item):
+                user = yaml.safe_load(source)
+                merged, _ = merge_yaml.merge(
+                    ["values:\n", "  - old\n", "next: false\n"],
+                    user, merge_yaml.list_blocks(source),
+                )
+                self.assertEqual(yaml.safe_load("".join(merged)), user)
+
     def test_whitespace_only_scalar_lines_keep_content_and_terminators(self):
         cases = [
             "values:\n  - |\n    first\n      \n    last\n",

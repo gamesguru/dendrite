@@ -101,6 +101,15 @@ def list_blocks(source):
         if isinstance(token, (yaml.AnchorToken, yaml.AliasToken))
     }
 
+    def needs_dump(node):
+        if isinstance(node, yaml.ScalarNode):
+            return node.style in ("\"", "'") and node.start_mark.line != node.end_mark.line
+        if isinstance(node, yaml.SequenceNode):
+            return (node.flow_style and node.start_mark.line != node.end_mark.line) or any(needs_dump(child) for child in node.value)
+        if isinstance(node, yaml.MappingNode):
+            return (node.flow_style and node.start_mark.line != node.end_mark.line) or any(needs_dump(child) for pair in node.value for child in pair)
+        return False
+
     def scalar_end(node):
         if isinstance(node, yaml.ScalarNode):
             return node.end_mark.line if node.style in ("|", ">") else 0
@@ -123,6 +132,10 @@ def list_blocks(source):
             if not block or not block[0].lstrip().startswith("-") or any(
                 line in anchor_lines for line in range(start, end)
             ):
+                return
+            # Quoted/flow continuation lines can share the list indentation. Dump
+            # their resolved value instead of guessing raw block boundaries.
+            if needs_dump(node):
                 return
             list_indent = len(block[0]) - len(block[0].lstrip())
             for index, line in enumerate(block[1:], 1):

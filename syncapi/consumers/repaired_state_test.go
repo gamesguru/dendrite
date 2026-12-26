@@ -273,6 +273,21 @@ func TestRepairedInviteReplacesKnockAndIsPushed(t *testing.T) {
 			return consumer.onMessage(t.Context(), []*nats.Msg{msg})
 		}
 
+		// An aborted or overtaken repair reloads a snapshot which still has
+		// the knock. It must neither retire it nor create/push the old invite.
+		rsAPI.current = append(slices.Clone(room.CurrentState()), knock)
+		require.True(t, deliver(2))
+		require.Empty(t, publisher.published)
+		snapshotBefore, err := db.NewDatabaseSnapshot(t.Context())
+		require.NoError(t, err)
+		pending, retiredBefore, _, err := snapshotBefore.InviteEventsInRange(t.Context(), bob.ID, types.Range{From: 0, To: 1000})
+		require.NoError(t, err)
+		require.NoError(t, snapshotBefore.Rollback())
+		require.Empty(t, retiredBefore)
+		require.Contains(t, pending, room.ID)
+		require.Equal(t, knock.EventID(), pending[room.ID].EventID())
+		rsAPI.current = state
+
 		require.False(t, deliver(1), "a failed push must be retried")
 		publisher.err = nil
 		require.True(t, deliver(2))
@@ -294,4 +309,86 @@ func TestRepairedInviteReplacesKnockAndIsPushed(t *testing.T) {
 		require.True(t, deliver(3))
 		require.Len(t, publisher.published, 1, "a retired invite must not be pushed")
 	})
+}
+
+// Later events can be processed before a repair is redelivered, and the repair
+// may never have been committed. Retiring the invite which it accepted must not
+// be lost in the first case, or hide the user's current invite in either.
+func TestRedeliveredRepairReconcilesRetiredInvite(t *testing.T) {
+	alice, bob := test.NewUser(t), test.NewUser(t)
+	room := test.NewRoom(t, alice)
+	member := func(sender *test.User, membership, name string) *rstypes.HeaderedEvent {
+		return room.CreateAndInsert(t, sender, spec.MRoomMember, map[string]any{"membership": membership, "displayname": name}, test.WithStateKey(bob.ID))
+	}
+	base := slices.Clone(room.CurrentState())
+	stored := slices.Clone(room.Events())
+	invite, join := member(alice, spec.Invite, ""), member(bob, spec.Join, "")
+	renamed, left, invitedAgain := member(bob, spec.Join, "Bob"), member(bob, spec.Leave, ""), member(alice, spec.Invite, "")
+	repaired := append(slices.Clone(base), join)
+	var ids []string
+	for _, ev := range repaired {
+		ids = append(ids, ev.EventID())
+	}
+
+	for _, tt := range []struct {
+		name          string
+		current, want *rstypes.HeaderedEvent
+	}{
+		{"committed", join, nil},
+		{"renamed since", renamed, nil},
+		{"left since", left, nil},
+		{"not in the room's state since", nil, nil},
+		{"invited again since", invitedAgain, invitedAgain},
+		{"never committed", invite, invite},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+				connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+				defer closeDB()
+				db, err := storage.NewSyncServerDatasource(t.Context(), sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+					ConnectionString: config.DataSource(connStr),
+				})
+				require.NoError(t, err)
+				for _, ev := range stored {
+					_, err = db.WriteEvent(t.Context(), syncEvent(ev), []*rstypes.HeaderedEvent{syncEvent(ev)}, []string{ev.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+					require.NoError(t, err)
+				}
+				current := slices.Clone(base)
+				if tt.current != nil {
+					current = append(current, tt.current)
+				}
+				rsAPI := &repairedStateRoomserverAPI{current: current}
+				consumer := &OutputRoomEventConsumer{
+					ctx: t.Context(), db: db, rsAPI: rsAPI, inviteStream: &advancedStream{}, notifier: notifier.NewNotifier(rsAPI),
+					cfg: &config.SyncAPI{Matrix: &config.Global{SigningIdentity: fclient.SigningIdentity{ServerName: "test"}}},
+				}
+				_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(invite))
+				require.NoError(t, err)
+				if tt.want == invitedAgain {
+					_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(invitedAgain))
+					require.NoError(t, err)
+				}
+
+				require.NoError(t, consumer.onRepairedState(t.Context(), api.OutputRepairedState{
+					RoomID: room.ID, LatestEventID: stored[len(stored)-1].EventID(), StateEventIDs: ids,
+					RetireInviteEvents: []api.OutputRetireInviteEvent{{
+						EventID: invite.EventID(), RoomID: room.ID, TargetSenderID: spec.SenderID(bob.ID),
+						Membership: spec.Join, RetiredByEventID: join.EventID(), Repaired: true,
+					}},
+				}, true))
+
+				snapshot, err := db.NewDatabaseSnapshot(t.Context())
+				require.NoError(t, err)
+				invites, _, _, err := snapshot.InviteEventsInRange(t.Context(), bob.ID, types.Range{From: 0, To: 1000})
+				require.NoError(t, err)
+				require.NoError(t, snapshot.Rollback())
+				if tt.want == nil {
+					require.Empty(t, invites)
+					return
+				}
+				require.Contains(t, invites, room.ID)
+				require.Equal(t, tt.want.EventID(), invites[room.ID].EventID())
+			})
+		})
+	}
 }

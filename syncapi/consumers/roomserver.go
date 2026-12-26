@@ -1128,12 +1128,45 @@ func (s *OutputRoomEventConsumer) onRepairedState(
 	if err != nil {
 		return err
 	}
+	// On redelivery the loaded snapshot can supersede the original repair.
+	// Embedded invite operations must agree with that snapshot before writing
+	// durable invite retirements or creating/pushing an obsolete invitation.
+	memberships := make(map[string]*rstypes.HeaderedEvent)
+	for _, event := range stateEvents {
+		if event.Type() == spec.MRoomMember && event.StateKey() != nil {
+			memberships[*event.StateKey()] = event
+		}
+	}
 	for i := range msg.RetireInviteEvents {
-		if err = s.onRetireInviteEvent(ctx, msg.RetireInviteEvents[i]); err != nil {
+		retirement := msg.RetireInviteEvents[i]
+		if redelivered {
+			current := memberships[string(retirement.TargetSenderID)]
+			retirement.Membership = spec.Leave
+			retirement.RetiredByEventID = ""
+			if current != nil {
+				membership, membershipErr := current.Membership()
+				if membershipErr != nil || membership == spec.Invite || membership == spec.Knock {
+					// Retiring any older invite/knock can hide the active pending
+					// membership for this user, even if its event ID differs.
+					continue
+				}
+				retirement.Membership = membership
+				retirement.RetiredByEventID = current.EventID()
+			}
+		}
+		if err = s.onRetireInviteEvent(ctx, retirement); err != nil {
 			return err
 		}
 	}
 	for i := range msg.NewInviteEvents {
+		invite := msg.NewInviteEvents[i].Event
+		if invite == nil || invite.StateKey() == nil {
+			continue
+		}
+		current := memberships[*invite.StateKey()]
+		if current == nil || current.EventID() != invite.EventID() {
+			continue
+		}
 		var active bool
 		if active, err = s.onNewInviteEvent(ctx, msg.NewInviteEvents[i]); err != nil {
 			return err
