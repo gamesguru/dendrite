@@ -315,62 +315,75 @@ func TestRepairedInviteReplacesKnockAndIsPushed(t *testing.T) {
 // may never have been committed. Retiring the invite which it accepted must not
 // be lost in the first case, or hide the user's current invite in either.
 func TestRedeliveredRepairReconcilesRetiredInvite(t *testing.T) {
-	alice, bob := test.NewUser(t), test.NewUser(t)
-	room := test.NewRoom(t, alice)
-	member := func(sender *test.User, membership, name string) *rstypes.HeaderedEvent {
-		return room.CreateAndInsert(t, sender, spec.MRoomMember, map[string]any{"membership": membership, "displayname": name}, test.WithStateKey(bob.ID))
-	}
-	base := slices.Clone(room.CurrentState())
-	stored := slices.Clone(room.Events())
-	invite, join := member(alice, spec.Invite, ""), member(bob, spec.Join, "")
-	renamed, left, invitedAgain := member(bob, spec.Join, "Bob"), member(bob, spec.Leave, ""), member(alice, spec.Invite, "")
-	repaired := append(slices.Clone(base), join)
-	var ids []string
-	for _, ev := range repaired {
-		ids = append(ids, ev.EventID())
-	}
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		db, err := storage.NewSyncServerDatasource(t.Context(), sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		})
+		require.NoError(t, err)
 
-	for _, tt := range []struct {
-		name          string
-		current, want *rstypes.HeaderedEvent
-	}{
-		{"committed", join, nil},
-		{"renamed since", renamed, nil},
-		{"left since", left, nil},
-		{"not in the room's state since", nil, nil},
-		{"invited again since", invitedAgain, invitedAgain},
-		{"never committed", invite, invite},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
-				connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
-				defer closeDB()
-				db, err := storage.NewSyncServerDatasource(t.Context(), sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
-					ConnectionString: config.DataSource(connStr),
-				})
-				require.NoError(t, err)
-				for _, ev := range stored {
-					_, err = db.WriteEvent(t.Context(), syncEvent(ev), []*rstypes.HeaderedEvent{syncEvent(ev)}, []string{ev.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
-					require.NoError(t, err)
+		for _, tt := range []struct {
+			name string
+			// The memberships after the repaired join, of which the last is current.
+			since []string
+			// Whether the room's state still has the invite, or no membership.
+			uncommitted, reset bool
+			wantInvite         bool
+		}{
+			{name: "nothing since"},
+			{name: "renamed since", since: []string{spec.Join}},
+			{name: "left since", since: []string{spec.Leave}},
+			{name: "membership lost since", reset: true},
+			{name: "invited again since", since: []string{spec.Leave, spec.Invite}, wantInvite: true},
+			{name: "never committed", uncommitted: true, wantInvite: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				alice, bob := test.NewUser(t), test.NewUser(t)
+				room := test.NewRoom(t, alice)
+				member := func(membership string) *rstypes.HeaderedEvent {
+					sender := bob
+					if membership == spec.Invite {
+						sender = alice
+					}
+					return room.CreateAndInsert(t, sender, spec.MRoomMember, map[string]any{"membership": membership}, test.WithStateKey(bob.ID))
 				}
-				current := slices.Clone(base)
-				if tt.current != nil {
-					current = append(current, tt.current)
+				base := slices.Clone(room.Events())
+				for _, ev := range base {
+					_, werr := db.WriteEvent(t.Context(), syncEvent(ev), []*rstypes.HeaderedEvent{syncEvent(ev)}, []string{ev.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+					require.NoError(t, werr)
 				}
-				rsAPI := &repairedStateRoomserverAPI{current: current}
+				invite, join := member(spec.Invite), member(spec.Join)
+				var ids []string
+				for _, ev := range append(slices.Clone(base), join) {
+					ids = append(ids, ev.EventID())
+				}
+
+				rsAPI := &repairedStateRoomserverAPI{}
 				consumer := &OutputRoomEventConsumer{
 					ctx: t.Context(), db: db, rsAPI: rsAPI, inviteStream: &advancedStream{}, notifier: notifier.NewNotifier(rsAPI),
 					cfg: &config.SyncAPI{Matrix: &config.Global{SigningIdentity: fclient.SigningIdentity{ServerName: "test"}}},
 				}
-				_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(invite))
+				_, err := consumer.addPendingMembershipEvent(t.Context(), syncEvent(invite))
 				require.NoError(t, err)
-				if tt.want == invitedAgain {
-					_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(invitedAgain))
+				current := join
+				if tt.uncommitted {
+					current = invite
+				}
+				for _, membership := range tt.since {
+					current = member(membership)
+				}
+				if tt.wantInvite {
+					_, err = consumer.addPendingMembershipEvent(t.Context(), syncEvent(current))
 					require.NoError(t, err)
+				}
+				rsAPI.current = slices.Clone(base)
+				if !tt.reset {
+					rsAPI.current = append(rsAPI.current, current)
 				}
 
 				require.NoError(t, consumer.onRepairedState(t.Context(), api.OutputRepairedState{
-					RoomID: room.ID, LatestEventID: stored[len(stored)-1].EventID(), StateEventIDs: ids,
+					RoomID: room.ID, LatestEventID: base[len(base)-1].EventID(), StateEventIDs: ids,
 					RetireInviteEvents: []api.OutputRetireInviteEvent{{
 						EventID: invite.EventID(), RoomID: room.ID, TargetSenderID: spec.SenderID(bob.ID),
 						Membership: spec.Join, RetiredByEventID: join.EventID(), Repaired: true,
@@ -382,13 +395,13 @@ func TestRedeliveredRepairReconcilesRetiredInvite(t *testing.T) {
 				invites, _, _, err := snapshot.InviteEventsInRange(t.Context(), bob.ID, types.Range{From: 0, To: 1000})
 				require.NoError(t, err)
 				require.NoError(t, snapshot.Rollback())
-				if tt.want == nil {
+				if !tt.wantInvite {
 					require.Empty(t, invites)
 					return
 				}
 				require.Contains(t, invites, room.ID)
-				require.Equal(t, tt.want.EventID(), invites[room.ID].EventID())
+				require.Equal(t, current.EventID(), invites[room.ID].EventID())
 			})
-		})
-	}
+		}
+	})
 }
