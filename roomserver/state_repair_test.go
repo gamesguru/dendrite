@@ -439,6 +439,12 @@ func TestResyncRepairsAllLatestEvents(t *testing.T) {
 	})
 }
 
+// failRepairCommitSQL makes PostgreSQL return an error for a repair's commit.
+const failRepairCommitSQL = `CREATE FUNCTION fail_repair_commit() RETURNS trigger AS $$
+	BEGIN RAISE EXCEPTION 'forced repair commit failure'; END; $$ LANGUAGE plpgsql;
+	CREATE CONSTRAINT TRIGGER fail_repair_commit AFTER INSERT ON roomserver_repair_output
+	DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_repair_commit()`
+
 // PostgreSQL rejects the repair at deferred commit, after every repair write
 // has succeeded. SQLite rejects the final insert in its atomic write group.
 // Neither failure may expose state or invite operations downstream.
@@ -459,10 +465,7 @@ func TestRepairCommitFailurePublishesNothing(t *testing.T) {
 		switch db := rig.db.(type) {
 		case *postgres.Database:
 			raw = db.DB
-			_, err := raw.ExecContext(t.Context(), `CREATE FUNCTION fail_repair_commit() RETURNS trigger AS $$
-			BEGIN RAISE EXCEPTION 'forced repair commit failure'; END; $$ LANGUAGE plpgsql;
-			CREATE CONSTRAINT TRIGGER fail_repair_commit AFTER INSERT ON roomserver_repair_output
-			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_repair_commit()`)
+			_, err := raw.ExecContext(t.Context(), failRepairCommitSQL)
 			require.NoError(t, err)
 		case *sqlite3.Database:
 			raw = db.DB
@@ -488,5 +491,47 @@ func TestRepairCommitFailurePublishesNothing(t *testing.T) {
 		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, alice.ID, remoteServer))
 		require.Equal(t, ban.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
 		require.Len(t, rig.published(), 1)
+	})
+}
+
+// A commit can be stored although it returned an error, if the connection is lost
+// before PostgreSQL confirms it. Later output must not overtake that repair.
+func TestRepairWithLostCommitConfirmationIsNotOvertaken(t *testing.T) {
+	alice := remoteUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	topic := room.CreateEvent(t, alice, "m.room.topic", map[string]any{"topic": "repaired"}, test.WithStateKey(""))
+	remote := &remoteStateFedAPI{state: *respState(append(room.CurrentState(), topic)...)}
+	latest := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "latest"})
+	before := slices.Clone(room.Events())
+	later := room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "later"})
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		if dbType != test.DBTypePostgres {
+			t.Skip("SQLite has no connection to lose")
+		}
+		rig := newRepairRig(t, dbType, remote)
+		rig.send(before...)
+		rig.published()
+		db, ok := rig.db.(*postgres.Database)
+		require.True(t, ok)
+		_, err := db.DB.ExecContext(t.Context(), failRepairCommitSQL)
+		require.NoError(t, err)
+		require.ErrorContains(t, rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, alice.ID, remoteServer), "forced repair commit failure")
+		_, err = db.DB.ExecContext(t.Context(), "DROP TRIGGER fail_repair_commit ON roomserver_repair_output")
+		require.NoError(t, err)
+
+		// Store the notice, as if the commit had gone through after all.
+		notice, err := json.Marshal([]api.OutputEvent{{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{
+			RoomID: room.ID, LatestEventID: latest.EventID(), StateEventIDs: []string{topic.EventID()},
+		}}})
+		require.NoError(t, err)
+		_, err = db.DB.ExecContext(t.Context(), "INSERT INTO roomserver_repair_output (room_id, output_json) VALUES ($1, $2)", room.ID, string(notice))
+		require.NoError(t, err)
+		rig.send(later)
+
+		var types []api.OutputType
+		for _, output := range rig.published() {
+			types = append(types, output.Type)
+		}
+		require.Equal(t, []api.OutputType{api.OutputTypeRepairedState, api.OutputTypeNewRoomEvent}, types)
 	})
 }

@@ -415,11 +415,16 @@ func (r *Admin) installRepairedState(
 	}
 	var succeeded, repairPrepared bool
 	defer func() {
+		if !succeeded && repairPrepared && r.Inputer.OutputProducer != nil {
+			// The repair is rolled back. The room is still locked, so this can't
+			// drop the marker of a repair which follows this one.
+			r.Inputer.OutputProducer.ClearRepairPending(roomID)
+		}
 		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
 		if !succeeded || err != nil {
-			if repairPrepared && r.Inputer.OutputProducer != nil {
-				r.Inputer.OutputProducer.ClearRepairPending(roomID)
-			}
+			// A commit which returned an error can still have been stored, if only
+			// its confirmation was lost. The marker stays, so that later output
+			// looks for the repair's notice first.
 			return
 		}
 		// Both actions concern committed state and must survive cancellation of
