@@ -183,6 +183,8 @@ column roomserver_published | room_id | text | NO |
 column roomserver_redactions | redaction_event_id | text | NO |
 column roomserver_redactions | redacts_event_id | text | NO |
 column roomserver_redactions | validated | boolean | NO |
+column roomserver_repair_output | output_json | text | NO |
+column roomserver_repair_output | room_id | text | NO |
 column roomserver_reported_events | event_nid | bigint | NO |
 column roomserver_reported_events | event_sender_nid | bigint | NO |
 column roomserver_reported_events | id | bigint | NO | nextval('roomserver_reported_events_id_seq'::regclass)
@@ -642,6 +644,7 @@ index roomserver_previous_events | roomserver_previous_event_id_unique | CREATE 
 index roomserver_published | roomserver_published_pkey | CREATE UNIQUE INDEX roomserver_published_pkey ON public.roomserver_published USING btree (room_id, appservice_id, network_id)
 index roomserver_redactions | roomserver_redactions_pkey | CREATE UNIQUE INDEX roomserver_redactions_pkey ON public.roomserver_redactions USING btree (redaction_event_id)
 index roomserver_redactions | roomserver_redactions_redacts_event_id | CREATE INDEX roomserver_redactions_redacts_event_id ON public.roomserver_redactions USING btree (redacts_event_id)
+index roomserver_repair_output | roomserver_repair_output_pkey | CREATE UNIQUE INDEX roomserver_repair_output_pkey ON public.roomserver_repair_output USING btree (room_id)
 index roomserver_reported_events | roomserver_reported_events_pkey | CREATE UNIQUE INDEX roomserver_reported_events_pkey ON public.roomserver_reported_events USING btree (id)
 index roomserver_reported_rooms | roomserver_reported_rooms_pkey | CREATE UNIQUE INDEX roomserver_reported_rooms_pkey ON public.roomserver_reported_rooms USING btree (id)
 index roomserver_reported_users | roomserver_reported_users_pkey | CREATE UNIQUE INDEX roomserver_reported_users_pkey ON public.roomserver_reported_users USING btree (id)
@@ -828,6 +831,7 @@ constraint roomserver_partial_state_rooms_servers | roomserver_partial_state_roo
 constraint roomserver_previous_events | roomserver_previous_event_id_unique | UNIQUE (previous_event_id)
 constraint roomserver_published | roomserver_published_pkey | PRIMARY KEY (room_id, appservice_id, network_id)
 constraint roomserver_redactions | roomserver_redactions_pkey | PRIMARY KEY (redaction_event_id)
+constraint roomserver_repair_output | roomserver_repair_output_pkey | PRIMARY KEY (room_id)
 constraint roomserver_reported_events | roomserver_reported_events_pkey | PRIMARY KEY (id)
 constraint roomserver_reported_rooms | roomserver_reported_rooms_pkey | PRIMARY KEY (id)
 constraint roomserver_reported_users | roomserver_reported_users_pkey | PRIMARY KEY (id)

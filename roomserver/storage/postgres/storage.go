@@ -42,6 +42,10 @@ func Open(ctx context.Context, conMan *sqlutil.Connections, dbProperties *config
 		return nil, err
 	}
 
+	if err = shared.CreateRepairOutputTable(ctx, db); err != nil {
+		return nil, err
+	}
+
 	// Special case, since this migration uses several tables, so it needs to
 	// be sure that all tables are created first.
 	if err = executeMigration(ctx, db); err != nil {

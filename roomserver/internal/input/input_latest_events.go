@@ -208,9 +208,8 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 //
 // PostgreSQL rolls back the updater's transaction if publishing fails. SQLite
 // updaters normally have no transaction, so callers that need rollback (state
-// repair) wrap this in updater.Atomically. A notice accepted by consumers before
-// a later commit failure can still leave them ahead until the operation is
-// repeated.
+// repair) wrap this in updater.Atomically. Repairs save their output in that
+// transaction and publish it only after commit, with durable retries.
 func (r *Inputer) ApplyStateChange(
 	ctx context.Context,
 	updater *shared.RoomUpdater,
@@ -251,6 +250,17 @@ func (r *Inputer) ApplyStateChange(
 			}
 		}
 		updates = remaining
+	}
+	if repaired {
+		if err = updater.StoreRepairOutput(ctx, roomID, append(updates, *update)); err != nil {
+			return false, fmt.Errorf("updater.StoreRepairOutput: %w", err)
+		}
+		// Mark before commit so later output for the room cannot overtake a
+		// committed repair when the room lock is released.
+		if r.OutputProducer != nil {
+			r.OutputProducer.MarkRepairPending(roomID)
+		}
+		return localLeft, nil
 	}
 	if err = r.OutputProducer.ProduceRoomEvents(roomID, append(updates, *update)); err != nil {
 		return false, fmt.Errorf("r.OutputProducer.ProduceRoomEvents: %w", err)

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,13 +233,21 @@ func ownWrapper(ev *types.HeaderedEvent) *types.HeaderedEvent {
 }
 
 // failingJetStream refuses every message.
-type failingJetStream struct{ natsgo.JetStreamContext }
-
-func (failingJetStream) PublishMsg(*natsgo.Msg, ...natsgo.PubOpt) (*natsgo.PubAck, error) {
-	return nil, errors.New("unavailable")
+// Switching availability rather than replacing the producer's client lets the
+// background delivery worker retry safely while a test changes broker health.
+type switchableJetStream struct {
+	natsgo.JetStreamContext
+	unavailable atomic.Bool
 }
 
-// A repair changes nothing if it can't be published, doesn't make the latest
+func (s *switchableJetStream) PublishMsg(msg *natsgo.Msg, opts ...natsgo.PubOpt) (*natsgo.PubAck, error) {
+	if s.unavailable.Load() {
+		return nil, errors.New("unavailable")
+	}
+	return s.JetStreamContext.PublishMsg(msg, opts...)
+}
+
+// A repair persists its output through a failed publish, doesn't make the latest
 // event part of the state before itself, and reaches the sync API even if that
 // doesn't have the latest event.
 func TestDownloadStateLatestEvent(t *testing.T) {
@@ -300,7 +309,8 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 		internalAPI, ok := rsAPI.(*internal.RoomserverInternalAPI)
 		require.True(t, ok)
 		producer := internalAPI.Inputer.OutputProducer
-		js := producer.JetStream
+		js := &switchableJetStream{JetStreamContext: producer.JetStream}
+		producer.JetStream = js
 
 		// Make the ACL cache as stale as the damaged state.
 		internalAPI.ACLs.OnServerACLUpdate(tables.StrippedEvent{
@@ -312,12 +322,16 @@ func TestDownloadStateLatestEvent(t *testing.T) {
 			return res.Banned
 		}
 
-		producer.JetStream = failingJetStream{}
+		js.unavailable.Store(true)
 		require.Error(t, rsAPI.PerformAdminDownloadState(ctx, room.ID, alice.ID, remoteServer))
-		// A failed publish must leave the repair unapplied on both databases.
-		require.Equal(t, oldACL.EventID(), current("m.room.server_acl"))
-		require.False(t, newServerBanned(), "a failed repair must leave the ACL cache alone")
-		producer.JetStream = js
+		// Publication follows commit. Even during a broker outage the stricter
+		// committed ACL is enforced, and the durable output remains pending.
+		require.Equal(t, newACL.EventID(), current("m.room.server_acl"))
+		require.True(t, newServerBanned(), "the committed ACL must be in force despite a failed publish")
+		pending, pendingErr := db.PendingRepairRooms(ctx)
+		require.NoError(t, pendingErr)
+		require.Contains(t, pending, room.ID)
+		js.unavailable.Store(false)
 
 		// The first repair takes the old topic from the remote server, the
 		// second one from the first.

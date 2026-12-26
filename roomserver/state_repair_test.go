@@ -8,6 +8,7 @@ package roomserver_test
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -26,6 +27,8 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/postgres"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/sqlite3"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/test"
@@ -192,9 +195,9 @@ func TestRepairedStateSurvivesNextStateEvent(t *testing.T) {
 	})
 }
 
-// A repair that can't be published changes nothing, so repeating it still tells
-// the other components about the invite it retires.
-func TestRepairRepeatedAfterFailedPublishRetiresInvite(t *testing.T) {
+// A committed repair retains its invite retirement through a broker outage.
+// Recovery delivers it without repeating the administrative repair.
+func TestRepairFailedPublishRecoversInviteRetirement(t *testing.T) {
 	alice := remoteUser(t)
 	charlie := test.NewUser(t)
 	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
@@ -210,14 +213,22 @@ func TestRepairRepeatedAfterFailedPublishRetiresInvite(t *testing.T) {
 		rig.published()
 
 		producer := rig.rsAPI.Inputer.OutputProducer
-		js := producer.JetStream
-		producer.JetStream = failingJetStream{}
-		require.Error(t, rig.rsAPI.PerformAdminDownloadState(context.Background(), room.ID, alice.ID, remoteServer))
-		require.Equal(t, invite.EventID(), rig.current(room.ID, spec.MRoomMember, charlie.ID))
+		js := &switchableJetStream{JetStreamContext: producer.JetStream}
+		js.unavailable.Store(true)
 		producer.JetStream = js
-
-		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(context.Background(), room.ID, alice.ID, remoteServer))
+		require.Error(t, rig.rsAPI.PerformAdminDownloadState(context.Background(), room.ID, alice.ID, remoteServer))
 		require.Equal(t, ban.EventID(), rig.current(room.ID, spec.MRoomMember, charlie.ID))
+		pending, err := rig.db.PendingRepairRooms(t.Context())
+		require.NoError(t, err)
+		require.Contains(t, pending, room.ID)
+		require.Empty(t, rig.published(), "unpublished output stays in the outbox")
+		js.unavailable.Store(false)
+
+		// The background recovery also covers quiet rooms and process startup.
+		require.Eventually(t, func() bool {
+			pending, err = rig.db.PendingRepairRooms(t.Context())
+			return err == nil && !slices.Contains(pending, room.ID)
+		}, 15*time.Second, 20*time.Millisecond)
 		outputs := rig.published()
 		require.Len(t, outputs, 1)
 		require.Equal(t, api.OutputTypeRepairedState, outputs[0].Type)
@@ -425,5 +436,57 @@ func TestResyncRepairsAllLatestEvents(t *testing.T) {
 		rig.send(daveJoin)
 		require.Equal(t, daveJoin.EventID(), rig.current(room.ID, spec.MRoomMember, dave.ID))
 		require.Equal(t, bobJoin.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID), "the next join must not evict a member")
+	})
+}
+
+// PostgreSQL rejects the repair at deferred commit, after every repair write
+// has succeeded. SQLite rejects the final insert in its atomic write group.
+// Neither failure may expose state or invite operations downstream.
+func TestRepairCommitFailurePublishesNothing(t *testing.T) {
+	alice := remoteUser(t)
+	bob := test.NewUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	invite := room.CreateAndInsert(t, alice, spec.MRoomMember, map[string]any{"membership": spec.Invite}, test.WithStateKey(bob.ID))
+	ban := room.CreateEvent(t, alice, spec.MRoomMember, map[string]any{"membership": spec.Ban}, test.WithStateKey(bob.ID))
+	remoteEvents := slices.DeleteFunc(room.CurrentState(), func(ev *types.HeaderedEvent) bool { return ev.StateKeyEquals(bob.ID) })
+	remote := &remoteStateFedAPI{state: *respState(append(remoteEvents, ban)...)}
+	room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "latest"})
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		rig := newRepairRig(t, dbType, remote)
+		rig.send(room.Events()...)
+		rig.published()
+		var raw *sql.DB
+		switch db := rig.db.(type) {
+		case *postgres.Database:
+			raw = db.DB
+			_, err := raw.ExecContext(t.Context(), `CREATE FUNCTION fail_repair_commit() RETURNS trigger AS $$
+			BEGIN RAISE EXCEPTION 'forced repair commit failure'; END; $$ LANGUAGE plpgsql;
+			CREATE CONSTRAINT TRIGGER fail_repair_commit AFTER INSERT ON roomserver_repair_output
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_repair_commit()`)
+			require.NoError(t, err)
+		case *sqlite3.Database:
+			raw = db.DB
+			_, err := raw.ExecContext(t.Context(), `CREATE TRIGGER fail_repair_commit AFTER INSERT ON roomserver_repair_output
+			BEGIN SELECT RAISE(ABORT, 'forced repair commit failure'); END`)
+			require.NoError(t, err)
+		default:
+			t.Fatalf("unexpected database %T", rig.db)
+		}
+		err := rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, alice.ID, remoteServer)
+		require.ErrorContains(t, err, "forced repair commit failure")
+		require.Equal(t, invite.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
+		pending, err := rig.db.PendingRepairRooms(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, pending)
+		require.Empty(t, rig.published(), "failed commits must publish no repair or invite retirement")
+		drop := "DROP TRIGGER fail_repair_commit"
+		if dbType == test.DBTypePostgres {
+			drop += " ON roomserver_repair_output"
+		}
+		_, err = raw.ExecContext(t.Context(), drop)
+		require.NoError(t, err)
+		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, alice.ID, remoteServer))
+		require.Equal(t, ban.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
+		require.Len(t, rig.published(), 1)
 	})
 }

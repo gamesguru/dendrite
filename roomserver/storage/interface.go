@@ -22,7 +22,13 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 )
 
+type RepairOutputDatabase interface {
+	PendingRepairRooms(ctx context.Context) ([]string, error)
+	FlushRepairOutput(ctx context.Context, roomID string, publish func(string, []api.OutputEvent) error) error
+}
+
 type Database interface {
+	RepairOutputDatabase
 	UserRoomKeys
 	ReportedEvents
 	// HasValidatedRedactionForEvent reports whether any redaction of the event is validated.
@@ -327,6 +333,7 @@ type UserRoomKeys interface {
 }
 
 type RoomDatabase interface {
+	RepairOutputDatabase
 	EventDatabase
 	UserRoomKeys
 	// HasValidatedRedactionForEvent reports whether any redaction of the event is validated.

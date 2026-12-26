@@ -95,6 +95,14 @@ func NewRoomserverAPI(
 		Topic:     zendriteCfg.Global.JetStream.Prefixed(jetstream.OutputRoomEvent),
 		JetStream: js,
 		ACLs:      serverACLs,
+		FlushPendingRepair: func(roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
+			flushed := false
+			err := roomserverDB.FlushRepairOutput(processContext.Context(), roomID, func(id string, output []api.OutputEvent) error {
+				flushed = true
+				return publish(id, output)
+			})
+			return flushed, err
+		},
 	}
 	a := &RoomserverInternalAPI{
 		ProcessContext:         processContext,

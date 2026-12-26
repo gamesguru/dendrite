@@ -319,11 +319,7 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("failed to store %d auth/state events needed to rebuild room state: %w", len(outlierReq.InputRoomEvents), outlierRes.Err())
 	}
 
-	if err = r.installRepairedState(ctx, roomID, roomInfo, remoteStates); err != nil {
-		return err
-	}
-	// The repair is committed, so a canceled request must not skip this.
-	return r.refreshServerACL(process.Lifetime(ctx), roomID, roomInfo)
+	return r.installRepairedState(ctx, roomID, roomInfo, remoteStates)
 }
 
 // refreshServerACL applies the ACL in the room's committed state to the ACL
@@ -385,10 +381,9 @@ func (r *Admin) refreshServerACL(ctx context.Context, roomID string, roomInfo *t
 
 // installRepairedState resolves the room's current state with the remote states
 // and makes the result the state of the room and of its latest events, as a new
-// event would, while the room is locked. The repair's writes and its publish run
-// in one updater transaction on both PostgreSQL and SQLite, so a failed publish
-// rolls the state back on both. Consumers that accepted a notice before a later
-// commit failure can still be ahead until the repair is repeated.
+// event would, while the room is locked. The state and output notice commit
+// together on both databases. Publication follows commit; an outage leaves a
+// durable notice for retry rather than exposing an uncommitted repair.
 func (r *Admin) installRepairedState(
 	ctx context.Context,
 	roomID string,
@@ -418,8 +413,29 @@ func (r *Admin) installRepairedState(
 	if err != nil {
 		return fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
 	}
-	var succeeded bool
-	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+	var succeeded, repairPrepared bool
+	defer func() {
+		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+		if !succeeded || err != nil {
+			if repairPrepared && r.Inputer.OutputProducer != nil {
+				r.Inputer.OutputProducer.ClearRepairPending(roomID)
+			}
+			return
+		}
+		// Both actions concern committed state and must survive cancellation of
+		// the administrator's request. Refresh the ACL even if publication fails.
+		lifetime := process.Lifetime(ctx)
+		aclErr := r.refreshServerACL(lifetime, roomID, roomInfo)
+		publishErr := r.Inputer.FlushRepairOutput(lifetime, roomID)
+		err = errors.Join(aclErr, publishErr)
+	}()
+
+	// Drain an earlier committed repair before opening SQLite's writer
+	// transaction; publishing/acknowledging it must not join the new repair.
+	if err = r.Inputer.FlushRepairOutput(ctx, roomID); err != nil {
+		return err
+	}
+	repairPrepared = true
 
 	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
 	oldStateEntries, err := roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())

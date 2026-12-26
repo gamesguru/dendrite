@@ -299,6 +299,11 @@ The upgrade matrix is recorded in `setup/ha/testdata/levels.json` in the source 
 | --- | --- | --- | --- |
 | 1 | first release after 3.3.0 | 1 | 1 |
 
+Level 38 stores committed room-repair notices in a durable output queue.
+Its rollback floor is 38: older writers cannot drain pending notices before
+publishing later room output. Once a level-38 owner activates, replacement
+candidates must also support that level.
+
 Builds of the same level are always interchangeable, so patch releases and rebuilds roll without restrictions.
 A new level lists how far back it can upgrade from; unless its `upgrade_from` says so, only adjacent levels are supported, and skipping a level needs an intermediate rollout or an offline upgrade.
 Earlier releases pinned their exact executable and have no contract, so reaching level 1 is one last offline upgrade.

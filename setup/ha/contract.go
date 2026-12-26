@@ -110,9 +110,11 @@ var release = Contract{
 // federationsender_removed_state_events table so a redelivered event cannot
 // restore a membership event already removed; older builds ignore it. Level 37
 // indexes syncapi memberships by stream position; older builds ignore it.
+// Level 38 commits repair output in a durable outbox. Older writers cannot
+// drain it before later room output, so rollback stops at level 38.
 const (
-	releaseLevel           = 37
-	rollbackToLevel        = 35
+	releaseLevel           = 38
+	rollbackToLevel        = 38
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22
 )

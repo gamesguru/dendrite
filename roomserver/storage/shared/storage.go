@@ -2368,6 +2368,9 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 		if err = d.purgeStateHAMTs(ctx, txn, roomNID); err != nil {
 			return fmt.Errorf("failed to purge state HAMTs: %w", err)
 		}
+		if _, err = txn.ExecContext(ctx, `DELETE FROM roomserver_repair_output WHERE room_id = $1`, roomID); err != nil {
+			return err
+		}
 		return d.Purge.PurgeRoom(ctx, txn, roomNID, roomID)
 	})
 	if err != nil {
