@@ -437,7 +437,7 @@ func (d *InMemoryFederationDatabase) StoreKeys(ctx context.Context, results map[
 	return nil
 }
 
-func (d *InMemoryFederationDatabase) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts []string, purgeRoomFirst bool) (joinedHosts []types.JoinedHost, err error) {
+func (d *InMemoryFederationDatabase) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool) (joinedHosts []types.JoinedHost, err error) {
 	return nil, nil
 }
 

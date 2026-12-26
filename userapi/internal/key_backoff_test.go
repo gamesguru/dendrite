@@ -7,6 +7,7 @@ package internal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -20,7 +21,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fedsenderapi "codefloe.com/pat-s/zendrite/federationapi/api"
+	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/setup/config"
+	"codefloe.com/pat-s/zendrite/setup/process"
+	userapi "codefloe.com/pat-s/zendrite/userapi/api"
+	"codefloe.com/pat-s/zendrite/userapi/storage"
 )
 
 func TestRemoteKeyBackoff(t *testing.T) {
@@ -213,4 +218,78 @@ func TestQueryKeysFromServerSendsOneProbeAfterBackoff(t *testing.T) {
 
 	assert.EqualValues(t, 1, client.calls.Load(), "only one of the concurrent queries may reach the server")
 	assert.Greater(t, api.keyQueryBackoff.remaining("dead"), keyQueryBackoffBase, "a failed probe lengthens the wait")
+}
+
+// A query that starts without any time left never reaches the server, so it must
+// not make later queries stay away from it.
+func TestQueryKeysFromServerWithoutTimeLeftIsNotAFailure(t *testing.T) {
+	client := &countingKeyClient{err: context.DeadlineExceeded}
+	api := newKeyQueryAPI(client)
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	_, err := api.queryKeysFromServer(context.Background(), expired, "server", nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Zero(t, client.calls.Load())
+	assert.Zero(t, api.keyQueryBackoff.remaining("server"))
+}
+
+type noDeviceKeysDatabase struct {
+	storage.KeyDatabase
+}
+
+func (noDeviceKeysDatabase) DeviceKeysForUser(context.Context, string, []string, bool) ([]userapi.DeviceMessage, error) {
+	return nil, nil
+}
+
+type deadlineKeyClient struct {
+	fedsenderapi.KeyserverFederationAPI
+	users    []string
+	timeLeft time.Duration
+}
+
+func (c *deadlineKeyClient) QueryKeys(ctx context.Context, _, _ spec.ServerName, keys map[string][]string) (fclient.RespQueryKeys, error) {
+	for userID := range keys {
+		c.users = append(c.users, userID)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		c.timeLeft = time.Until(deadline)
+	}
+	return fclient.RespQueryKeys{}, ctx.Err()
+}
+
+// The device list worker may be busy with a server that hangs. Waiting for it must
+// not use up the time of the /keys/query that is sent instead, however many users
+// are asked for.
+func TestDeviceListWaitLeavesTimeForKeyQuery(t *testing.T) {
+	const timeout = 2 * time.Second
+	client := &deadlineKeyClient{}
+	db := &mockDeviceListUpdaterDatabase{staleUsers: make(map[string]bool)}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, client, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+	// Nothing reads from this queue, like a worker that is stuck on a request.
+	updater.workerChans[0] = make(chan spec.ServerName, 1)
+	api := &UserInternalAPI{
+		FedClient:   client,
+		Config:      &config.UserAPI{Matrix: &config.Global{}},
+		KeyDatabase: noDeviceKeysDatabase{},
+		Updater:     updater,
+	}
+	res := &userapi.QueryKeysResponse{
+		DeviceKeys: make(map[string]map[string]json.RawMessage),
+		Failures:   make(map[string]any),
+	}
+
+	start := time.Now()
+	api.queryRemoteKeys(t.Context(), timeout, res, map[string]map[string][]string{
+		"remote.test": {"@alice:remote.test": {}, "@bob:remote.test": {}, "@carol:remote.test": {}},
+	}, nil)
+
+	assert.Less(t, time.Since(start), timeout, "the wait is shared by all users")
+	assert.ElementsMatch(t, []string{"@alice:remote.test", "@bob:remote.test", "@carol:remote.test"}, client.users)
+	assert.Greater(t, client.timeLeft, timeout/4, "the query needs time to be answered")
+	assert.Empty(t, res.Failures)
+	assert.Zero(t, api.keyQueryBackoff.remaining("remote.test"))
+	for _, userID := range client.users {
+		assert.True(t, db.isStale(userID), "the list is still to be fetched by the worker")
+	}
 }

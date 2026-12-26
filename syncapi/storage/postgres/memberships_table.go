@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS syncapi_memberships (
 	CONSTRAINT syncapi_memberships_unique UNIQUE (room_id, user_id, membership)
 );
 
+CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx
+    ON syncapi_memberships(stream_pos);
+
 CREATE TABLE IF NOT EXISTS syncapi_membership_history (
     room_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -157,6 +160,9 @@ const selectMembershipAtStreamSQL = "" +
 	" WHERE m.room_id = $1 and m.user_id = $2 AND m.stream_pos <= $3" +
 	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
+const selectMaxMembershipStreamPositionSQL = "" +
+	"SELECT COALESCE(MAX(stream_pos), 0) FROM syncapi_memberships"
+
 const updateMembershipTopologicalPosSQL = "" +
 	"UPDATE syncapi_memberships SET topological_pos = $1 WHERE room_id = $2 AND event_id = $3 AND topological_pos < $1"
 
@@ -199,6 +205,7 @@ type membershipsStatements struct {
 	selectMembershipForUserStmt         *sql.Stmt
 	selectMembershipCurrentStmt         *sql.Stmt
 	selectMembershipAtStreamStmt        *sql.Stmt
+	selectMaxMembershipStreamPosStmt    *sql.Stmt
 	updateMembershipTopologicalPosStmt  *sql.Stmt
 	purgeMembershipsStmt                *sql.Stmt
 	selectMembersStmt                   *sql.Stmt
@@ -225,6 +232,7 @@ func NewPostgresMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.selectMembershipForUserStmt, selectMembershipBeforeSQL},
 		{&s.selectMembershipCurrentStmt, selectMembershipCurrentSQL},
 		{&s.selectMembershipAtStreamStmt, selectMembershipAtStreamSQL},
+		{&s.selectMaxMembershipStreamPosStmt, selectMaxMembershipStreamPositionSQL},
 		{&s.insertMembershipHistoryStmt, insertMembershipHistorySQL},
 		{&s.insertMembershipHistoryBatchStmt, insertMembershipHistoryBatchSQL},
 		{&s.selectMembershipHistoryAtStreamStmt, selectMembershipHistoryAtStreamSQL},
@@ -366,6 +374,14 @@ func (s *membershipsStatements) SelectMembershipForUser(
 		return "", 0, err
 	}
 	return membership, topologyPos, nil
+}
+
+func (s *membershipsStatements) SelectMaxStreamPosition(
+	ctx context.Context, txn *sql.Tx,
+) (types.StreamPosition, error) {
+	var pos types.StreamPosition
+	err := sqlutil.TxStmt(txn, s.selectMaxMembershipStreamPosStmt).QueryRowContext(ctx).Scan(&pos)
+	return pos, err
 }
 
 // SelectMembershipForUserAtStreamPosition returns the latest membership

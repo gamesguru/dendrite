@@ -41,6 +41,8 @@ column federationsender_queue_pdus | server_name | text | NO |
 column federationsender_queue_pdus | transaction_id | text | NO |
 column federationsender_relay_servers | relay_server_name | text | NO |
 column federationsender_relay_servers | server_name | text | NO |
+column federationsender_removed_state_events | event_id | text | NO |
+column federationsender_removed_state_events | room_id | text | NO |
 column federationsender_retry_state | failure_count | integer | NO | 0
 column federationsender_retry_state | retry_until | bigint | NO | 0
 column federationsender_retry_state | server_name | text | NO |
@@ -181,6 +183,9 @@ column roomserver_published | room_id | text | NO |
 column roomserver_redactions | redaction_event_id | text | NO |
 column roomserver_redactions | redacts_event_id | text | NO |
 column roomserver_redactions | validated | boolean | NO |
+column roomserver_repair_acl | room_id | text | NO |
+column roomserver_repair_output | output_json | text | NO |
+column roomserver_repair_output | room_id | text | NO |
 column roomserver_reported_events | event_nid | bigint | NO |
 column roomserver_reported_events | event_sender_nid | bigint | NO |
 column roomserver_reported_events | id | bigint | NO | nextval('roomserver_reported_events_id_seq'::regclass)
@@ -194,11 +199,17 @@ column roomserver_reported_rooms | reason | text | NO |
 column roomserver_reported_rooms | received_ts | bigint | NO |
 column roomserver_reported_rooms | room_id | text | NO |
 column roomserver_reported_rooms | user_id | text | NO |
+column roomserver_reported_users | id | bigint | NO | nextval('roomserver_reported_users_id_seq'::regclass)
+column roomserver_reported_users | reason | text | NO |
+column roomserver_reported_users | received_ts | bigint | NO |
+column roomserver_reported_users | target_user_id | text | NO |
+column roomserver_reported_users | user_id | text | NO |
 column roomserver_room_aliases | alias | text | NO |
 column roomserver_room_aliases | creator_id | text | NO |
 column roomserver_room_aliases | room_id | text | NO |
 column roomserver_rooms | last_event_sent_nid | bigint | NO | 0
 column roomserver_rooms | latest_event_nids | ARRAY | NO | '{}'::bigint[]
+column roomserver_rooms | resync_repair_pending | boolean | NO | false
 column roomserver_rooms | resync_state_nid | bigint | NO | 0
 column roomserver_rooms | room_id | text | NO |
 column roomserver_rooms | room_nid | bigint | NO | nextval('roomserver_room_nid_seq'::regclass)
@@ -429,6 +440,7 @@ column userapi_delayed_events | origin_server_ts | bigint | NO |
 column userapi_delayed_events | room_id | text | NO |
 column userapi_delayed_events | send_ts | bigint | NO |
 column userapi_delayed_events | server_name | text | NO |
+column userapi_delayed_events | stable | boolean | NO | true
 column userapi_delayed_events | state_key | text | YES |
 column userapi_delayed_events | status | text | NO |
 column userapi_delayed_events | sticky_duration_ms | bigint | YES |
@@ -580,6 +592,7 @@ index federationsender_queue_pdus | federationsender_queue_pdus_pdus_json_nid_id
 index federationsender_queue_pdus | federationsender_queue_pdus_server_name_idx | CREATE INDEX federationsender_queue_pdus_server_name_idx ON public.federationsender_queue_pdus USING btree (server_name)
 index federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | CREATE UNIQUE INDEX federationsender_relay_server_server_name_relay_server_name_key ON public.federationsender_relay_servers USING btree (server_name, relay_server_name)
 index federationsender_relay_servers | federationsender_relay_servers_server_name_idx | CREATE INDEX federationsender_relay_servers_server_name_idx ON public.federationsender_relay_servers USING btree (server_name)
+index federationsender_removed_state_events | federationsender_removed_state_events_pkey | CREATE UNIQUE INDEX federationsender_removed_state_events_pkey ON public.federationsender_removed_state_events USING btree (room_id, event_id)
 index federationsender_retry_state | federationsender_retry_state_pkey | CREATE UNIQUE INDEX federationsender_retry_state_pkey ON public.federationsender_retry_state USING btree (server_name)
 index keydb_server_key_bodies | keydb_server_key_bodies_name_and_key_id | CREATE INDEX keydb_server_key_bodies_name_and_key_id ON public.keydb_server_key_bodies USING btree (server_name_and_key_id)
 index keydb_server_key_bodies | keydb_server_key_bodies_pkey | CREATE UNIQUE INDEX keydb_server_key_bodies_pkey ON public.keydb_server_key_bodies USING btree (server_name, server_key_id, server_key)
@@ -632,8 +645,11 @@ index roomserver_previous_events | roomserver_previous_event_id_unique | CREATE 
 index roomserver_published | roomserver_published_pkey | CREATE UNIQUE INDEX roomserver_published_pkey ON public.roomserver_published USING btree (room_id, appservice_id, network_id)
 index roomserver_redactions | roomserver_redactions_pkey | CREATE UNIQUE INDEX roomserver_redactions_pkey ON public.roomserver_redactions USING btree (redaction_event_id)
 index roomserver_redactions | roomserver_redactions_redacts_event_id | CREATE INDEX roomserver_redactions_redacts_event_id ON public.roomserver_redactions USING btree (redacts_event_id)
+index roomserver_repair_acl | roomserver_repair_acl_pkey | CREATE UNIQUE INDEX roomserver_repair_acl_pkey ON public.roomserver_repair_acl USING btree (room_id)
+index roomserver_repair_output | roomserver_repair_output_pkey | CREATE UNIQUE INDEX roomserver_repair_output_pkey ON public.roomserver_repair_output USING btree (room_id)
 index roomserver_reported_events | roomserver_reported_events_pkey | CREATE UNIQUE INDEX roomserver_reported_events_pkey ON public.roomserver_reported_events USING btree (id)
 index roomserver_reported_rooms | roomserver_reported_rooms_pkey | CREATE UNIQUE INDEX roomserver_reported_rooms_pkey ON public.roomserver_reported_rooms USING btree (id)
+index roomserver_reported_users | roomserver_reported_users_pkey | CREATE UNIQUE INDEX roomserver_reported_users_pkey ON public.roomserver_reported_users USING btree (id)
 index roomserver_room_aliases | roomserver_room_aliases_pkey | CREATE UNIQUE INDEX roomserver_room_aliases_pkey ON public.roomserver_room_aliases USING btree (alias)
 index roomserver_room_aliases | roomserver_room_id_idx | CREATE INDEX roomserver_room_id_idx ON public.roomserver_room_aliases USING btree (room_id)
 index roomserver_rooms | roomserver_room_id_unique | CREATE UNIQUE INDEX roomserver_room_id_unique ON public.roomserver_rooms USING btree (room_id)
@@ -664,6 +680,7 @@ index syncapi_invite_events | syncapi_invite_events_pkey | CREATE UNIQUE INDEX s
 index syncapi_invite_events | syncapi_invites_event_id_unique_idx | CREATE UNIQUE INDEX syncapi_invites_event_id_unique_idx ON public.syncapi_invite_events USING btree (event_id)
 index syncapi_invite_events | syncapi_invites_target_user_id_idx | CREATE INDEX syncapi_invites_target_user_id_idx ON public.syncapi_invite_events USING btree (target_user_id, id)
 index syncapi_membership_history | syncapi_membership_history_pkey | CREATE UNIQUE INDEX syncapi_membership_history_pkey ON public.syncapi_membership_history USING btree (room_id, user_id, stream_pos)
+index syncapi_memberships | syncapi_memberships_stream_pos_idx | CREATE INDEX syncapi_memberships_stream_pos_idx ON public.syncapi_memberships USING btree (stream_pos)
 index syncapi_memberships | syncapi_memberships_unique | CREATE UNIQUE INDEX syncapi_memberships_unique ON public.syncapi_memberships USING btree (room_id, user_id, membership)
 index syncapi_notification_data | syncapi_notification_data_pkey | CREATE UNIQUE INDEX syncapi_notification_data_pkey ON public.syncapi_notification_data USING btree (id)
 index syncapi_notification_data | syncapi_notification_data_unique | CREATE UNIQUE INDEX syncapi_notification_data_unique ON public.syncapi_notification_data USING btree (user_id, room_id)
@@ -784,6 +801,7 @@ constraint federationsender_notary_server_keys_metadata | federationsender_notar
 constraint federationsender_notary_server_keys_retention | federationsender_notary_server_keys_rete_server_name_key_id_key | UNIQUE (server_name, key_id)
 constraint federationsender_outbound_peeks | federationsender_outbound_peeks_room_id_server_name_peek_id_key | UNIQUE (room_id, server_name, peek_id)
 constraint federationsender_relay_servers | federationsender_relay_server_server_name_relay_server_name_key | UNIQUE (server_name, relay_server_name)
+constraint federationsender_removed_state_events | federationsender_removed_state_events_pkey | PRIMARY KEY (room_id, event_id)
 constraint federationsender_retry_state | federationsender_retry_state_pkey | PRIMARY KEY (server_name)
 constraint keydb_server_key_bodies | keydb_server_key_bodies_pkey | PRIMARY KEY (server_name, server_key_id, server_key)
 constraint keydb_server_keys | keydb_server_keys_unique | UNIQUE (server_name, server_key_id)
@@ -815,8 +833,11 @@ constraint roomserver_partial_state_rooms_servers | roomserver_partial_state_roo
 constraint roomserver_previous_events | roomserver_previous_event_id_unique | UNIQUE (previous_event_id)
 constraint roomserver_published | roomserver_published_pkey | PRIMARY KEY (room_id, appservice_id, network_id)
 constraint roomserver_redactions | roomserver_redactions_pkey | PRIMARY KEY (redaction_event_id)
+constraint roomserver_repair_acl | roomserver_repair_acl_pkey | PRIMARY KEY (room_id)
+constraint roomserver_repair_output | roomserver_repair_output_pkey | PRIMARY KEY (room_id)
 constraint roomserver_reported_events | roomserver_reported_events_pkey | PRIMARY KEY (id)
 constraint roomserver_reported_rooms | roomserver_reported_rooms_pkey | PRIMARY KEY (id)
+constraint roomserver_reported_users | roomserver_reported_users_pkey | PRIMARY KEY (id)
 constraint roomserver_room_aliases | roomserver_room_aliases_pkey | PRIMARY KEY (alias)
 constraint roomserver_rooms | roomserver_room_id_unique | UNIQUE (room_id)
 constraint roomserver_rooms | roomserver_rooms_pkey | PRIMARY KEY (room_nid)
@@ -907,6 +928,7 @@ sequence roomserver_event_state_key_nid_seq | bigint | 1
 sequence roomserver_event_type_nid_seq | bigint | 1
 sequence roomserver_reported_events_id_seq | bigint | 1
 sequence roomserver_reported_rooms_id_seq | bigint | 1
+sequence roomserver_reported_users_id_seq | bigint | 1
 sequence roomserver_room_nid_seq | bigint | 1
 sequence roomserver_state_block_nid_seq | bigint | 1
 sequence roomserver_state_snapshot_nid_seq | bigint | 1
@@ -940,6 +962,7 @@ migration roomserver: add state_snapshots_incomplete to rooms
 migration roomserver: backfill annotations
 migration roomserver: drop column reference_sha from roomserver_events
 migration roomserver: drop column reference_sha from roomserver_prev_events
+migration roomserver: flag resynced rooms for extremity repair
 migration roomserver: published appservice
 migration roomserver: published appservice pkey
 migration roomserver: state blocks refactor
@@ -963,6 +986,7 @@ migration syncapi: unique invite event IDs
 migration userapi: add account locks
 migration userapi: add account suspensions
 migration userapi: add account type
+migration userapi: add delayed event stable flag
 migration userapi: add delayed event sticky duration
 migration userapi: add is active
 migration userapi: add last_seen_ts

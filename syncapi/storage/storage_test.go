@@ -73,6 +73,153 @@ func TestWriteEvents(t *testing.T) {
 	})
 }
 
+func TestRepairAfterResyncIgnoresOtherRoomsStreamPosition(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		oldTopic := room.CreateAndInsert(t, alice, "m.room.topic", map[string]string{"topic": "old"}, test.WithStateKey(""))
+		latest := room.CreateAndInsert(t, alice, "m.room.message", map[string]string{"body": "latest"})
+		newTopic := room.CreateEvent(t, alice, "m.room.topic", map[string]string{"topic": "repaired"}, test.WithStateKey(""))
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+		MustWriteEvents(t, db, room.Events())
+		other := test.NewRoom(t, alice)
+		MustWriteEvents(t, db, other.Events())
+		_, err := db.PopulateRoomStateAfterResync(ctx, []*rstypes.HeaderedEvent{oldTopic}, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.RepairRoomState(ctx, room.ID, latest.EventID(), []*rstypes.HeaderedEvent{newTopic}))
+		WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
+			state, err := snapshot.GetStateEventsForRoom(ctx, room.ID, &synctypes.StateFilter{})
+			require.NoError(t, err)
+			require.Len(t, state, 1)
+			require.Equal(t, newTopic.EventID(), state[0].EventID())
+		})
+	})
+}
+
+func TestContextUsesTopologyOrder(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		events := room.Events()
+		require.GreaterOrEqual(t, len(events), 3)
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+		// The room is created, a later event arrives, and the intervening event
+		// is backfilled after it. Backfilled events must still appear in context.
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{events[0], events[2]})
+		_, err := db.WriteEvent(ctx, events[1], nil, nil, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+		require.NoError(t, err)
+		forkA := room.CreateEvent(t, alice, "m.room.message", map[string]string{"body": "fork A"}, test.WithPrevEvents(events[2].EventID()))
+		forkB := room.CreateEvent(t, alice, "m.room.message", map[string]string{"body": "fork B"}, test.WithPrevEvents(events[2].EventID()))
+		require.Equal(t, forkA.Depth(), forkB.Depth())
+		MustWriteEvents(t, db, []*rstypes.HeaderedEvent{forkA, forkB})
+		snapshot, err := db.NewDatabaseSnapshot(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, snapshot.Rollback()) }()
+		filter := synctypes.DefaultRoomEventFilter()
+		id, _, err := snapshot.SelectContextEvent(ctx, room.ID, events[0].EventID())
+		require.NoError(t, err)
+		before, err := snapshot.SelectContextBeforeEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Empty(t, before)
+		_, after, err := snapshot.SelectContextAfterEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Len(t, after, 4)
+		require.Equal(t, events[1].EventID(), after[0].EventID())
+		require.Equal(t, events[2].EventID(), after[1].EventID())
+
+		id, _, err = snapshot.SelectContextEvent(ctx, room.ID, events[1].EventID())
+		require.NoError(t, err)
+		before, err = snapshot.SelectContextBeforeEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		require.Equal(t, events[0].EventID(), before[0].EventID())
+		_, after, err = snapshot.SelectContextAfterEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Len(t, after, 3)
+		require.Equal(t, events[2].EventID(), after[0].EventID())
+
+		filter.Limit = 1
+		id, _, err = snapshot.SelectContextEvent(ctx, room.ID, forkA.EventID())
+		require.NoError(t, err)
+		_, after, err = snapshot.SelectContextAfterEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		require.Equal(t, forkB.EventID(), after[0].EventID())
+		id, _, err = snapshot.SelectContextEvent(ctx, room.ID, forkB.EventID())
+		require.NoError(t, err)
+		before, err = snapshot.SelectContextBeforeEvent(ctx, id, room.ID, &filter)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		require.Equal(t, forkA.EventID(), before[0].EventID())
+	})
+}
+
+func TestContextCreateEventStoredAfterSuccessors(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		for i := range 3 {
+			room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": fmt.Sprintf("m%d", i+1)})
+		}
+		events := room.Events()
+		create, initial, messages := events[0], events[1:5], events[5:8]
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+		write := func(ev *rstypes.HeaderedEvent, backfill bool) {
+			var addState []*rstypes.HeaderedEvent
+			var addStateIDs []string
+			if ev.StateKey() != nil {
+				addState = []*rstypes.HeaderedEvent{ev}
+				addStateIDs = []string{ev.EventID()}
+			}
+			_, err := db.WriteEvent(ctx, ev, addState, addStateIDs, nil, nil, backfill, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+		}
+		// Store successors before the create event so insertion order puts a
+		// later message just before it, then backfill the January state events
+		// with exclude_from_sync set, as in the reported room.
+		write(messages[1], false)
+		write(messages[2], false)
+		write(create, false)
+		write(messages[0], false)
+		for _, ev := range initial {
+			write(ev, true)
+		}
+
+		filter := synctypes.DefaultRoomEventFilter()
+		WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
+			id, _, err := snapshot.SelectContextEvent(ctx, room.ID, create.EventID())
+			require.NoError(t, err)
+			before, err := snapshot.SelectContextBeforeEvent(ctx, id, room.ID, &filter)
+			require.NoError(t, err)
+			require.Empty(t, before, "a create event cannot have events before it")
+			_, after, err := snapshot.SelectContextAfterEvent(ctx, id, room.ID, &filter)
+			require.NoError(t, err)
+			want := append(append([]*rstypes.HeaderedEvent{}, initial...), messages...)
+			require.Len(t, after, len(want))
+			for i := range want {
+				require.Equal(t, want[i].EventID(), after[i].EventID(), "event %d", i)
+			}
+
+			id, _, err = snapshot.SelectContextEvent(ctx, room.ID, messages[0].EventID())
+			require.NoError(t, err)
+			before, err = snapshot.SelectContextBeforeEvent(ctx, id, room.ID, &filter)
+			require.NoError(t, err)
+			require.Len(t, before, 5)
+			for i, want := range []*rstypes.HeaderedEvent{initial[3], initial[2], initial[1], initial[0], create} {
+				require.Equal(t, want.EventID(), before[i].EventID(), "before %d", i)
+			}
+			_, after, err = snapshot.SelectContextAfterEvent(ctx, id, room.ID, &filter)
+			require.NoError(t, err)
+			require.Len(t, after, 2)
+			require.Equal(t, messages[1].EventID(), after[0].EventID())
+			require.Equal(t, messages[2].EventID(), after[1].EventID())
+		})
+	})
+}
+
 func TestSelectRoomEventsAfterIDIncludesBackfilledEvents(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)

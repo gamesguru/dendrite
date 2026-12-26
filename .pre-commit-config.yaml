@@ -18,11 +18,11 @@ repos:
         args:
           - --markdown-linebreak-ext=md
   - repo: https://github.com/golangci/golangci-lint
-    rev: v2.14.0
+    rev: v2.15.0
     hooks:
       - id: golangci-lint
   - repo: https://github.com/igorshubovych/markdownlint-cli
-    rev: v0.49.1
+    rev: v0.50.0
     hooks:
       - id: markdownlint
   - repo: https://github.com/hadolint/hadolint

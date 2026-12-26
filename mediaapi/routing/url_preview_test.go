@@ -7,7 +7,9 @@ package routing
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
 	"net/http"
@@ -24,13 +26,111 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
+	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/test"
 )
 
+func TestURLPreviewUserAgent(t *testing.T) {
+	want := urlPreviewUserAgent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, want, r.UserAgent())
+	}))
+	defer server.Close()
+
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	p := &URLPreviewer{client: server.Client(), cfg: &config.MediaAPI{}}
+	resp, err := p.get(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	want = "WhatsApp/2"
+	p.cfg.URLPreview.UserAgent = want
+	resp, err = p.get(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+}
+
+func TestURLPreviewAccept(t *testing.T) {
+	var got []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Accept"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	p := &URLPreviewer{client: server.Client(), cfg: &config.MediaAPI{}}
+	resp, err := p.get(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	resp, err = p.getImage(context.Background(), target)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, []string{urlPreviewAccept, urlPreviewImageAccept}, got)
+}
+
+type failAfterReader struct {
+	data []byte
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, errors.New("read past image header")
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestImagePixelsExceed(t *testing.T) {
+	t.Parallel()
+	const maxPixels = int64(50_000_000)
+	maxInt := int(^uint(0) >> 1)
+	for name, tc := range map[string]struct {
+		width, height int
+		want          bool
+	}{
+		"small":                 {width: 640, height: 480},
+		"at limit":              {width: 5000, height: 10000},
+		"over limit":            {width: 7072, height: 7071, want: true},
+		"single huge dimension": {width: 50_000_001, height: 1, want: true},
+		"overflowing product": {
+			width: maxInt, height: maxInt, want: true,
+		},
+		"invalid dimensions": {width: 0, height: 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, imagePixelsExceed(tc.width, tc.height, maxPixels))
+		})
+	}
+}
+
+func TestURLPreviewRejectsLargeDimensionsBeforeFullRead(t *testing.T) {
+	t.Parallel()
+	img := testPNGSize(t, 500, 500)
+	require.Greater(t, len(img), 128)
+
+	p := &URLPreviewer{cfg: &config.MediaAPI{MaxFileSizeBytes: 1 << 20}}
+	p.cfg.URLPreview.MaxImagePixels = 100
+	err := p.addImage(
+		context.Background(), map[string]any{}, &failAfterReader{data: img[:128]},
+		"image/png", asyncAlice,
+	)
+	require.ErrorContains(t, err, "exceed max_image_pixels")
+}
+
 func testPNG(t *testing.T) []byte {
 	t.Helper()
+	return testPNGSize(t, 3, 2)
+}
+
+func testPNGSize(t *testing.T, width, height int) []byte {
+	t.Helper()
 	var buf bytes.Buffer
-	require.NoError(t, png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 2))))
+	require.NoError(t, png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, width, height))))
 	return buf.Bytes()
 }
 
@@ -39,6 +139,7 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
 	img := testPNG(t)
+	largeImg := testPNGSize(t, 100, 100)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/page", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -61,6 +162,43 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	mux.HandleFunc("/broken-image", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="T"><meta property="og:image" content="/missing.png"></head></html>`))
+	})
+	mux.HandleFunc("/large-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Large image"><meta property="og:image" content="/large-dim.png"></head></html>`))
+	})
+	mux.HandleFunc("/large-dim.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(largeImg)
+	})
+	mux.HandleFunc("/malformed-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Malformed image"><meta property="og:image" content="/malformed.png"></head></html>`))
+	})
+	mux.HandleFunc("/malformed.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("not a png"))
+	})
+	mux.HandleFunc("/unsupported-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Unsupported image"><meta property="og:image" content="/unsupported.bmp"></head></html>`))
+	})
+	mux.HandleFunc("/unsupported.bmp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/bmp")
+		_, _ = w.Write([]byte("BM unsupported image data"))
+	})
+	mux.HandleFunc("/chunked-image", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Chunked image"><meta property="og:image" content="/chunked.png"></head></html>`))
+	})
+	mux.HandleFunc("/chunked.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		half := len(img) / 2
+		_, _ = w.Write(img[:half])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = w.Write(img[half:])
 	})
 	mux.HandleFunc("/img.png", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -162,6 +300,46 @@ func TestURLPreview(t *testing.T) {
 			assert.Equal(t, map[string]any{"og:title": "T"}, got)
 		})
 
+		t.Run("pixel limit rejects image", func(t *testing.T) {
+			old := p.cfg.URLPreview.MaxImagePixels
+			p.cfg.URLPreview.MaxImagePixels = 100
+			defer func() { p.cfg.URLPreview.MaxImagePixels = old }()
+			code, got := preview(t, p, site.URL+"/large-image")
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, map[string]any{"og:title": "Large image"}, got)
+		})
+
+		t.Run("malformed and unsupported images are stored without dimensions", func(t *testing.T) {
+			for _, tc := range []struct {
+				path      string
+				title     string
+				mediaType string
+			}{
+				{path: "/malformed-image", title: "Malformed image", mediaType: "image/png"},
+				{path: "/unsupported-image", title: "Unsupported image", mediaType: "image/bmp"},
+			} {
+				t.Run(tc.title, func(t *testing.T) {
+					code, got := preview(t, p, site.URL+tc.path)
+					require.Equal(t, http.StatusOK, code)
+					assert.Equal(t, tc.title, got["og:title"])
+					assert.Equal(t, tc.mediaType, got["og:image:type"])
+					mxc, _ := got["og:image"].(string)
+					assert.True(t, strings.HasPrefix(mxc, "mxc://localhost/"), mxc)
+					assert.NotContains(t, got, "og:image:width")
+					assert.NotContains(t, got, "og:image:height")
+				})
+			}
+		})
+
+		t.Run("streaming size limit rejects chunked image", func(t *testing.T) {
+			old := p.cfg.MaxFileSizeBytes
+			p.cfg.MaxFileSizeBytes = 10
+			defer func() { p.cfg.MaxFileSizeBytes = old }()
+			code, got := preview(t, p, site.URL+"/chunked-image")
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, map[string]any{"og:title": "Chunked image"}, got)
+		})
+
 		t.Run("error status", func(t *testing.T) {
 			code, got := preview(t, p, site.URL+"/gone")
 			assert.Equal(t, http.StatusBadGateway, code, got)
@@ -199,6 +377,32 @@ func TestURLPreviewBlockedAddresses(t *testing.T) {
 	})
 }
 
+func TestURLPreviewImageContentLength(t *testing.T) {
+	t.Parallel()
+	p := &URLPreviewer{cfg: &config.MediaAPI{MaxFileSizeBytes: 100}}
+	for _, tc := range []struct {
+		length int64
+		want   bool
+	}{
+		{length: -1},
+		{length: 0},
+		{length: 50},
+		{length: 100},
+		{length: 101, want: true},
+	} {
+		err := p.checkImageContentLength(&http.Response{ContentLength: tc.length})
+		if tc.want {
+			require.ErrorContains(t, err, "Content-Length 101 exceeds 100 bytes")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+
+	p.cfg.MaxFileSizeBytes = 0
+	err := p.checkImageContentLength(&http.Response{ContentLength: int64(config.DefaultMaxFileSizeBytes) + 1})
+	require.ErrorContains(t, err, "exceeds")
+}
+
 func TestURLPreviewAddressAllowed(t *testing.T) {
 	t.Parallel()
 	blacklist := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}
@@ -227,4 +431,92 @@ func TestParseOpenGraphTruncates(t *testing.T) {
 	assert.True(t, strings.HasSuffix(title, "…"))
 	assert.LessOrEqual(t, len(title), urlPreviewMaxValue+len("…"))
 	assert.True(t, strings.HasPrefix(long, strings.TrimSuffix(title, "…")), "cut at a rune boundary")
+}
+
+func TestParseOpenGraphRedditTitle(t *testing.T) {
+	t.Parallel()
+	const generic = `<head><title>Update to Our Content Policy : r/announcements</title><meta property="og:title" content="From the announcements community on Reddit"></head>`
+	for name, tc := range map[string]struct {
+		host      string
+		page      string
+		wantTitle string
+		wantDesc  string
+	}{
+		"generic reddit title": {
+			host:      "www.reddit.com",
+			page:      generic,
+			wantTitle: "Update to Our Content Policy : r/announcements",
+		},
+		"old reddit generic title": {
+			host:      "old.reddit.com",
+			page:      generic,
+			wantTitle: "Update to Our Content Policy : r/announcements",
+		},
+		"community title with post title is kept": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Post title : r/linux</title><meta property="og:title" content="From the linux community on Reddit: Post title"></head>`,
+			wantTitle: "From the linux community on Reddit: Post title",
+		},
+		"profile title": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Profile post : r/u_bob</title><meta property="og:title" content="From bob's profile on Reddit"></head>`,
+			wantTitle: "Profile post : r/u_bob",
+		},
+		"profile title with post title is kept": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Profile post : r/u_bob</title><meta property="og:title" content="From bob's profile on Reddit: Profile post"></head>`,
+			wantTitle: "From bob's profile on Reddit: Profile post",
+		},
+		"subreddit index is unchanged": {
+			host: "www.reddit.com",
+			page: `<head><title>Linux, GNU/Linux, free software... : r/linux</title>
+<meta property="og:title" content="r/linux">
+<meta property="og:description" content="Welcome to /r/Linux!"></head>`,
+			wantTitle: "r/linux",
+			wantDesc:  "Welcome to /r/Linux!",
+		},
+		"generic html title does not replace og title": {
+			host:      "www.reddit.com",
+			page:      `<head><title>Reddit - Dive into anything</title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+		},
+		"empty html title keeps og title": {
+			host:      "www.reddit.com",
+			page:      `<head><title></title><meta property="og:title" content="From the announcements community on Reddit"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+		},
+		"generic description uses meta description": {
+			host: "www.reddit.com",
+			page: `<head><title>Post title : r/linux</title>
+<meta property="og:title" content="From the linux community on Reddit">
+<meta property="og:description" content="Explore this post and more from the linux community">
+<meta name="description" content="A real post excerpt"></head>`,
+			wantTitle: "Post title : r/linux",
+			wantDesc:  "A real post excerpt",
+		},
+		"generic description is removed without replacement": {
+			host: "www.reddit.com",
+			page: `<head><title>Post title : r/linux</title>
+<meta property="og:title" content="From the linux community on Reddit">
+<meta property="og:description" content="Explore this post and more from the linux community"></head>`,
+			wantTitle: "Post title : r/linux",
+		},
+		"other site keeps generic metadata": {
+			host:      "example.com",
+			page:      `<head><title>Title</title><meta property="og:title" content="From the announcements community on Reddit"><meta property="og:description" content="Explore this post and more from the announcements community"></head>`,
+			wantTitle: "From the announcements community on Reddit",
+			wantDesc:  "Explore this post and more from the announcements community",
+		},
+		"lookalike host keeps generic title": {
+			host:      "notreddit.com",
+			page:      generic,
+			wantTitle: "From the announcements community on Reddit",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			og := parseOpenGraphForHost(strings.NewReader(tc.page), tc.host)
+			assert.Equal(t, tc.wantTitle, og["og:title"])
+			assert.Equal(t, tc.wantDesc, og["og:description"])
+		})
+	}
 }

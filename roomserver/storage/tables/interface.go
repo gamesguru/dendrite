@@ -10,6 +10,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/tidwall/gjson"
 
+	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
@@ -89,6 +90,9 @@ type Events interface {
 	// NID order, including outliers and events whose state has not been
 	// computed yet.
 	SelectEventIDsInRoom(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) ([]string, error)
+	// SelectLatestEventIDsInRoom returns at most limit of the room's
+	// non-rejected event IDs, newest first.
+	SelectLatestEventIDsInRoom(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID, limit int) ([]string, error)
 }
 
 type Rooms interface {
@@ -111,6 +115,11 @@ type Rooms interface {
 	UpdateResyncStateNID(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID, resyncStateNID types.StateSnapshotNID) error
 	SelectStateSnapshotsIncomplete(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) (bool, error)
 	MarkStateSnapshotsIncomplete(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) error
+	// SelectResyncRepairPending returns the rooms whose forward extremities still
+	// need repairing after a partial state resync completed before the repair existed.
+	SelectResyncRepairPending(ctx context.Context, txn *sql.Tx) ([]types.RoomNID, error)
+	// ClearResyncRepairPending marks a room's forward extremities as repaired.
+	ClearResyncRepairPending(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) error
 }
 
 type StateSnapshot interface {
@@ -239,6 +248,14 @@ type ReportedRooms interface {
 	// SelectReportedRooms returns a page of reports, filtered by reporting
 	// user and room when they are not empty, and the number of matches.
 	SelectReportedRooms(ctx context.Context, txn *sql.Tx, from, limit uint64, backwards bool, userID, roomID string) ([]api.QueryAdminRoomReportsResponse, int64, error)
+}
+
+// ReportedUsers stores user reports (MSC4260).
+type ReportedUsers interface {
+	InsertReportedUser(ctx context.Context, txn *sql.Tx, targetUserID, userID, reason string) (int64, error)
+	// SelectReportedUsers returns a page of reports, filtered by reporting
+	// and reported user when they are not empty, and the number of matches.
+	SelectReportedUsers(ctx context.Context, txn *sql.Tx, from, limit uint64, backwards bool, userID, targetUserID string) ([]api.QueryAdminUserReportsResponse, int64, error)
 }
 
 type MembershipState int64
@@ -416,7 +433,7 @@ func ExtractContentValue(ev *types.HeaderedEvent) string {
 	case "m.room.avatar":
 		key = "url"
 	case "m.room.topic":
-		key = "topic"
+		return eventutil.PlainTextTopic(content)
 	case "m.room.guest_access":
 		key = "guest_access"
 	case "m.room.server_acl":

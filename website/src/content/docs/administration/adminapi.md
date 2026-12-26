@@ -205,8 +205,32 @@ Lists room reports (MSC4151), newest first, as Synapse does.
 The optional `from` (offset, default 0), `limit` (default 100), `dir` (`b`, the default, or `f` for oldest first), `user_id` (the reporter) and `room_id` filter the list.
 The response holds `room_reports` (each with `id`, `received_ts`, `room_id`, `name`, `canonical_alias`, `user_id` and `reason`), `total`, and `next_token` when more reports follow.
 
+## GET `/_synapse/admin/v1/user_reports`
+
+Lists user reports (MSC4260), newest first, in the shape of the room reports.
+The optional `from` (offset, default 0), `limit` (default 100), `dir` (`b`, the default, or `f` for oldest first), `user_id` (the reporter) and `target_user_id` (the reported user) filter the list.
+The response holds `user_reports` (each with `id`, `received_ts`, `target_user_id`, `user_id` and `reason`), `total`, and `next_token` when more reports follow.
+
 ## GET `/_matrix/client/v3/admin/whois/{userId}`
 
 From the [Matrix Spec](https://spec.matrix.org/v1.3/client-server-api/#get_matrixclientv3adminwhoisuserid).
 Gets information about a particular user.
 `userId` is the full user ID (e.g. `@alice:domain.com`)
+
+## State repair delivery
+
+Administrative state repairs commit the repaired state and its output notice in
+one database transaction. A repair that is rolled back changes nothing and
+publishes no notice. If the commit itself returns an error, for example because
+the database connection was lost before the confirmation arrived, the repair may
+still have been stored. Zendrite then goes by what the database holds: if the
+repair is there, its notice is published by the retries described below.
+
+If the broker is unavailable after commit, the request reports a delivery error
+but the repair remains committed. Zendrite retains the notice in a durable
+outbox and retries delivery automatically, including after restart and for rooms
+with no new events. Later room state changes flush this notice first. Repeating
+the administrative repair is unnecessary to recover delivery.
+
+The server ACL that Zendrite enforces is read from the committed state after a
+repair, and is retried separately from the notice if that fails.

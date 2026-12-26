@@ -21,6 +21,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"codefloe.com/pat-s/zendrite/internal"
+	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	roomserverAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
 	syncinternal "codefloe.com/pat-s/zendrite/syncapi/internal"
@@ -614,7 +615,7 @@ func (rp *RequestPool) getRoomTopic(ctx context.Context, snapshot storage.Databa
 		return ""
 	}
 
-	return gjson.GetBytes(event.Content(), "topic").Str
+	return eventutil.PlainTextTopic(event.Content())
 }
 
 // getRequiredState retrieves and filters state events based on required_state configuration
@@ -1427,7 +1428,7 @@ func (rp *RequestPool) buildStrippedRoomData(
 				case "m.room.avatar":
 					roomData.AvatarURL = gjson.GetBytes(clientEvent.Content, "url").String()
 				case "m.room.topic":
-					roomData.Topic = gjson.GetBytes(clientEvent.Content, "topic").String()
+					roomData.Topic = eventutil.PlainTextTopic(clientEvent.Content)
 				}
 			}
 

@@ -237,6 +237,12 @@ type Database interface {
 	// stream and returns its position, which an event already in the stream
 	// keeps. It first removes the events that have expired by now.
 	InsertStickyEvent(ctx context.Context, roomID, eventID, sender string, expiresAt, now spec.Timestamp) (types.StreamPosition, error)
+	// RepairRoomState makes stateEvents a room's current state without adding an
+	// event to the stream. Only what differs is written, dated to latestEventID.
+	RepairRoomState(ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent) error
+	// RepairRoomStateWithJoins is RepairRoomState and returns the fresh PDU
+	// stream position assigned to newly added join memberships, or zero.
+	RepairRoomStateWithJoins(ctx context.Context, roomID, latestEventID string, stateEvents []*rstypes.HeaderedEvent) (types.StreamPosition, error)
 	// PurgeRoomState completely purges room state from the sync API. This is done when
 	// receiving an output event that completely resets the state.
 	PurgeRoomState(ctx context.Context, roomID string) error

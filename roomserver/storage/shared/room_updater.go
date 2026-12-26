@@ -101,6 +101,21 @@ func (u *RoomUpdater) Rollback() error {
 	return u.txn.Rollback()
 }
 
+// Atomically runs f so that the writes it makes through the updater are stored
+// together or not at all. On PostgreSQL the updater's own transaction already
+// does that. SQLite's updater has none, so one is opened for the duration of f.
+// The function f must not write to the database other than through the updater.
+func (u *RoomUpdater) Atomically(f func() error) error {
+	if u.txn != nil {
+		return f()
+	}
+	return u.d.Writer.Do(u.d.DB, nil, func(txn *sql.Tx) error {
+		u.txn = txn
+		defer func() { u.txn = nil }()
+		return f()
+	})
+}
+
 // RoomVersion implements types.RoomRecentEventsUpdater.
 func (u *RoomUpdater) RoomVersion() (version gomatrixserverlib.RoomVersion) {
 	return u.roomInfo.RoomVersion
@@ -327,4 +342,11 @@ func (u *RoomUpdater) UpdateResyncStateNID(roomNID types.RoomNID, resyncStateNID
 // Returns 0 if the room never completed a partial state resync.
 func (u *RoomUpdater) SelectResyncStateNID(roomNID types.RoomNID) (types.StateSnapshotNID, error) {
 	return u.d.RoomsTable.SelectResyncStateNID(u.ctx, u.txn, roomNID)
+}
+
+// ClearResyncRepairPending marks the room's forward extremities as repaired after a partial state resync.
+func (u *RoomUpdater) ClearResyncRepairPending(roomNID types.RoomNID) error {
+	return u.d.Writer.Do(u.d.DB, u.txn, func(txn *sql.Tx) error {
+		return u.d.RoomsTable.ClearResyncRepairPending(u.ctx, txn, roomNID)
+	})
 }

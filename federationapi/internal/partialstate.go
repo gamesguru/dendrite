@@ -1633,7 +1633,7 @@ func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID stri
 		}
 		hosts = append(hosts, federationTypes.JoinedHost{MemberEventID: ev.EventID, ServerName: domain})
 	}
-	if _, err := w.fedAPI.db.UpdateRoom(ctx, roomID, hosts, nil, true); err != nil {
+	if _, err := w.fedAPI.db.UpdateRoom(ctx, roomID, hosts, nil, nil, true); err != nil {
 		return fmt.Errorf("UpdateRoom: %w", err)
 	}
 	return nil

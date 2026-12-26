@@ -8,6 +8,7 @@ package producers
 
 import (
 	"encoding/json"
+	"sync"
 
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
@@ -25,13 +26,90 @@ var keyContentFields = map[string]string{
 	"m.room.member":             "membership",
 }
 
+const (
+	repairOutputLockStripes = 256
+	repairOutputFNVOffset   = 2166136261
+	repairOutputFNVPrime    = 16777619
+)
+
 type RoomEventProducer struct {
 	Topic     string
 	ACLs      *acls.ServerACLs
 	JetStream nats.JetStreamContext
+	// FlushPendingRepair runs before any output, including standalone invites
+	// and resyncs. It calls the supplied publisher without recursing here,
+	// and reports whether it actually delivered and acknowledged a notice.
+	FlushPendingRepair func(string, func(string, []api.OutputEvent) error) (bool, error)
+	roomLocks          [repairOutputLockStripes]sync.Mutex
+	pendingMu          sync.RWMutex
+	pendingRepairs     map[string]struct{}
+}
+
+// MarkRepairPending records rooms which may have undelivered repair output,
+// including transactions awaiting commit. Other rooms need no outbox query.
+func (r *RoomEventProducer) MarkRepairPending(roomIDs ...string) {
+	if len(roomIDs) == 0 {
+		return
+	}
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if r.pendingRepairs == nil {
+		r.pendingRepairs = make(map[string]struct{}, len(roomIDs))
+	}
+	for _, roomID := range roomIDs {
+		r.pendingRepairs[roomID] = struct{}{}
+	}
+}
+
+func (r *RoomEventProducer) hasPendingRepair(roomID string) bool {
+	r.pendingMu.RLock()
+	_, ok := r.pendingRepairs[roomID]
+	r.pendingMu.RUnlock()
+	return ok
+}
+
+// ClearRepairPending drops a routing marker after its repair transaction fails
+// or its delivery is otherwise abandoned.
+func (r *RoomEventProducer) ClearRepairPending(roomID string) {
+	r.pendingMu.Lock()
+	delete(r.pendingRepairs, roomID)
+	r.pendingMu.Unlock()
+}
+
+func (r *RoomEventProducer) clearPendingRepair(roomID string) {
+	r.ClearRepairPending(roomID)
+}
+
+func (r *RoomEventProducer) roomLock(roomID string) *sync.Mutex {
+	hash := uint32(repairOutputFNVOffset)
+	for i := 0; i < len(roomID); i++ {
+		hash ^= uint32(roomID[i])
+		hash *= repairOutputFNVPrime
+	}
+	return &r.roomLocks[hash%repairOutputLockStripes]
 }
 
 func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.OutputEvent) error {
+	if r.FlushPendingRepair != nil {
+		lock := r.roomLock(roomID)
+		lock.Lock()
+		defer lock.Unlock()
+		if r.hasPendingRepair(roomID) {
+			flushed, err := r.FlushPendingRepair(roomID, r.produceRoomEvents)
+			if err != nil {
+				return err
+			}
+			// A marker can precede its transaction's commit. An empty read
+			// must not discard it and let output overtake the later commit.
+			if flushed {
+				r.clearPendingRepair(roomID)
+			}
+		}
+	}
+	return r.produceRoomEvents(roomID, updates)
+}
+
+func (r *RoomEventProducer) produceRoomEvents(roomID string, updates []api.OutputEvent) error {
 	var err error
 	for _, update := range updates {
 		msg := nats.NewMsg(r.Topic)

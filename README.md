@@ -17,6 +17,32 @@ The existing Dendrite Matrix rooms are used for chatting:
 
 See the [documentation site](https://zendrite.pat-s.me) for installation, administration, and development guides.
 
+## Linting
+
+Initialize the Rezzy submodule before running `make lint`, which builds its native library:
+
+```bash
+git submodule update --init --depth 1 rezzy
+```
+
+Install Staticcheck and golangci-lint, then add the Go binary directory to your PATH:
+
+```bash
+go install honnef.co/go/tools/cmd/staticcheck@latest
+curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.16.0
+export PATH="$(go env GOPATH)/bin:$PATH"
+
+staticcheck -version
+golangci-lint version
+make lint
+```
+
+To add the Go binary directory to PATH in future Bash sessions:
+
+```bash
+echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.bashrc
+```
+
 ## Downloads
 
 - **Container images:**

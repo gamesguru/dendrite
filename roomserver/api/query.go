@@ -32,6 +32,11 @@ type QueryLatestEventsAndStateRequest struct {
 	// If this list is empty or nil then *ALL* current state events are returned.
 	StateToFetch       []gomatrixserverlib.StateKeyTuple `json:"state_to_fetch"`
 	IncludeMaxEventNID bool                              `json:"include_max_event_nid,omitempty"`
+	// AfterPendingUpdate waits for an update of the room which is in progress
+	// before reading. An update's output is published before the update is
+	// committed, so without this a consumer can read a state which is older
+	// than the output it has already received.
+	AfterPendingUpdate bool `json:"after_pending_update,omitempty"`
 }
 
 // QueryLatestEventsAndStateResponse is a response to QueryLatestEventsAndState
@@ -246,6 +251,10 @@ type QueryStateAndAuthChainRequest struct {
 	// The list of prev events for the event. Used to calculate the state at
 	// the event.
 	PrevEventIDs []string `json:"prev_event_ids"`
+	// If set, return the state before this stored event, as /state and
+	// /state_ids need. PrevEventIDs is then ignored: it gives the state after
+	// the events it lists, which includes those that are state events.
+	BeforeEventID string `json:"before_event_id,omitempty"`
 	// The list of auth events for the event. Used to calculate the auth chain
 	AuthEventIDs []string `json:"auth_event_ids"`
 	// If true, the auth chain events for the auth event IDs given will be fetched only. Prev event IDs are ignored.
@@ -342,6 +351,18 @@ type QueryBulkStateContentResponse struct {
 	Rooms map[string]map[gomatrixserverlib.StateKeyTuple]string
 }
 
+// QueryMediaReferencesRequest asks which rooms a user can see that contain an
+// event referencing the exact mxc:// URI.
+type QueryMediaReferencesRequest struct {
+	MediaURI string `json:"media_uri"`
+	UserID   string `json:"user_id"`
+}
+
+type QueryMediaReferencesResponse struct {
+	// RoomIDs are the rooms the user is joined to which reference MediaURI.
+	RoomIDs []string `json:"room_ids"`
+}
+
 type QueryCurrentStateRequest struct {
 	RoomID         string
 	AllowWildcards bool
@@ -400,6 +421,16 @@ type QueryAdminRoomReportsResponse struct {
 	CanonicalAlias string         `json:"canonical_alias"`
 	RoomName       string         `json:"name"`
 	ReceivedTS     spec.Timestamp `json:"received_ts"`
+}
+
+// QueryAdminUserReportsResponse is a user report (MSC4260) in the shape of
+// the room reports admin API.
+type QueryAdminUserReportsResponse struct {
+	ID           int64          `json:"id"`
+	TargetUserID string         `json:"target_user_id"` // the user being reported
+	UserID       string         `json:"user_id"`        // the user reporting them
+	Reason       string         `json:"reason"`
+	ReceivedTS   spec.Timestamp `json:"received_ts"`
 }
 
 type QueryAdminEventReportResponse struct {

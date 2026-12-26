@@ -113,6 +113,7 @@ func Setup(
 		"org.matrix.msc3916.stable":     true,
 		"org.matrix.simplified_msc3575": true, // MSC4186: Simplified Sliding Sync
 		"org.matrix.msc4140":            cfg.DelayedEvents.Enabled(),
+		"org.matrix.msc4140.stable":     cfg.DelayedEvents.Enabled(), // MSC4140: stable delayed event endpoints
 		"org.matrix.msc4143":            len(cfg.Matrix.RTCFoci) > 0,
 		"org.matrix.msc4354":            true, // MSC4354: sticky events
 		"org.matrix.msc4222":            true, // MSC4222: state_after in /sync
@@ -193,9 +194,9 @@ func Setup(
 		})).Methods(http.MethodGet, http.MethodHead, http.MethodOptions)
 	}
 
-	// Retain the existing ceiling: newer routes do not establish version
-	// conformance. See development/client-api-conformance in the documentation
-	// for the audit and remaining blockers.
+	// Advertise versions through v1.15 based on the conformance audit. See
+	// development/client-api-conformance for the implementation evidence and
+	// remaining blockers for newer versions.
 	publicAPIMux.Handle("/versions",
 		httputil.MakeExternalAPI("versions", func(req *http.Request) util.JSONResponse {
 			return util.JSONResponse{
@@ -225,6 +226,8 @@ func Setup(
 					"v1.11",
 					"v1.12",
 					"v1.13",
+					"v1.14",
+					"v1.15",
 				}, UnstableFeatures: unstableFeatures},
 			}
 		}),
@@ -552,7 +555,7 @@ func Setup(
 			if err != nil {
 				return util.ErrorResponse(err)
 			}
-			return delayedEvents.ScheduleUnstable(req, device, vars["roomID"], vars["eventType"], vars["txnID"])
+			return delayedEvents.ScheduleWithBody(req, device, vars["roomID"], vars["eventType"], vars["txnID"], false)
 		}, httputil.WithAllowGuests(), httputil.WithAllowCallGuests()),
 	).Methods(http.MethodPut, http.MethodOptions)
 	unstableMux.Handle("/org.matrix.msc4140/delayed_events",
@@ -582,8 +585,38 @@ func Setup(
 			if err != nil {
 				return util.ErrorResponse(err)
 			}
-			return delayedEvents.Update(req, device, vars["delayID"], delayedEventAction(vars["action"]))
+			return delayedEvents.Update(req, device, vars["delayID"], delayedEventAction(vars["action"]), false)
 		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
+	// MSC4140 in its stable form. Unlike the unstable management endpoints,
+	// these need an access token, and there is no list endpoint (MSC4486).
+	v3mux.Handle("/rooms/{roomID}/delayed_event/{eventType}/{txnID}",
+		httputil.MakeAuthAPI("delayed_event_schedule", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			vars, err := httputil.URLDecodeMapValues(httputil.Vars(req))
+			if err != nil {
+				return util.ErrorResponse(err)
+			}
+			return delayedEvents.ScheduleWithBody(req, device, vars["roomID"], vars["eventType"], vars["txnID"], true)
+		}, httputil.WithAllowGuests(), httputil.WithAllowCallGuests()),
+	).Methods(http.MethodPut, http.MethodOptions)
+	v1mux.Handle("/delayed_events/{delayID}",
+		httputil.MakeAuthAPI("delayed_event", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			vars, err := httputil.URLDecodeMapValues(httputil.Vars(req))
+			if err != nil {
+				return util.ErrorResponse(err)
+			}
+			return delayedEvents.Get(req, device, vars["delayID"])
+		}, httputil.WithAllowGuests(), httputil.WithAllowCallGuests()),
+	).Methods(http.MethodGet, http.MethodOptions)
+	v1mux.Handle("/delayed_events/{delayID}/{action:cancel|restart|send}",
+		httputil.MakeAuthAPI("delayed_event_update", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			vars, err := httputil.URLDecodeMapValues(httputil.Vars(req))
+			if err != nil {
+				return util.ErrorResponse(err)
+			}
+			return delayedEvents.Update(req, device, vars["delayID"], delayedEventAction(vars["action"]), true)
+		}, httputil.WithAllowGuests(), httputil.WithAllowCallGuests()),
 	).Methods(http.MethodPost, http.MethodOptions)
 
 	// MSC4143: MatrixRTC transports
@@ -2132,6 +2165,30 @@ func Setup(
 			// Newest first unless dir=f, as for event reports.
 			backwards := dir == "" || dir == "b"
 			return GetRoomReports(req, rsAPI, from, limit, backwards, req.URL.Query().Get("user_id"), req.URL.Query().Get("room_id"))
+		}),
+	).Methods(http.MethodGet, http.MethodOptions)
+
+	v3mux.Handle("/users/{userID}/report",
+		httputil.MakeAuthAPI("report_user", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			if r := rateLimits.Limit(req, device); r != nil {
+				return *r
+			}
+			vars, err := httputil.URLDecodeMapValues(httputil.Vars(req))
+			if err != nil {
+				return util.ErrorResponse(err)
+			}
+			return ReportUser(req, cfg, device, vars["userID"], rsAPI, userAPI)
+		}),
+	).Methods(http.MethodPost, http.MethodOptions)
+
+	synapseAdminRouter.Handle("/admin/v1/user_reports",
+		httputil.MakeAdminAPI("admin_user_reports", userAPI, func(req *http.Request, device *userapi.Device) util.JSONResponse {
+			from := parseUint64OrDefault(req.URL.Query().Get("from"), 0)
+			limit := parseUint64OrDefault(req.URL.Query().Get("limit"), 100) //nolint:mnd
+			dir := req.URL.Query().Get("dir")
+			// Newest first unless dir=f, as for event reports.
+			backwards := dir == "" || dir == "b"
+			return GetUserReports(req, rsAPI, from, limit, backwards, req.URL.Query().Get("user_id"), req.URL.Query().Get("target_user_id"))
 		}),
 	).Methods(http.MethodGet, http.MethodOptions)
 

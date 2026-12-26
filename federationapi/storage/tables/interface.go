@@ -65,6 +65,10 @@ type FederationJoinedHosts interface {
 	SelectAllJoinedHosts(ctx context.Context) ([]spec.ServerName, error)
 	SelectRoomsWithJoinedHosts(ctx context.Context, afterRoomID string, limit int) ([]string, error)
 	SelectJoinedHostsForRooms(ctx context.Context, roomIDs []string, excludingBlacklisted bool) ([]spec.ServerName, error)
+	InsertRemovedStateEvent(ctx context.Context, txn *sql.Tx, roomID, eventID string) error
+	DeleteRemovedStateEvent(ctx context.Context, txn *sql.Tx, roomID, eventID string) error
+	IsRemovedStateEvent(ctx context.Context, txn *sql.Tx, roomID, eventID string) (bool, error)
+	DeleteRemovedStateEventsForRoom(ctx context.Context, txn *sql.Tx, roomID string) error
 }
 
 type FederationBlacklist interface {

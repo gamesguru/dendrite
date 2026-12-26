@@ -1006,6 +1006,32 @@ func (v *StateResolution) calculateStateAfterManyEvents(
 		return
 	}
 
+	return v.resolveCombinedState(ctx, roomVersion, combined)
+}
+
+// ResolveStateEntries resolves the union of one or more state sets into a
+// single state, using the room's state resolution algorithm for every key the
+// sets disagree on.
+func (v *StateResolution) ResolveStateEntries(
+	ctx context.Context, roomVersion gomatrixserverlib.RoomVersion,
+	sets ...[]types.StateEntry,
+) ([]types.StateEntry, error) {
+	var combined []types.StateEntry
+	for _, set := range sets {
+		combined = append(combined, set...)
+	}
+	resolved, _, _, err := v.resolveCombinedState(ctx, roomVersion, combined)
+	if err != nil {
+		return nil, err
+	}
+	// Resolving conflicts can return the entries without conflicts twice.
+	return resolved[:util.SortAndUnique(stateEntrySorter(resolved))], nil
+}
+
+func (v *StateResolution) resolveCombinedState(
+	ctx context.Context, roomVersion gomatrixserverlib.RoomVersion,
+	combined []types.StateEntry,
+) (state []types.StateEntry, algorithm string, conflictLength int, err error) {
 	// Collect all the entries with the same type and key together.
 	// This is done so findDuplicateStateKeys can work in groups.
 	// We remove duplicates (same type, state key and event NID) too.
@@ -1347,9 +1373,11 @@ func (v *StateResolution) loadStateEvents(
 	result := make([]gomatrixserverlib.PDU, 0, len(entries))
 	eventEntries := make([]types.StateEntry, 0, len(entries))
 	eventNIDs := make(types.EventNIDs, 0, len(entries))
+	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range entries {
 		if e, ok := v.events[entry.EventNID]; ok {
 			result = append(result, e)
+			eventIDMap[e.EventID()] = entry
 		} else {
 			eventEntries = append(eventEntries, entry)
 			eventNIDs = append(eventNIDs, entry.EventNID)
@@ -1363,7 +1391,6 @@ func (v *StateResolution) loadStateEvents(
 	if err != nil {
 		return nil, nil, err
 	}
-	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range eventEntries {
 		event, ok := eventMap(events).lookup(entry.EventNID)
 		if !ok {

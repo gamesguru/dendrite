@@ -101,9 +101,22 @@ var release = Contract{
 // Level 32 marks unfinished sliding-sync positions so cleanup can remove only
 // those. Older builds ignore both changes. Level 33 indexes notary payloads by
 // server and records the server-key migrations; older builds ignore both.
+// Level 34 adds the roomserver_rooms.resync_repair_pending marker and the
+// roomserver_reported_users table; older builds ignore both. Level 35 records
+// whether a delayed event was scheduled through the stable MSC4140 endpoint.
+// An older build ignores the flag and lets anyone holding a delay ID manage
+// any event through the unstable endpoints, including stable ones, so level
+// 35 only rolls back to itself. Level 36 adds the
+// federationsender_removed_state_events table so a redelivered event cannot
+// restore a membership event already removed; older builds ignore it. Level 37
+// indexes syncapi memberships by stream position; older builds ignore it.
+// Level 38 commits repair output in a durable outbox. Older writers cannot
+// drain it before later room output, so rollback stops at level 38. Level 39
+// records pending server-ACL reconciliation alongside repair output; older
+// builds ignore the table, so it rolls back to level 38.
 const (
-	releaseLevel           = 33
-	rollbackToLevel        = 27
+	releaseLevel           = 39
+	rollbackToLevel        = 38
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22
 )

@@ -45,6 +45,8 @@ const getTokenSQL = "" +
 const deleteTokenSQL = "" +
 	"DELETE FROM userapi_registration_tokens WHERE token = $1"
 
+// The update statements use explicit ?N placeholders, which SQLite binds by
+// number: ?1 is always the token.
 const updateTokenUsesAllowedAndExpiryTimeSQL = "" +
 	"UPDATE userapi_registration_tokens SET uses_allowed = ?2, expiry_time = ?3 WHERE token = ?1"
 

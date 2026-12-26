@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,7 +41,9 @@ import (
 const (
 	urlPreviewTimeout     = 20 * time.Second
 	urlPreviewMaxRedirect = 5
-	urlPreviewUserAgent   = "Zendrite URL preview (+https://codefloe.com/pat-s/zendrite)"
+	urlPreviewUserAgent   = "Dendrite (embedbot; facebookexternalhit/1.1; +https://git.nutra.tk)"
+	urlPreviewAccept      = "text/html, application/xhtml+xml, image/webp, image/jpeg, image/png, image/gif;q=0.9, */*;q=0.8"
+	urlPreviewImageAccept = "image/webp, image/jpeg, image/png, image/gif;q=0.8, */*;q=0.5"
 	// UrlPreviewMaxCache bounds the number of cached previews.
 	urlPreviewMaxCache = 4096
 	// UrlPreviewMaxValue truncates long OpenGraph values.
@@ -237,12 +240,24 @@ func (p *URLPreviewer) store(key string, preview map[string]any) {
 
 // get fetches a URL, failing for error statuses.
 func (p *URLPreviewer) get(ctx context.Context, target *url.URL) (*http.Response, error) {
+	return p.getWithAccept(ctx, target, urlPreviewAccept)
+}
+
+func (p *URLPreviewer) getImage(ctx context.Context, target *url.URL) (*http.Response, error) {
+	return p.getWithAccept(ctx, target, urlPreviewImageAccept)
+}
+
+func (p *URLPreviewer) getWithAccept(ctx context.Context, target *url.URL, accept string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", urlPreviewUserAgent)
-	req.Header.Set("Accept", "text/html, application/xhtml+xml, image/*;q=0.9, */*;q=0.8")
+	userAgent := p.cfg.URLPreview.UserAgent
+	if userAgent == "" {
+		userAgent = urlPreviewUserAgent
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", accept)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -267,6 +282,9 @@ func (p *URLPreviewer) fetch(ctx context.Context, target *url.URL, dev *userapi.
 	preview := map[string]any{}
 	switch {
 	case strings.HasPrefix(mediaType, "image/"):
+		if err = p.checkImageContentLength(resp); err != nil {
+			return nil, err
+		}
 		if err = p.addImage(ctx, preview, resp.Body, mediaType, dev); err != nil {
 			return nil, err
 		}
@@ -276,7 +294,7 @@ func (p *URLPreviewer) fetch(ctx context.Context, target *url.URL, dev *userapi.
 		if err != nil {
 			return nil, err
 		}
-		og := parseOpenGraph(reader)
+		og := parseOpenGraphForHost(reader, resp.Request.URL.Hostname())
 		imageURL, hasImage := og["og:image"]
 		delete(og, "og:image")
 		for k, v := range og {
@@ -301,7 +319,7 @@ func (p *URLPreviewer) fetchImage(ctx context.Context, preview map[string]any, b
 	if err = checkPreviewURL(imageURL); err != nil {
 		return err
 	}
-	resp, err := p.get(ctx, imageURL)
+	resp, err := p.getImage(ctx, imageURL)
 	if err != nil {
 		return err
 	}
@@ -310,42 +328,80 @@ func (p *URLPreviewer) fetchImage(ctx context.Context, preview map[string]any, b
 	if !strings.HasPrefix(mediaType, "image/") {
 		return fmt.Errorf("not an image: %q", mediaType)
 	}
+	if err = p.checkImageContentLength(resp); err != nil {
+		return err
+	}
 	return p.addImage(ctx, preview, resp.Body, mediaType, dev)
+}
+
+func (p *URLPreviewer) maxImageBytes() int64 {
+	limit := int64(p.cfg.MaxFileSizeBytes)
+	if limit <= 0 {
+		return int64(config.DefaultMaxFileSizeBytes)
+	}
+	return limit
+}
+
+func (p *URLPreviewer) checkImageContentLength(resp *http.Response) error {
+	limit := p.maxImageBytes()
+	if resp.ContentLength > limit {
+		return fmt.Errorf("image is too large: Content-Length %d exceeds %d bytes", resp.ContentLength, limit)
+	}
+	return nil
+}
+
+func imagePixelsExceed(width, height int, maxPixels int64) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	// Divide rather than multiplying so untrusted image dimensions cannot
+	// overflow int64 and bypass the limit.
+	return int64(width) > maxPixels/int64(height)
 }
 
 // addImage stores an image as local media and describes it in the preview.
 func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, body io.Reader, mediaType string, dev *userapi.Device) error {
 	// Reading one byte more than allowed tells a too large image apart.
-	limit := int64(p.cfg.MaxFileSizeBytes)
-	if limit <= 0 {
-		limit = int64(config.DefaultMaxFileSizeBytes)
+	limit := p.maxImageBytes()
+	limited := &io.LimitedReader{R: body, N: limit + 1}
+	var data bytes.Buffer
+	imageConfig, _, decodeErr := image.DecodeConfig(io.TeeReader(limited, &data))
+	hasImageConfig := decodeErr == nil && imageConfig.Width > 0 && imageConfig.Height > 0
+	if hasImageConfig {
+		maxPixels := p.cfg.URLPreview.MaxPixels()
+		if imagePixelsExceed(imageConfig.Width, imageConfig.Height, maxPixels) {
+			return fmt.Errorf("image dimensions %dx%d exceed max_image_pixels %d", imageConfig.Width, imageConfig.Height, maxPixels)
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(body, limit+1))
-	if err != nil {
+	// DecodeConfig consumes only the image header. Read the rest while
+	// preserving the bytes it already read so accepted images still upload.
+	if _, err := io.Copy(&data, limited); err != nil {
 		return err
 	}
-	if int64(len(data)) > limit {
+	if int64(data.Len()) > limit {
 		return errors.New("image is too large")
 	}
+	imageBytes := data.Bytes()
+
 	r := &uploadRequest{
 		MediaMetadata: &types.MediaMetadata{
 			Origin:        p.cfg.Matrix.ServerName,
 			ContentType:   types.ContentType(mediaType),
-			FileSizeBytes: types.FileSizeBytes(len(data)),
+			FileSizeBytes: types.FileSizeBytes(len(imageBytes)),
 			UploadName:    "preview",
 			UserID:        types.MatrixUserID(dev.UserID),
 		},
 		Logger: util.GetLogger(ctx).WithFields(log.Fields{"user_id": dev.UserID, "purpose": "url_preview"}),
 	}
-	if resErr := r.doUpload(ctx, bytes.NewReader(data), p.cfg, p.db, p.fileStore, p.thumbs); resErr != nil {
+	if resErr := r.doUpload(ctx, bytes.NewReader(imageBytes), p.cfg, p.db, p.fileStore, p.thumbs); resErr != nil {
 		return fmt.Errorf("storing preview image failed with status %d", resErr.Code)
 	}
 	preview["og:image"] = fmt.Sprintf("mxc://%s/%s", p.cfg.Matrix.ServerName, r.MediaMetadata.MediaID)
 	preview["og:image:type"] = mediaType
-	preview["matrix:image:size"] = len(data)
-	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
-		preview["og:image:width"] = cfg.Width
-		preview["og:image:height"] = cfg.Height
+	preview["matrix:image:size"] = len(imageBytes)
+	if hasImageConfig {
+		preview["og:image:width"] = imageConfig.Width
+		preview["og:image:height"] = imageConfig.Height
 	}
 	return nil
 }
@@ -353,6 +409,12 @@ func (p *URLPreviewer) addImage(ctx context.Context, preview map[string]any, bod
 // parseOpenGraph reads the OpenGraph properties of a page's head, falling
 // back to its title and description.
 func parseOpenGraph(r io.Reader) map[string]string {
+	return parseOpenGraphForHost(r, "")
+}
+
+// parseOpenGraphForHost parses a page's metadata, applying site-specific
+// fallbacks based on the final page host.
+func parseOpenGraphForHost(r io.Reader, host string) map[string]string {
 	og := map[string]string{}
 	var title, description string
 	inTitle := false
@@ -360,13 +422,13 @@ func parseOpenGraph(r io.Reader) map[string]string {
 	for {
 		switch tokenizer.Next() {
 		case html.ErrorToken:
-			return finishOpenGraph(og, title, description)
+			return finishOpenGraph(og, title, description, host)
 		case html.StartTagToken, html.SelfClosingTagToken:
 			name, hasAttr := tokenizer.TagName()
 			switch string(name) {
 			case "body":
 				// OpenGraph data lives in the head.
-				return finishOpenGraph(og, title, description)
+				return finishOpenGraph(og, title, description, host)
 			case "title":
 				inTitle = true
 			case "meta":
@@ -410,13 +472,25 @@ func parseOpenGraph(r io.Reader) map[string]string {
 			case "title":
 				inTitle = false
 			case "head":
-				return finishOpenGraph(og, title, description)
+				return finishOpenGraph(og, title, description, host)
 			}
 		}
 	}
 }
 
-func finishOpenGraph(og map[string]string, title, description string) map[string]string {
+func finishOpenGraph(og map[string]string, title, description, host string) map[string]string {
+	// Reddit uses boilerplate community/profile titles and promo descriptions
+	// on post pages while providing the real title and excerpt elsewhere in
+	// the head. Replace them only when there is a useful replacement.
+	if isRedditHost(host) {
+		if current := og["og:description"]; isRedditBoilerplateDescription(current) {
+			delete(og, "og:description")
+		}
+		if current := og["og:title"]; isRedditBoilerplateTitle(current) &&
+			title != "" && !isGenericRedditHTMLTitle(title) {
+			delete(og, "og:title")
+		}
+	}
 	if _, ok := og["og:title"]; !ok && title != "" {
 		og["og:title"] = title
 	}
@@ -424,6 +498,29 @@ func finishOpenGraph(og map[string]string, title, description string) map[string
 		og["og:description"] = description
 	}
 	return og
+}
+
+func isRedditHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return host == "reddit.com" || strings.HasSuffix(host, ".reddit.com")
+}
+
+var redditBoilerplateTitleRE = regexp.MustCompile(`(?i)^from (?:the .+ community|.+?'s profile) on reddit$`)
+
+func isRedditBoilerplateTitle(title string) bool {
+	return redditBoilerplateTitleRE.MatchString(strings.TrimSpace(title))
+}
+
+func isRedditBoilerplateDescription(description string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(description)), "explore this post and more from ")
+}
+
+func isGenericRedditHTMLTitle(title string) bool {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "", "reddit", "reddit - dive into anything":
+		return true
+	}
+	return false
 }
 
 func truncate(value string) string {

@@ -19,6 +19,9 @@ type OutputType string
 const (
 	// OutputTypeNewRoomEvent indicates that the event is an OutputNewRoomEvent.
 	OutputTypeNewRoomEvent OutputType = "new_room_event"
+	// OutputTypeRepairedState indicates that an administrator repaired the
+	// room's current state. No event is new, so nothing should be notified.
+	OutputTypeRepairedState OutputType = "repaired_state"
 	// OutputTypeOldRoomEvent indicates that the event is an OutputOldRoomEvent.
 	OutputTypeOldRoomEvent OutputType = "old_room_event"
 	// OutputTypeNewInviteEvent indicates that the event is an OutputNewInviteEvent.
@@ -90,6 +93,8 @@ type OutputEvent struct {
 	UnPartialStatedRoom *OutputUnPartialStatedRoom `json:"un_partial_stated_room,omitempty"`
 	// The content of the event with type OutputTypeRejectedEvents
 	RejectedEvents *OutputRejectedEvents `json:"rejected_events,omitempty"`
+	// The content of event with type OutputTypeRepairedState
+	RepairedState *OutputRepairedState `json:"repaired_state,omitempty"`
 }
 
 // Type of the OutputNewRoomEvent.
@@ -248,6 +253,10 @@ type OutputRetireInviteEvent struct {
 	// The "membership" of the user after retiring the invite. One of "join"
 	// "leave" or "ban".
 	Membership string
+	// Repaired marks a retirement produced by a state repair. A repaired join
+	// has no corresponding new room event in the output stream, so consumers
+	// must still advance the invite stream for it.
+	Repaired bool `json:"repaired,omitempty"`
 }
 
 // An OutputRedactedEvent is written whenever a redaction has been /validated/.
@@ -309,4 +318,22 @@ type OutputUnPartialStatedRoom struct {
 type OutputRejectedEvents struct {
 	RoomID   string   `json:"room_id"`
 	EventIDs []string `json:"event_ids"`
+}
+
+// OutputRepairedState tells consumers to replace their copy of a room's current
+// state with the one an administrator repaired. It is the whole state rather than
+// a difference, so that a repeated repair fixes a consumer whose copy is stale
+// even if the roomserver's state is already right. Consumers read it with
+// RepairedStateEvents.
+type OutputRepairedState struct {
+	RoomID string `json:"room_id"`
+	// The newest of the room's latest events, which dates the change.
+	LatestEventID string `json:"latest_event_id"`
+	// The event IDs of the room's entire repaired state.
+	StateEventIDs []string `json:"state_event_ids"`
+	// Membership stream updates produced by the repair are delivered with the
+	// state replacement, so a failed or aborted repair cannot publish only one
+	// of them.
+	RetireInviteEvents []OutputRetireInviteEvent `json:"retire_invite_events,omitempty"`
+	NewInviteEvents    []OutputNewInviteEvent    `json:"new_invite_events,omitempty"`
 }

@@ -42,6 +42,10 @@ func Open(ctx context.Context, conMan *sqlutil.Connections, dbProperties *config
 		return nil, err
 	}
 
+	if err = shared.CreateRepairOutputTable(ctx, db); err != nil {
+		return nil, err
+	}
+
 	// Special case, since this migration uses several tables, so it needs to
 	// be sure that all tables are created first.
 	if err = executeMigration(ctx, db); err != nil {
@@ -141,6 +145,9 @@ func (d *Database) create(ctx context.Context, db *sql.DB) error {
 	if err := CreateReportedRoomsTable(db); err != nil {
 		return err
 	}
+	if err := CreateReportedUsersTable(db); err != nil {
+		return err
+	}
 	// Last, as its migration reads the events tables.
 	if err := CreateAnnotationsTable(ctx, db); err != nil {
 		return err
@@ -238,6 +245,10 @@ func (d *Database) prepare(db *sql.DB, writer sqlutil.Writer, cache caching.Room
 	if err != nil {
 		return err
 	}
+	reportedUsers, err := PrepareReportedUsersTable(db)
+	if err != nil {
+		return err
+	}
 
 	d.Database = shared.Database{
 		DB: db,
@@ -268,6 +279,7 @@ func (d *Database) prepare(db *sql.DB, writer sqlutil.Writer, cache caching.Room
 		UserRoomKeyTable:        userRoomKeys,
 		ErasedUsersTable:        erasedUsers,
 		ReportedRoomsTable:      reportedRooms,
+		ReportedUsersTable:      reportedUsers,
 		PartialStateTable:       partialState,
 		ClientTransactionsTable: clientTransactions,
 	}

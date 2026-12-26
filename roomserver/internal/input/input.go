@@ -511,12 +511,17 @@ func (r *Inputer) Start() error {
 	if r.EnableMetrics {
 		prometheus.MustRegister(roomserverInputBackpressure, processRoomEventDuration)
 	}
+	// Restore routing before subscriptions can start processing later events.
+	if err := r.loadPendingRepairOutputs(r.ProcessContext.Context()); err != nil {
+		return fmt.Errorf("loadPendingRepairOutputs: %w", err)
+	}
 	announcements, err := r.subscribeAnnouncements()
 	if err == nil {
 		r.ProcessContext.Go(func() { r.watchAnnouncements(announcements) })
 	}
 
 	r.ProcessContext.Go(r.expireClientTransactions)
+	r.ProcessContext.Go(r.retryRepairOutputs)
 
 	// Make sure that the room consumers have the right config.
 	stream := r.Cfg.Matrix.JetStream.Prefixed(jetstream.InputRoomEvent)

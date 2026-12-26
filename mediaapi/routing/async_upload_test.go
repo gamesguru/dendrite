@@ -90,6 +90,7 @@ func (e *asyncUploadEnv) download(mediaID types.MediaID, query string, pendingUp
 	Download(
 		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, nil, nil,
 		e.remote, e.thumbnails, pendingUploads, false, "", false,
+		nil, nil, nil,
 	)
 	return rec
 }
