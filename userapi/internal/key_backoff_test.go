@@ -290,6 +290,7 @@ func TestDeviceListWaitLeavesTimeForKeyQuery(t *testing.T) {
 	assert.Empty(t, res.Failures)
 	assert.Zero(t, api.keyQueryBackoff.remaining("remote.test"))
 	for _, userID := range client.users {
-		assert.True(t, db.isStale(userID), "the list is still to be fetched by the worker")
+		assert.Eventually(t, func() bool { return db.isStale(userID) }, time.Second, 10*time.Millisecond,
+			"the list is still to be fetched by the worker")
 	}
 }

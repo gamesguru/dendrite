@@ -701,11 +701,16 @@ func (a *UserInternalAPI) queryRemoteKeysOnServer(
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			logrus.WithFields(logrus.Fields{
+			entry := logrus.WithFields(logrus.Fields{
 				logrus.ErrorKey: err,
 				"user_id":       userID,
 				"server":        serverName,
-			}).Error("Failed to manually update device lists for user, falling back to /keys/query")
+			})
+			if errors.Is(err, context.DeadlineExceeded) {
+				entry.Debug("No time left to update device lists for user, falling back to /keys/query")
+			} else {
+				entry.Error("Failed to manually update device lists for user, falling back to /keys/query")
+			}
 			// try to do it via /keys/query
 			devKeys[userID] = []string{}
 			continue

@@ -78,64 +78,6 @@ func newMembershipsTableWithStubCurrentState(t *testing.T, dbType test.DBType, s
 	return tab, db, close
 }
 
-func TestMembershipChangeIndexes(t *testing.T) {
-	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
-		_, db, close := newMembershipsTableWithStubCurrentState(t, dbType, true)
-		defer close()
-		want := []string{
-			"syncapi_membership_history_user_stream_pos_idx",
-			"syncapi_memberships_user_stream_pos_idx",
-		}
-		if dbType == test.DBTypeSQLite {
-			want = append(want,
-				"syncapi_membership_history_stream_pos_idx",
-				"syncapi_memberships_stream_pos_idx",
-			)
-		} else {
-			want = append(want,
-				"syncapi_memberships_stream_pos_idx",
-			)
-		}
-		assertIndexes := func() {
-			var rows *sql.Rows
-			var err error
-			if dbType == test.DBTypePostgres {
-				rows, err = db.Query(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
-			} else {
-				rows, err = db.Query(`SELECT name FROM sqlite_master WHERE type = 'index'`)
-			}
-			require.NoError(t, err)
-			defer func() { require.NoError(t, rows.Close()) }()
-			indexes := make(map[string]bool)
-			for rows.Next() {
-				var name string
-				require.NoError(t, rows.Scan(&name))
-				indexes[name] = true
-			}
-			require.NoError(t, rows.Err())
-			for _, name := range want {
-				require.True(t, indexes[name], "missing index %s", name)
-			}
-		}
-		assertIndexes()
-
-		// Opening an existing database runs membershipsSchema again and should
-		// recreate indexes removed during an earlier database lifetime.
-		for _, name := range []string{want[0], want[1]} {
-			_, err := db.Exec(`DROP INDEX ` + name)
-			require.NoError(t, err)
-		}
-		var err error
-		if dbType == test.DBTypePostgres {
-			_, err = postgres.NewPostgresMembershipsTable(db)
-		} else {
-			_, err = sqlite3.NewSqliteMembershipsTable(db)
-		}
-		require.NoError(t, err)
-		assertIndexes()
-	})
-}
-
 func TestMembershipHistoryBackfillRecoversOverwrittenTransitions(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)

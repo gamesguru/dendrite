@@ -143,15 +143,19 @@ const selectMembershipBeforeSQL = "" +
 // resync stamps the current member event with topological position 0, so a
 // stale invite with a real topology would win. Stream order plus the
 // current-event tie-break gives the membership the room state actually has.
+//
+// The "+" keeps SQLite from choosing the (user_id, stream_pos) index for the
+// order, which would read the user's rows of every room to find the one.
 const selectMembershipCurrentSQL = "" +
 	"SELECT m.membership, m.topological_pos FROM syncapi_memberships m" +
 	" WHERE m.room_id = $1 AND m.user_id = $2" +
-	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
+	" ORDER BY +m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
+// The "+" is there for the same reason as in selectMembershipCurrentSQL.
 const selectMembershipAtStreamSQL = "" +
 	"SELECT m.membership, m.event_id, m.stream_pos, " + isCurrentMemberEventSQL + " FROM syncapi_memberships m" +
-	" WHERE m.room_id = $1 and m.user_id = $2 AND m.stream_pos <= $3" +
-	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
+	" WHERE m.room_id = $1 and m.user_id = $2 AND +m.stream_pos <= $3" +
+	" ORDER BY +m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
 const selectMaxMembershipStreamPositionSQL = "" +
 	"SELECT COALESCE(MAX(stream_pos), 0) FROM syncapi_memberships"

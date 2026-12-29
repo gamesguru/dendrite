@@ -46,10 +46,6 @@ CREATE TABLE IF NOT EXISTS syncapi_memberships (
 
 CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx
     ON syncapi_memberships(stream_pos);
--- Incremental sync looks up a user's own membership changes in a stream
--- range. Keep the stream-only index above for global maximum lookups.
-CREATE INDEX IF NOT EXISTS syncapi_memberships_user_stream_pos_idx
-    ON syncapi_memberships(user_id, stream_pos);
 
 CREATE TABLE IF NOT EXISTS syncapi_membership_history (
     room_id TEXT NOT NULL,
@@ -61,8 +57,6 @@ CREATE TABLE IF NOT EXISTS syncapi_membership_history (
 );
 -- The primary key already serves "stream_pos DESC LIMIT 1" lookups.
 DROP INDEX IF EXISTS syncapi_membership_history_pos_idx;
-CREATE INDEX IF NOT EXISTS syncapi_membership_history_user_stream_pos_idx
-    ON syncapi_membership_history(user_id, stream_pos);
 -- Backfill from the current-state table once, when the history is first
 -- created, so lookups before the upgrade don't fall back to the lossy current
 -- table. The emptiness probe keeps this cheap on every later startup. Builds

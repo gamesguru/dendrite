@@ -46,6 +46,8 @@ var deviceListUpdateCount = prometheus.NewCounterVec(
 
 const requestTimeout = time.Second * 30
 
+const maxConcurrentStaleMarks = 4
+
 var errDeviceListFetchSuperseded = errors.New("device list fetch was superseded by a newer update")
 
 func init() { //nolint:gochecknoinits
@@ -96,6 +98,9 @@ type DeviceListUpdater struct {
 	// against the fetch's check-and-store for that one user.
 	generationMu     sync.Mutex
 	updateGeneration map[string]uint64
+
+	// staleMarks limits how many lists are marked stale at the same time.
+	staleMarks chan struct{}
 
 	db          DeviceListUpdaterDatabase
 	api         DeviceListUpdaterAPI
@@ -208,6 +213,7 @@ func NewDeviceListUpdater(
 		updateGeneration:            make(map[string]uint64),
 		pendingUsers:                make(map[string]struct{}),
 		pendingLocalLists:           make(map[string]map[string]uint64),
+		staleMarks:                  make(chan struct{}, maxConcurrentStaleMarks),
 		db:                          db,
 		api:                         api,
 		producer:                    producer,
@@ -290,7 +296,8 @@ func (u *DeviceListUpdater) bumpUpdateGenerationLocked(userID string) {
 
 // ManualUpdate invalidates the device list for the given user and fetches the latest and tracks it.
 // Blocks until the device list is synced, its server is found to be awaiting a retry, the timeout
-// is reached or ctx is done. The list is marked stale and fetched even if ctx ends first.
+// is reached or ctx is done. The list is marked stale and fetched even if ctx ends first, which
+// is an error if the list was not marked by then.
 func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
 	// A refresh request carries no newer device information, so it does not
 	// supersede a fetch that is already in flight. Discarding that fetch would
@@ -308,22 +315,15 @@ func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName 
 }
 
 func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
-	done := make(chan error, 1)
+	// ctx only limits how long the caller waits, not whether the list is refreshed.
+	marked, notified := make(chan error, 1), make(chan struct{})
 	if !u.process.Go(func() {
-		processCtx := u.process.Context()
-		if supersede {
-			mu := u.mutex(userID)
-			mu.Lock()
-			u.bumpUpdateGenerationLocked(userID)
-			mu.Unlock()
+		defer close(notified)
+		err := u.markStale(u.process.Context(), userID, supersede) //nolint:contextcheck // must outlive the caller
+		marked <- err
+		if err == nil {
+			u.notifyWorkers(u.process.Context(), userID) //nolint:contextcheck // the worker must wake even after a timeout
 		}
-		// The write can block on storage, so keep it outside the per-user lock.
-		if err := u.db.MarkDeviceListStale(processCtx, userID, true); err != nil {
-			done <- fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
-			return
-		}
-		u.notifyWorkers(processCtx, userID)
-		done <- nil
 	}) {
 		if err := u.process.Context().Err(); err != nil {
 			return err
@@ -331,11 +331,39 @@ func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID strin
 		return errors.New("device list updater is shutting down")
 	}
 	select {
-	case err := <-done:
-		return err
+	case err := <-marked:
+		if err != nil {
+			return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
+		}
+	case <-ctx.Done():
+		return fmt.Errorf("still marking device list for %s as stale: %w", userID, ctx.Err())
+	}
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		// The mark succeeded. The caller can use stored keys while the fetch continues.
+	}
+	return nil
+}
+
+func (u *DeviceListUpdater) markStale(ctx context.Context, userID string, supersede bool) error {
+	if supersede {
+		// This alone keeps an older fetch from marking the list fresh, so the
+		// mutex need not be held during the write.
+		mu := u.mutex(userID)
+		mu.Lock()
+		u.bumpUpdateGenerationLocked(userID)
+		mu.Unlock()
+	}
+	// Callers which gave up leave their writes behind. Do not let those take all
+	// the database connections at once.
+	select {
+	case u.staleMarks <- struct{}{}:
+		defer func() { <-u.staleMarks }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	return u.db.MarkDeviceListStale(ctx, userID, true)
 }
 
 // Update blocks until the update has been stored in the database. It blocks primarily for satisfying sytest,

@@ -128,8 +128,8 @@ func TestProduceRoomEventsDeliversCommittedUpdatesDespiteCanceledCaller(t *testi
 		}
 	}()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(nil)
 	result := make(chan error, 1)
 	go func() { result <- producer.ProduceRoomEvents(ctx, "!room:test", []api.OutputEvent{update}) }()
 	select {
