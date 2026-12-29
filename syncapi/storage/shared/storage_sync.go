@@ -214,8 +214,8 @@ func (d *DatabaseTransaction) InviteEventsInRange(ctx context.Context, targetUse
 	return d.Invites.SelectInviteEventsInRange(ctx, d.txn, targetUserID, r)
 }
 
-func (d *DatabaseTransaction) RoomsWithInvitesSince(ctx context.Context, targetUserID string, roomIDs []string, since types.StreamPosition) ([]string, error) {
-	return d.Invites.SelectRoomsWithInvitesSince(ctx, d.txn, targetUserID, roomIDs, since)
+func (d *DatabaseTransaction) RoomsWithInvitesInRange(ctx context.Context, targetUserID string, roomIDs []string, r types.Range) ([]string, error) {
+	return d.Invites.SelectRoomsWithInvitesInRange(ctx, d.txn, targetUserID, roomIDs, r)
 }
 
 func (d *DatabaseTransaction) PeeksInRange(ctx context.Context, userID, deviceID string, r types.Range) (peeks []types.Peek, err error) {

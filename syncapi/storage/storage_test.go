@@ -1223,7 +1223,7 @@ func TestSendToDeviceBehaviour(t *testing.T) {
 	})
 }
 
-func TestRoomsWithInvitesSinceSnapshotSQLite(t *testing.T) {
+func TestRoomsWithInvitesInRangeSnapshotSQLite(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		if dbType != test.DBTypeSQLite {
 			t.Skip("SQLite-specific regression test")
@@ -1277,12 +1277,47 @@ func TestRoomsWithInvitesSinceSnapshotSQLite(t *testing.T) {
 		}
 
 		WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
-			got, err := snapshot.RoomsWithInvitesSince(ctx, alice.ID, []string{room1.ID, room2.ID, room3.ID}, pos1)
+			got, err := snapshot.RoomsWithInvitesInRange(ctx, alice.ID, []string{room1.ID, room2.ID, room3.ID}, types.Range{From: pos1, To: math.MaxInt64})
 			if err != nil {
-				t.Fatalf("RoomsWithInvitesSince returned error: %s", err)
+				t.Fatalf("RoomsWithInvitesInRange returned error: %s", err)
 			}
 			assert.ElementsMatch(t, []string{room2.ID}, got)
 		})
+	})
+}
+
+// Retiring an invite moves it to a new position, which for an accepted invite
+// is beyond the position that sync responses return. The room must not count as
+// changed until they reach it, or it is sent again on every request.
+func TestRetiredInviteIsOnlyInRangeOnce(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, close := MustCreateDatabase(t, dbType)
+		defer close()
+		alice, bob := test.NewUser(t), test.NewUser(t)
+		aliceUserID, err := spec.NewUserID(alice.ID, true)
+		require.NoError(t, err)
+		room := test.NewRoom(t, bob)
+		invite := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Invite}, test.WithStateKey(alice.ID))
+		invite.UserID = *aliceUserID
+		invited, _, err := db.AddInviteEvent(ctx, invite)
+		require.NoError(t, err)
+
+		requireRooms := func(from, to types.StreamPosition, want ...string) {
+			t.Helper()
+			WithSnapshot(t, db, func(snapshot storage.DatabaseTransaction) {
+				got, rangeErr := snapshot.RoomsWithInvitesInRange(ctx, alice.ID, []string{room.ID}, types.Range{From: from, To: to})
+				require.NoError(t, rangeErr)
+				require.ElementsMatch(t, want, got)
+			})
+		}
+		requireRooms(invited-1, invited, room.ID)
+
+		retired, err := db.RetireInviteEvent(ctx, invite.EventID(), room.ID)
+		require.NoError(t, err)
+		require.Greater(t, retired, invited)
+		requireRooms(invited, invited)
+		requireRooms(invited, retired, room.ID)
+		requireRooms(retired, retired+1)
 	})
 }
 

@@ -60,22 +60,22 @@ const selectInviteEventsInRangeSQL = "" +
 const selectMaxInviteIDSQL = "" +
 	"SELECT MAX(id) FROM syncapi_invite_events"
 
-const selectRoomsWithInvitesSinceSQL = "" +
+const selectRoomsWithInvitesInRangeSQL = "" +
 	"SELECT DISTINCT room_id FROM syncapi_invite_events" +
-	" WHERE target_user_id = $1 AND room_id = ANY($2) AND id > $3"
+	" WHERE target_user_id = $1 AND room_id = ANY($2) AND id > $3 AND id <= $4"
 
 const purgeInvitesSQL = "" +
 	"DELETE FROM syncapi_invite_events WHERE room_id = $1"
 
 type inviteEventsStatements struct {
-	insertInviteEventStmt           *sql.Stmt
-	insertRetiredInviteEventStmt    *sql.Stmt
-	selectInviteEventRetirementStmt *sql.Stmt
-	selectInviteEventsInRangeStmt   *sql.Stmt
-	deleteInviteEventStmt           *sql.Stmt
-	selectMaxInviteIDStmt           *sql.Stmt
-	selectRoomsWithInvitesSinceStmt *sql.Stmt
-	purgeInvitesStmt                *sql.Stmt
+	insertInviteEventStmt             *sql.Stmt
+	insertRetiredInviteEventStmt      *sql.Stmt
+	selectInviteEventRetirementStmt   *sql.Stmt
+	selectInviteEventsInRangeStmt     *sql.Stmt
+	deleteInviteEventStmt             *sql.Stmt
+	selectMaxInviteIDStmt             *sql.Stmt
+	selectRoomsWithInvitesInRangeStmt *sql.Stmt
+	purgeInvitesStmt                  *sql.Stmt
 }
 
 // NewPostgresInvitesTable creates the invites table if needed, applies the
@@ -102,7 +102,7 @@ func NewPostgresInvitesTable(ctx context.Context, db *sql.DB) (tables.Invites, e
 		{&s.selectInviteEventsInRangeStmt, selectInviteEventsInRangeSQL},
 		{&s.deleteInviteEventStmt, deleteInviteEventSQL},
 		{&s.selectMaxInviteIDStmt, selectMaxInviteIDSQL},
-		{&s.selectRoomsWithInvitesSinceStmt, selectRoomsWithInvitesSinceSQL},
+		{&s.selectRoomsWithInvitesInRangeStmt, selectRoomsWithInvitesInRangeSQL},
 		{&s.purgeInvitesStmt, purgeInvitesSQL},
 	}.Prepare(db)
 }
@@ -253,18 +253,19 @@ func (s *inviteEventsStatements) SelectMaxInviteID(
 	return
 }
 
-// SelectRoomsWithInvitesSince returns a list of room IDs that have invite events with stream position > since
+// SelectRoomsWithInvitesInRange returns the rooms with an invite, or a retired
+// invite, for the user in the range (r.From, r.To].
 // This is used for incremental sync to filter rooms that haven't had invite changes.
-func (s *inviteEventsStatements) SelectRoomsWithInvitesSince(
+func (s *inviteEventsStatements) SelectRoomsWithInvitesInRange(
 	ctx context.Context, txn *sql.Tx,
-	targetUserID string, roomIDs []string, since types.StreamPosition,
+	targetUserID string, roomIDs []string, r types.Range,
 ) ([]string, error) {
-	stmt := sqlutil.TxStmt(txn, s.selectRoomsWithInvitesSinceStmt)
-	rows, err := stmt.QueryContext(ctx, targetUserID, roomIDs, since)
+	stmt := sqlutil.TxStmt(txn, s.selectRoomsWithInvitesInRangeStmt)
+	rows, err := stmt.QueryContext(ctx, targetUserID, roomIDs, r.From, r.To)
 	if err != nil {
 		return nil, err
 	}
-	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithInvitesSince: rows.close() failed")
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithInvitesInRange: rows.close() failed")
 
 	var result []string
 	for rows.Next() {
