@@ -140,21 +140,6 @@ func laggingRooms(roomStates map[string]types.RoomStreamState, since types.Strea
 	return lagging
 }
 
-// effectiveTimelineLimit returns the timeline limit to remember for a room that
-// was just sent. As in Synapse, a lower limit is only recorded once it has left
-// events out. Until then the client still holds everything the higher limit gave
-// it, and going back to that limit must not resend, and so reset, its timeline.
-func effectiveTimelineLimit(previous *types.SlidingSyncRoomConfig, limit int, sent *types.SlidingRoomData) int {
-	if previous == nil || previous.TimelineLimit <= limit {
-		return limit
-	}
-	// Without a timeline there is no telling whether events were left out.
-	if limit <= 0 || sent.Limited || sent.Initial {
-		return limit
-	}
-	return previous.TimelineLimit
-}
-
 // determineRoomStreamState determines the RoomStreamState for a room based on connection state
 // This is used to drive incremental sync behavior (initial vs live vs previously).
 // CRITICAL: Detects membership transitions (like v3 sync's NewlyJoined) to properly handle
@@ -1251,13 +1236,7 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			} else {
 				// Also query for rooms with invite changes
 				// Invites are tracked separately in InvitePosition stream
-				// Stop at the position this response will return. Accepting an invite
-				// moves it to a new position that the notifier is not told about, so
-				// without an upper bound the room counts as changed on every request.
-				roomsWithInviteChanges, inviteChangesErr := filterSnapshot.RoomsWithInvitesInRange(ctx, device.UserID, candidateRoomIDs, types.Range{
-					From: since.StreamToken.InvitePosition,
-					To:   currentPos.InvitePosition,
-				})
+				roomsWithInviteChanges, inviteChangesErr := filterSnapshot.RoomsWithInvitesSince(ctx, device.UserID, candidateRoomIDs, since.StreamToken.InvitePosition)
 				if inviteChangesErr != nil {
 					logrus.WithError(inviteChangesErr).Error("[V4_SYNC] Failed to filter invite changed rooms")
 					// Continue with just PDU filtering
@@ -1698,21 +1677,20 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 				}
 			}
 			if requiredStateID != 0 {
-				timelineLimit := effectiveTimelineLimit(connState.PreviousRoomConfigs[roomID], config.TimelineLimit, roomData)
-				if configErr := rp.db.UpdateRoomConfig(ctx, connState.ConnectionPosition, roomID, timelineLimit, requiredStateID); configErr != nil {
+				if configErr := rp.db.UpdateRoomConfig(ctx, connState.ConnectionPosition, roomID, config.TimelineLimit, requiredStateID); configErr != nil {
 					if ctx.Err() != nil {
 						break populate
 					}
 					logrus.WithError(configErr).WithFields(logrus.Fields{
 						"room_id":           roomID,
-						"timeline_limit":    timelineLimit,
+						"timeline_limit":    config.TimelineLimit,
 						"required_state_id": requiredStateID,
 					}).Error("[V4_STATE_DEBUG] Failed to persist room config")
 					// Continue anyway - this is not fatal
 				} else {
 					logrus.WithFields(logrus.Fields{
 						"room_id":           roomID,
-						"timeline_limit":    timelineLimit,
+						"timeline_limit":    config.TimelineLimit,
 						"required_state_id": requiredStateID,
 					}).Debug("[V4_STATE_DEBUG] Persisted room config for timeline expansion tracking")
 				}
@@ -2633,9 +2611,7 @@ func (rp *RequestPool) acknowledgeInterruptLists(
 		}
 		requiredStateID, err := rp.db.GetOrCreateRequiredStateID(ctx, connState.ConnectionKey, requiredStateJSON)
 		if err == nil {
-			sent := resp.Rooms[roomID]
-			timelineLimit := effectiveTimelineLimit(connState.PreviousRoomConfigs[roomID], config.TimelineLimit, &sent)
-			err = rp.db.UpdateRoomConfig(ctx, position, roomID, timelineLimit, requiredStateID)
+			err = rp.db.UpdateRoomConfig(ctx, position, roomID, config.TimelineLimit, requiredStateID)
 		}
 		if err != nil {
 			logrus.WithError(err).WithField("room_id", roomID).Warn("[V4_SYNC] Failed to save room config for timeout response")
