@@ -101,7 +101,7 @@ func (r *Queryer) QueryStateAfterEvents(
 	if err != nil {
 		return err
 	}
-	if info == nil || info.IsStub() {
+	if info == nil || (info.IsStub() && !request.AllowStubRoom) {
 		return nil
 	}
 

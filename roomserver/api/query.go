@@ -74,6 +74,10 @@ type QueryStateAfterEventsRequest struct {
 	// The state key tuples to fetch from the state. If none are specified then
 	// the entire resolved room state will be returned.
 	StateToFetch []gomatrixserverlib.StateKeyTuple `json:"state_to_fetch"`
+	// Answer for a room that has stored events but no current state yet, as
+	// during a federated join. Without this such a room is reported as not
+	// existing.
+	AllowStubRoom bool `json:"allow_stub_room,omitempty"`
 }
 
 // QueryStateAfterEventsResponse is a response to QueryStateAfterEvents.

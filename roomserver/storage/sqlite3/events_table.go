@@ -48,11 +48,15 @@ CREATE INDEX IF NOT EXISTS roomserver_event_state_key_nid_idx ON roomserver_even
 
 `
 
+// Accepting an event that was rejected clears its state snapshot. The snapshot
+// may have been calculated from prev events that were rejected with it, in which
+// case it leaves out their state changes and must be calculated again.
 const insertEventSQL = `
 	INSERT INTO roomserver_events (room_nid, event_type_nid, event_state_key_nid, event_id, auth_event_nids, depth, is_rejected)
 	  VALUES ($1, $2, $3, $4, $5, $6, $7)
 	  ON CONFLICT DO UPDATE
-	  SET is_rejected = $7 WHERE is_rejected = 1
+	  SET is_rejected = $7, state_snapshot_nid = CASE WHEN $7 THEN state_snapshot_nid ELSE 0 END
+	  WHERE is_rejected = 1
 	  RETURNING event_nid, state_snapshot_nid;
 `
 

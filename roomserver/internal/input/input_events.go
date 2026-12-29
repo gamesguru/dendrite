@@ -379,6 +379,14 @@ func (r *Inputer) processRoomEvent(
 		if !isRejected && !hasPartialState {
 			for _, knownEvent := range knownEvents {
 				if knownEvent.Rejected {
+					// Old events fetched to fill a gap must not inherit a
+					// permanent rejection from an auth event that was itself
+					// rejected while the room was being created or joined. The
+					// dependent event cannot be validated until that auth event
+					// has been accepted, so leave it unstored for a later retry.
+					if input.Kind == api.KindOld {
+						return fmt.Errorf("auth event %s was rejected: %w", knownEvent.EventID(), errStateUnavailable)
+					}
 					isRejected = true
 					rejectionErr = fmt.Errorf("auth event %s was rejected", knownEvent.EventID())
 					break
@@ -1010,6 +1018,12 @@ func (r *Inputer) processStateBefore(
 			RoomID:       event.RoomID().String(),
 			PrevEventIDs: event.PrevEventIDs(),
 			StateToFetch: tuplesNeeded,
+			// The resident server can send our own join back to us before the
+			// join has finished. The history fetched for it is processed while
+			// the room has no current state, but the state before each event is
+			// known from its prev events. Rejecting it would be permanent, and
+			// would reject every later event that cites it too.
+			AllowStubRoom: input.Kind == api.KindOld,
 		}
 		stateBeforeRes := &api.QueryStateAfterEventsResponse{}
 		if err = r.Queryer.QueryStateAfterEvents(ctx, stateBeforeReq, stateBeforeRes); err != nil {
