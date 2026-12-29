@@ -308,19 +308,34 @@ func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName 
 }
 
 func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
-	mu := u.mutex(userID)
-	mu.Lock()
-	if supersede {
-		u.bumpUpdateGenerationLocked(userID)
+	done := make(chan error, 1)
+	if !u.process.Go(func() {
+		processCtx := u.process.Context()
+		if supersede {
+			mu := u.mutex(userID)
+			mu.Lock()
+			u.bumpUpdateGenerationLocked(userID)
+			mu.Unlock()
+		}
+		// The write can block on storage, so keep it outside the per-user lock.
+		if err := u.db.MarkDeviceListStale(processCtx, userID, true); err != nil {
+			done <- fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
+			return
+		}
+		u.notifyWorkers(processCtx, userID)
+		done <- nil
+	}) {
+		if err := u.process.Context().Err(); err != nil {
+			return err
+		}
+		return errors.New("device list updater is shutting down")
 	}
-	// ctx only limits how long the caller waits, not whether the list is refreshed.
-	err := u.db.MarkDeviceListStale(context.WithoutCancel(ctx), userID, true)
-	mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	u.notifyWorkers(ctx, userID)
-	return nil
 }
 
 // Update blocks until the update has been stored in the database. It blocks primarily for satisfying sytest,

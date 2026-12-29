@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
@@ -90,4 +91,60 @@ func TestRepairMarkerSurvivesUncommittedOutbox(t *testing.T) {
 	committed = true
 	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", []api.OutputEvent{later}))
 	require.Equal(t, []api.OutputEvent{repair, later}, publisher.output)
+}
+
+func TestProduceRoomEventsCanCancelWhileWaitingForRepairLock(t *testing.T) {
+	producer := &RoomEventProducer{
+		FlushPendingRepair: func(context.Context, string, func(string, []api.OutputEvent) error) (bool, error) {
+			return false, nil
+		},
+	}
+	lock := producer.roomLock("!room:test")
+	lock.Lock()
+	defer lock.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.ErrorIs(t, producer.ProduceRoomEvents(ctx, "!room:test", nil), context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+}
+
+func TestProduceRoomEventsDeliversCommittedUpdatesDespiteCanceledCaller(t *testing.T) {
+	publisher := &repairPublisher{}
+	producer := &RoomEventProducer{
+		Topic: "output", JetStream: publisher,
+		FlushPendingRepair: func(context.Context, string, func(string, []api.OutputEvent) error) (bool, error) {
+			return false, nil
+		},
+	}
+	update := api.OutputEvent{Type: api.OutputTypeRetireInviteEvent, RetireInviteEvent: &api.OutputRetireInviteEvent{EventID: "$later"}}
+	lock := producer.roomLock("!room:test")
+	lock.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			lock.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := make(chan error, 1)
+	go func() { result <- producer.ProduceRoomEvents(ctx, "!room:test", []api.OutputEvent{update}) }()
+	select {
+	case err := <-result:
+		t.Fatalf("committed update returned before the room lock was available: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	lock.Unlock()
+	unlocked = true
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("committed update did not deliver after the room lock was released")
+	}
+	require.Equal(t, []api.OutputEvent{update}, publisher.output)
 }

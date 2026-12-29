@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
@@ -96,14 +97,36 @@ func (r *RoomEventProducer) roomLock(roomID string) *sync.Mutex {
 // updates. Do not call it while holding a room updater: the delivery needs a
 // database connection besides the updater's. Use ProduceLockedRoomEvents there.
 func (r *RoomEventProducer) ProduceRoomEvents(ctx context.Context, roomID string, updates []api.OutputEvent) error {
+	lockCtx := ctx
 	if len(updates) > 0 {
 		// The updates describe changes which are already committed, so they must
 		// not be lost because the caller goes away while a repair is delivered.
 		ctx = process.Lifetime(ctx)
+		// Waiting for the room lock must not depend on the caller either. The
+		// original blocking lock did not observe shutdown cancellation.
+		lockCtx = context.WithoutCancel(ctx)
 	}
 	if r.FlushPendingRepair != nil {
 		lock := r.roomLock(roomID)
-		lock.Lock()
+		if err := lockCtx.Err(); err != nil {
+			return err
+		}
+		locked := lock.TryLock()
+		if !locked {
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for !locked {
+				select {
+				case <-lockCtx.Done():
+					return lockCtx.Err()
+				case <-ticker.C:
+					if err := lockCtx.Err(); err != nil {
+						return err
+					}
+					locked = lock.TryLock()
+				}
+			}
+		}
 		defer lock.Unlock()
 		if r.HasPendingRepair(roomID) {
 			flushed, err := r.FlushPendingRepair(ctx, roomID, r.produceRoomEvents)

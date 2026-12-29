@@ -55,6 +55,7 @@ type mockDeviceListUpdaterDatabase struct {
 	staleUsers   map[string]bool
 	localKeys    map[string][]api.DeviceMessage
 	prevIDsExist func(string, []int64) bool
+	markStale    func(context.Context, string, bool) error
 	storedKeys   []api.DeviceMessage
 	mu           sync.Mutex // protect staleUsers
 }
@@ -114,10 +115,57 @@ func (d *mockDeviceListUpdaterDatabase) StaleDeviceLists(ctx context.Context, do
 
 // MarkDeviceListStale sets the stale bit for this user to isStale.
 func (d *mockDeviceListUpdaterDatabase) MarkDeviceListStale(ctx context.Context, userID string, isStale bool) error {
+	if d.markStale != nil {
+		if err := d.markStale(ctx, userID, isStale); err != nil {
+			return err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.staleUsers[userID] = isStale
 	return nil
+}
+
+func TestManualUpdateCanReturnWhileStaleWriteIsBlocked(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	db := &mockDeviceListUpdaterDatabase{
+		staleUsers: make(map[string]bool),
+		markStale: func(context.Context, string, bool) error {
+			close(writeStarted)
+			<-releaseWrite
+			return nil
+		},
+	}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, nil, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+	updater.workerChans[0] = make(chan spec.ServerName, 1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- updater.ManualUpdate(ctx, "remote.test", userID) }()
+	<-writeStarted
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("ManualUpdate did not return when its context expired")
+	}
+
+	mu := updater.mutex(userID)
+	require.True(t, mu.TryLock(), "a blocked stale write must not hold the per-user mutex")
+	mu.Unlock()
+	close(releaseWrite)
+	require.Eventually(t, func() bool { return db.isStale(userID) }, 5*time.Second, 10*time.Millisecond,
+		"the abandoned stale write must still finish in the background")
+	select {
+	case serverName := <-updater.workerChans[0]:
+		require.EqualValues(t, "remote.test", serverName)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the abandoned update did not wake a worker")
+	}
+	updater.clearChannel(userID)
 }
 
 func (d *mockDeviceListUpdaterDatabase) isStale(userID string) bool {

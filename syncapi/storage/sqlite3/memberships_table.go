@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS syncapi_membership_history (
 DROP INDEX IF EXISTS syncapi_membership_history_pos_idx;
 CREATE INDEX IF NOT EXISTS syncapi_membership_history_stream_pos_idx ON syncapi_membership_history (stream_pos);
 CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx ON syncapi_memberships (stream_pos);
+-- Incremental sync looks up a user's own membership changes in a stream range.
+CREATE INDEX IF NOT EXISTS syncapi_membership_history_user_stream_pos_idx ON syncapi_membership_history (user_id, stream_pos);
+CREATE INDEX IF NOT EXISTS syncapi_memberships_user_stream_pos_idx ON syncapi_memberships (user_id, stream_pos);
 -- Backfill from the current-state table so lookups before the upgrade don't
 -- fall back to the lossy current table. Catch up rows beyond the history floor
 -- on later startups as well. That recovers only the latest transition per
@@ -388,7 +391,7 @@ func (s *membershipsStatements) SelectMembershipForUserAtStreamPosition(
 }
 
 // SelectRoomsWithMembershipChange picks the rooms out of the result, as SQLite
-// limits the number of variables and has an index on the stream position.
+// limits the number of variables and has an index on user and stream position.
 func (s *membershipsStatements) SelectRoomsWithMembershipChange(
 	ctx context.Context, txn *sql.Tx, userID string, roomIDs []string, after, upTo types.StreamPosition,
 ) ([]string, error) {
