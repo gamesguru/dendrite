@@ -1938,7 +1938,10 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 			// Backfill is best effort: fall back to the events we have locally.
 			util.GetLogger(r.ctx).WithError(err).Warn("Backfill failed, returning only local events")
 		case incomplete && len(pdus) == 0:
-			return nil, errBackwardBackfillIncomplete
+			// Backfill is best effort. Keep the local page and leave the
+			// extremity open so a later request can retry the gap.
+			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
+				Warn("Backfill made no progress, returning only local events")
 		default:
 			if incomplete {
 				util.GetLogger(r.ctx).WithField("room_id", r.roomID).
@@ -2050,15 +2053,14 @@ func (r *messagesReq) backfillBackwardUntilComplete(
 			return events, true, nil
 		}
 		if key := extremitiesKey(backwardExtremities); key == prevKey {
-			// The round stored events but the frontier did not move, for
-			// example because the missing events fail authorization. Repeating
-			// it would refetch the same batch, and so would every retry of this
-			// request, so asking the client to retry would block the stored
-			// history for good. Return what there is. The extremity remains, so
-			// a later request that reaches the gap tries to fill it again.
+			// The frontier did not move, for example because the missing events
+			// fail authorization. Return what there is, but keep the result
+			// incomplete so an empty page does not mistake this stalled frontier
+			// for the beginning of room history. The extremity remains, so a
+			// later request can retry the gap.
 			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
 				Warn("backfillBackwardUntilComplete: no progress, returning history with a gap")
-			return events, false, nil
+			return events, true, nil
 		} else {
 			prevKey = key
 		}
