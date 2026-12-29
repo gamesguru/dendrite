@@ -241,6 +241,12 @@ func (u *RoomUpdater) EventStateKeyNIDs(
 	return u.d.eventStateKeyNIDs(ctx, u.txn, eventStateKeys)
 }
 
+func (u *RoomUpdater) EventStateKeys(
+	ctx context.Context, eventStateKeyNIDs []types.EventStateKeyNID,
+) (map[types.EventStateKeyNID]string, error) {
+	return u.d.eventStateKeys(ctx, u.txn, eventStateKeyNIDs)
+}
+
 func (u *RoomUpdater) RoomInfo(ctx context.Context, roomID string) (*types.RoomInfo, error) {
 	return u.d.roomInfo(ctx, u.txn, roomID)
 }
@@ -249,6 +255,36 @@ func (u *RoomUpdater) EventIDs(
 	ctx context.Context, eventNIDs []types.EventNID,
 ) (map[types.EventNID]string, error) {
 	return u.d.EventsTable.BulkSelectEventID(ctx, u.txn, eventNIDs)
+}
+
+// StateEntriesForEventIDs looks up state entries through the updater's
+// transaction when it has one, so holding the room lock does not need a second
+// connection from the pool.
+func (u *RoomUpdater) StateEntriesForEventIDs(
+	ctx context.Context, eventIDs []string, excludeRejected bool,
+) ([]types.StateEntry, error) {
+	return u.d.EventsTable.BulkSelectStateEventByID(ctx, u.txn, eventIDs, excludeRejected)
+}
+
+// RepairOutputPending reports whether a committed repair output notice is
+// waiting to be delivered. It uses the updater's transaction when there is one
+// so the check does not need another connection while the room is locked.
+func (u *RoomUpdater) RepairOutputPending(ctx context.Context, roomID string) (bool, error) {
+	var one int
+	var row *sql.Row
+	if u.txn != nil {
+		row = u.txn.QueryRowContext(ctx, `SELECT 1 FROM roomserver_repair_output WHERE room_id = $1 LIMIT 1`, roomID)
+	} else {
+		row = u.d.DB.QueryRowContext(ctx, `SELECT 1 FROM roomserver_repair_output WHERE room_id = $1 LIMIT 1`, roomID)
+	}
+	err := row.Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (u *RoomUpdater) BulkSelectSnapshotsFromEventIDs(ctx context.Context, eventIDs []string) (map[types.StateSnapshotNID][]string, error) {

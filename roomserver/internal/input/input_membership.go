@@ -61,7 +61,7 @@ func (r *Inputer) UpdateMemberships(
 	for _, change := range changes {
 		stateKeyNIDs = append(stateKeyNIDs, change.EventStateKeyNID)
 	}
-	stateKeys, keyErr := r.DB.EventStateKeys(ctx, stateKeyNIDs)
+	stateKeys, keyErr := updater.EventStateKeys(ctx, stateKeyNIDs)
 	if keyErr != nil {
 		logrus.WithError(keyErr).Debug("Failed to resolve membership state keys for logging")
 	}

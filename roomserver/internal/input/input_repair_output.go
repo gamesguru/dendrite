@@ -7,6 +7,7 @@ package input
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/state"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -33,7 +35,39 @@ func (r *Inputer) FlushRepairOutput(ctx context.Context, roomID string) error {
 	// Callers explicitly request a flush, including recovery after a restart
 	// or an earlier failed delivery, so do not rely on cached routing alone.
 	r.OutputProducer.MarkRepairPending(roomID)
-	return r.OutputProducer.ProduceRoomEvents(roomID, nil)
+	return r.OutputProducer.ProduceRoomEvents(ctx, roomID, nil)
+}
+
+// LockRoomForOutput returns the room's updater once every committed repair of the
+// room has been delivered, so that output produced under the lock cannot overtake
+// one. Delivering needs a connection of its own, and on PostgreSQL the updater
+// already holds one. The room is therefore unlocked first, or updaters could use
+// up the pool while waiting for each other. Publish using
+// ProduceLockedRoomEvents while holding the returned updater.
+func (r *Inputer) LockRoomForOutput(ctx context.Context, roomInfo *types.RoomInfo, roomID string) (*shared.RoomUpdater, error) {
+	for {
+		updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+		if err != nil {
+			return nil, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+		}
+		// Repairs are marked before they commit, which needs this lock, so a room
+		// without the marker has nothing to deliver.
+		if r.OutputProducer == nil || !r.OutputProducer.HasPendingRepair(roomID) {
+			return updater, nil
+		}
+		pending, err := updater.RepairOutputPending(ctx, roomID)
+		if err != nil {
+			err = fmt.Errorf("updater.RepairOutputPending: %w", err)
+		} else if !pending {
+			return updater, nil
+		}
+		if err = errors.Join(err, updater.Rollback()); err != nil {
+			return nil, err
+		}
+		if err = r.FlushRepairOutput(ctx, roomID); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (r *Inputer) loadPendingRepairOutputs(ctx context.Context) error {

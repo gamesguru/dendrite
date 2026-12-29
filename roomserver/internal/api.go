@@ -95,9 +95,9 @@ func NewRoomserverAPI(
 		Topic:     zendriteCfg.Global.JetStream.Prefixed(jetstream.OutputRoomEvent),
 		JetStream: js,
 		ACLs:      serverACLs,
-		FlushPendingRepair: func(roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
+		FlushPendingRepair: func(ctx context.Context, roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
 			flushed := false
-			err := roomserverDB.FlushRepairOutput(processContext.Context(), roomID, func(id string, output []api.OutputEvent) error {
+			err := roomserverDB.FlushRepairOutput(ctx, roomID, func(id string, output []api.OutputEvent) error {
 				flushed = true
 				return publish(id, output)
 			})
@@ -363,7 +363,7 @@ func (r *RoomserverInternalAPI) HandleInvite(
 	if err != nil {
 		return err
 	}
-	return r.OutputProducer.ProduceRoomEvents(inviteEvent.RoomID().String(), outputEvents)
+	return r.OutputProducer.ProduceRoomEvents(ctx, inviteEvent.RoomID().String(), outputEvents)
 }
 
 func (r *RoomserverInternalAPI) RetractPendingMembership(
@@ -373,7 +373,7 @@ func (r *RoomserverInternalAPI) RetractPendingMembership(
 	if err != nil || !applied {
 		return applied, err
 	}
-	return true, r.OutputProducer.ProduceRoomEvents(event.RoomID().String(), outputEvents)
+	return true, r.OutputProducer.ProduceRoomEvents(ctx, event.RoomID().String(), outputEvents)
 }
 
 func (r *RoomserverInternalAPI) PerformCreateRoom(
@@ -402,7 +402,7 @@ func (r *RoomserverInternalAPI) PerformLeave(
 	if len(outputEvents) == 0 {
 		return nil
 	}
-	return r.OutputProducer.ProduceRoomEvents(req.RoomID, outputEvents)
+	return r.OutputProducer.ProduceRoomEvents(ctx, req.RoomID, outputEvents)
 }
 
 func (r *RoomserverInternalAPI) PerformKnock(
@@ -414,7 +414,7 @@ func (r *RoomserverInternalAPI) PerformKnock(
 		return "", err
 	}
 	if len(outputEvents) > 0 {
-		if err = r.OutputProducer.ProduceRoomEvents(roomID, outputEvents); err != nil {
+		if err = r.OutputProducer.ProduceRoomEvents(ctx, roomID, outputEvents); err != nil {
 			return "", err
 		}
 	}
@@ -751,7 +751,7 @@ func (r *RoomserverInternalAPI) NotifyUnPartialStated(roomID string) {
 		},
 	}
 
-	if err := r.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{outputEvent}); err != nil {
+	if err := r.OutputProducer.ProduceRoomEvents(ctx, roomID, []api.OutputEvent{outputEvent}); err != nil {
 		logrus.WithError(err).WithField("room_id", roomID).Error("Failed to produce un-partial-stated room event")
 		release()
 		return

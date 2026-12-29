@@ -6,6 +6,7 @@
 package producers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -39,7 +40,7 @@ func TestPendingRepairBlocksLaterOutputUntilAcknowledged(t *testing.T) {
 	pending, failAck := true, true
 	producer := &RoomEventProducer{
 		Topic: "output", JetStream: publisher,
-		FlushPendingRepair: func(roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
+		FlushPendingRepair: func(_ context.Context, roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
 			if !pending {
 				return false, nil
 			}
@@ -54,17 +55,17 @@ func TestPendingRepairBlocksLaterOutputUntilAcknowledged(t *testing.T) {
 		},
 	}
 	// Output without a pending repair does not query the outbox.
-	require.NoError(t, producer.ProduceRoomEvents("!other:test", []api.OutputEvent{later}))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!other:test", []api.OutputEvent{later}))
 	require.Equal(t, []api.OutputEvent{later}, publisher.output)
 	publisher.output = nil
 
 	producer.MarkRepairPending("!room:test")
-	require.Error(t, producer.ProduceRoomEvents("!room:test", []api.OutputEvent{later}))
+	require.Error(t, producer.ProduceRoomEvents(t.Context(), "!room:test", []api.OutputEvent{later}))
 	require.Equal(t, []api.OutputEvent{repair}, publisher.output)
 	failAck = false
-	require.NoError(t, producer.ProduceRoomEvents("!room:test", []api.OutputEvent{later}))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", []api.OutputEvent{later}))
 	require.Equal(t, []api.OutputEvent{repair, repair, later}, publisher.output)
-	require.NoError(t, producer.ProduceRoomEvents("!room:test", nil))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", nil))
 	require.Len(t, publisher.output, 3)
 }
 
@@ -77,7 +78,7 @@ func TestRepairMarkerSurvivesUncommittedOutbox(t *testing.T) {
 	later := api.OutputEvent{Type: api.OutputTypeRetireInviteEvent, RetireInviteEvent: &api.OutputRetireInviteEvent{EventID: "$later"}}
 	producer := &RoomEventProducer{
 		Topic: "output", JetStream: publisher,
-		FlushPendingRepair: func(roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
+		FlushPendingRepair: func(_ context.Context, roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
 			if !committed {
 				return false, nil
 			}
@@ -85,8 +86,8 @@ func TestRepairMarkerSurvivesUncommittedOutbox(t *testing.T) {
 		},
 	}
 	producer.MarkRepairPending("!room:test")
-	require.NoError(t, producer.ProduceRoomEvents("!room:test", nil))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", nil))
 	committed = true
-	require.NoError(t, producer.ProduceRoomEvents("!room:test", []api.OutputEvent{later}))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", []api.OutputEvent{later}))
 	require.Equal(t, []api.OutputEvent{repair, later}, publisher.output)
 }

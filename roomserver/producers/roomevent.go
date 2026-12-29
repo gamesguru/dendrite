@@ -7,6 +7,7 @@
 package producers
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
+	"codefloe.com/pat-s/zendrite/setup/process"
 )
 
 var keyContentFields = map[string]string{
@@ -39,7 +41,7 @@ type RoomEventProducer struct {
 	// FlushPendingRepair runs before any output, including standalone invites
 	// and resyncs. It calls the supplied publisher without recursing here,
 	// and reports whether it actually delivered and acknowledged a notice.
-	FlushPendingRepair func(string, func(string, []api.OutputEvent) error) (bool, error)
+	FlushPendingRepair func(context.Context, string, func(string, []api.OutputEvent) error) (bool, error)
 	roomLocks          [repairOutputLockStripes]sync.Mutex
 	pendingMu          sync.RWMutex
 	pendingRepairs     map[string]struct{}
@@ -61,7 +63,8 @@ func (r *RoomEventProducer) MarkRepairPending(roomIDs ...string) {
 	}
 }
 
-func (r *RoomEventProducer) hasPendingRepair(roomID string) bool {
+// HasPendingRepair reports whether the room may have undelivered repair output.
+func (r *RoomEventProducer) HasPendingRepair(roomID string) bool {
 	r.pendingMu.RLock()
 	_, ok := r.pendingRepairs[roomID]
 	r.pendingMu.RUnlock()
@@ -89,13 +92,21 @@ func (r *RoomEventProducer) roomLock(roomID string) *sync.Mutex {
 	return &r.roomLocks[hash%repairOutputLockStripes]
 }
 
-func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.OutputEvent) error {
+// ProduceRoomEvents delivers the room's pending repair output, if any, and then
+// updates. Do not call it while holding a room updater: the delivery needs a
+// database connection besides the updater's. Use ProduceLockedRoomEvents there.
+func (r *RoomEventProducer) ProduceRoomEvents(ctx context.Context, roomID string, updates []api.OutputEvent) error {
+	if len(updates) > 0 {
+		// The updates describe changes which are already committed, so they must
+		// not be lost because the caller goes away while a repair is delivered.
+		ctx = process.Lifetime(ctx)
+	}
 	if r.FlushPendingRepair != nil {
 		lock := r.roomLock(roomID)
 		lock.Lock()
 		defer lock.Unlock()
-		if r.hasPendingRepair(roomID) {
-			flushed, err := r.FlushPendingRepair(roomID, r.produceRoomEvents)
+		if r.HasPendingRepair(roomID) {
+			flushed, err := r.FlushPendingRepair(ctx, roomID, r.produceRoomEvents)
 			if err != nil {
 				return err
 			}
@@ -106,6 +117,15 @@ func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.Outpu
 			}
 		}
 	}
+	return r.produceRoomEvents(roomID, updates)
+}
+
+// ProduceLockedRoomEvents publishes output under a room updater obtained from
+// Inputer.LockRoomForOutput. Every committed repair has been delivered by then
+// and no other can commit before the updater is finished, so there is nothing to
+// flush. It must not wait for the per-room output lock either, whose holder may
+// be waiting for the connection which the updater has.
+func (r *RoomEventProducer) ProduceLockedRoomEvents(roomID string, updates []api.OutputEvent) error {
 	return r.produceRoomEvents(roomID, updates)
 }
 

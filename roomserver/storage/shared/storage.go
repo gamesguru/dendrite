@@ -253,6 +253,12 @@ func (d *EventDatabase) eventTypeNIDs(
 func (d *EventDatabase) EventStateKeys(
 	ctx context.Context, eventStateKeyNIDs []types.EventStateKeyNID,
 ) (map[types.EventStateKeyNID]string, error) {
+	return d.eventStateKeys(ctx, nil, eventStateKeyNIDs)
+}
+
+func (d *EventDatabase) eventStateKeys(
+	ctx context.Context, txn *sql.Tx, eventStateKeyNIDs []types.EventStateKeyNID,
+) (map[types.EventStateKeyNID]string, error) {
 	result := make(map[types.EventStateKeyNID]string, len(eventStateKeyNIDs))
 	fetch := make([]types.EventStateKeyNID, 0, len(eventStateKeyNIDs))
 	for _, nid := range eventStateKeyNIDs {
@@ -263,7 +269,7 @@ func (d *EventDatabase) EventStateKeys(
 		}
 	}
 	if len(fetch) > 0 {
-		fromDB, err := d.EventStateKeysTable.BulkSelectEventStateKey(ctx, nil, fetch)
+		fromDB, err := d.EventStateKeysTable.BulkSelectEventStateKey(ctx, txn, fetch)
 		if err != nil {
 			return nil, err
 		}

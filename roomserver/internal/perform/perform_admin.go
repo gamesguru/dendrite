@@ -200,7 +200,7 @@ func (r *Admin) PerformAdminEvacuateUser(
 		if len(outputEvents) == 0 {
 			continue
 		}
-		if err := r.Inputer.OutputProducer.ProduceRoomEvents(roomID, outputEvents); err != nil {
+		if err := r.Inputer.OutputProducer.ProduceRoomEvents(ctx, roomID, outputEvents); err != nil {
 			return nil, err
 		}
 	}
@@ -225,7 +225,7 @@ func (r *Admin) PerformAdminPurgeRoom(
 
 	logrus.WithField("room_id", roomID).Warn("Room purged from roomserver, informing other components")
 
-	return r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{
+	return r.Inputer.OutputProducer.ProduceRoomEvents(ctx, roomID, []api.OutputEvent{
 		{
 			Type: api.OutputTypePurgeRoom,
 			PurgeRoom: &api.OutputPurgeRoom{
@@ -350,13 +350,19 @@ func (r *Admin) installRepairedState(
 	// The updater locks the room's latest events. Fetching the remote states can
 	// take minutes, so only now read the state they are resolved with: anything
 	// that changed in the meantime must not be undone.
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
-	if err != nil {
-		return fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+	//
+	// An earlier repair must be delivered before that, as the outbox holds one
+	// notice per room. Look for one even if the room isn't marked.
+	if r.Inputer.OutputProducer != nil {
+		r.Inputer.OutputProducer.MarkRepairPending(roomID)
 	}
-	var succeeded, repairPrepared bool
+	updater, err := r.Inputer.LockRoomForOutput(ctx, roomInfo, roomID)
+	if err != nil {
+		return fmt.Errorf("r.Inputer.LockRoomForOutput: %w", err)
+	}
+	var succeeded bool
 	defer func() {
-		if !succeeded && repairPrepared && r.Inputer.OutputProducer != nil {
+		if !succeeded && r.Inputer.OutputProducer != nil {
 			// The repair is rolled back. The room is still locked, so this can't
 			// drop the marker of a repair which follows this one.
 			r.Inputer.OutputProducer.ClearRepairPending(roomID)
@@ -381,13 +387,6 @@ func (r *Admin) installRepairedState(
 		err = errors.Join(aclErr, publishErr)
 	}()
 
-	// Drain an earlier committed repair before opening SQLite's writer
-	// transaction; publishing/acknowledging it must not join the new repair.
-	if err = r.Inputer.FlushRepairOutput(ctx, roomID); err != nil {
-		return err
-	}
-	repairPrepared = true
-
 	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
 	oldStateEntries, err := roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
 	if err != nil {
@@ -409,7 +408,7 @@ func (r *Admin) installRepairedState(
 	var newest types.EventNID
 	var latestEventID string
 	latestEvents := updater.LatestEvents()
-	branches, err := r.repairedBranches(ctx, &roomState, roomInfo, latestEvents, remoteAfter, replacedByLatest, newStateEntries)
+	branches, err := r.repairedBranches(ctx, updater, &roomState, roomInfo, latestEvents, remoteAfter, replacedByLatest, newStateEntries)
 	if err != nil {
 		return err
 	}
@@ -423,7 +422,7 @@ func (r *Admin) installRepairedState(
 		case branches != nil:
 			beforeEntries = branches[i]
 		case latest.IsStateEvent():
-			if beforeEntries, err = r.repairedStateBefore(ctx, &roomState, newStateEntries, latest, replacedByLatest[latest.EventID]); err != nil {
+			if beforeEntries, err = r.repairedStateBefore(ctx, updater, &roomState, newStateEntries, latest, replacedByLatest[latest.EventID]); err != nil {
 				return err
 			}
 		default:
@@ -472,6 +471,7 @@ func (r *Admin) installRepairedState(
 // is calculated from them, would undo a part of the repair.
 func (r *Admin) repairedBranches(
 	ctx context.Context,
+	updater *shared.RoomUpdater,
 	roomState *state.StateResolution,
 	roomInfo *types.RoomInfo,
 	latestEvents []types.StateAtEventAndReference,
@@ -507,7 +507,7 @@ func (r *Admin) repairedBranches(
 			return nil, fmt.Errorf("roomState.ResolveStateEntries(%d): %w", latest.EventNID, err)
 		}
 		if latest.IsStateEvent() {
-			if branch, err = r.repairedStateBefore(ctx, roomState, branch, latest, replacedByLatest[latest.EventID]); err != nil {
+			if branch, err = r.repairedStateBefore(ctx, updater, roomState, branch, latest, replacedByLatest[latest.EventID]); err != nil {
 				return nil, err
 			}
 		}
@@ -570,6 +570,7 @@ func (r *Admin) repairedBranches(
 // is wrong because it contains that event.
 func (r *Admin) repairedStateBefore(
 	ctx context.Context,
+	updater *shared.RoomUpdater,
 	roomState *state.StateResolution,
 	repaired []types.StateEntry,
 	latest types.StateAtEventAndReference,
@@ -583,7 +584,7 @@ func (r *Admin) repairedStateBefore(
 	})
 	if latest.BeforeStateSnapshotNID == 0 {
 		if replacedEventID != "" && replacedEventID != latest.EventID {
-			replaced, err := r.DB.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
+			replaced, err := updater.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
 			if err != nil {
 				return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
 			}
@@ -605,7 +606,7 @@ func (r *Admin) repairedStateBefore(
 		return before, nil
 	}
 	if replacedEventID != "" && replacedEventID != latest.EventID {
-		replaced, err := r.DB.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
+		replaced, err := updater.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
 		if err != nil {
 			return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
 		}

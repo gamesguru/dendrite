@@ -135,9 +135,9 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	// Get the room updater (for transaction and locking)
 	var succeeded bool
 	var updater *shared.RoomUpdater
-	updater, err = r.DB.GetRoomUpdater(ctx, roomInfo)
+	updater, err = r.LockRoomForOutput(ctx, roomInfo, roomID)
 	if err != nil {
-		return false, nil, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+		return false, nil, fmt.Errorf("r.LockRoomForOutput: %w", err)
 	}
 	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
 
@@ -460,8 +460,8 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 
 	// Emit output events to notify downstream components about membership changes
 	if len(outputEvents) > 0 {
-		if err = r.OutputProducer.ProduceRoomEvents(roomID, outputEvents); err != nil {
-			return false, nil, fmt.Errorf("r.OutputProducer.ProduceRoomEvents: %w", err)
+		if err = r.OutputProducer.ProduceLockedRoomEvents(roomID, outputEvents); err != nil {
+			return false, nil, fmt.Errorf("r.OutputProducer.ProduceLockedRoomEvents: %w", err)
 		}
 		logger.WithField("output_events", len(outputEvents)).Debug("Produced output events for membership changes")
 	}

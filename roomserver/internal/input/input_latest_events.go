@@ -56,9 +56,9 @@ func (r *Inputer) updateLatestEvents(
 	defer trace.EndRegion()
 
 	var succeeded bool
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+	updater, err := r.LockRoomForOutput(ctx, roomInfo, event.RoomID().String())
 	if err != nil {
-		return false, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+		return false, fmt.Errorf("r.LockRoomForOutput: %w", err)
 	}
 
 	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
@@ -203,7 +203,7 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 // ApplyStateChange is how a room's state changes, both for a new event and for a
 // repair. It updates the memberships for the removed and added state, has the
 // caller store the new state, then publishes the caller's output after any invite
-// changes. The room must be locked by updater. If repaired is set, retired invites
+// changes. The room must be locked by updater, obtained from LockRoomForOutput. If repaired is set, retired invites
 // are marked as such. It reports whether a local user left.
 //
 // PostgreSQL rolls back the updater's transaction if publishing fails. SQLite
@@ -265,8 +265,8 @@ func (r *Inputer) ApplyStateChange(
 		}
 		return localLeft, nil
 	}
-	if err = r.OutputProducer.ProduceRoomEvents(roomID, append(updates, *update)); err != nil {
-		return false, fmt.Errorf("r.OutputProducer.ProduceRoomEvents: %w", err)
+	if err = r.OutputProducer.ProduceLockedRoomEvents(roomID, append(updates, *update)); err != nil {
+		return false, fmt.Errorf("r.OutputProducer.ProduceLockedRoomEvents: %w", err)
 	}
 	return localLeft, nil
 }
