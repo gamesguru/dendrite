@@ -93,6 +93,38 @@ func TestRepairMarkerSurvivesUncommittedOutbox(t *testing.T) {
 	require.Equal(t, []api.OutputEvent{repair, later}, publisher.output)
 }
 
+// A repair can be stored while the output of the one before it is delivered. Its
+// marker must survive that, or later output would overtake it.
+func TestDeliveryKeepsMarkerOfNewerRepair(t *testing.T) {
+	publisher := &repairPublisher{}
+	notice := func(eventID string) api.OutputEvent {
+		return api.OutputEvent{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{RoomID: "!room:test", LatestEventID: eventID}}
+	}
+	first, second := notice("$first"), notice("$second")
+	later := api.OutputEvent{Type: api.OutputTypeRetireInviteEvent, RetireInviteEvent: &api.OutputRetireInviteEvent{EventID: "$later"}}
+	stored := []api.OutputEvent{first}
+	producer := &RoomEventProducer{Topic: "output", JetStream: publisher}
+	producer.FlushPendingRepair = func(_ context.Context, roomID string, publish func(string, []api.OutputEvent) error) (bool, error) {
+		if len(stored) == 0 {
+			return false, nil
+		}
+		output := stored
+		stored = nil
+		err := publish(roomID, output)
+		if output[0].RepairedState.LatestEventID == "$first" {
+			producer.MarkRepairStored(roomID)
+			stored = []api.OutputEvent{second}
+		}
+		return true, err
+	}
+	producer.MarkRepairStored("!room:test")
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", nil))
+	require.True(t, producer.HasPendingRepair("!room:test"))
+	require.NoError(t, producer.ProduceRoomEvents(t.Context(), "!room:test", []api.OutputEvent{later}))
+	require.Equal(t, []api.OutputEvent{first, second, later}, publisher.output)
+	require.False(t, producer.HasPendingRepair("!room:test"))
+}
+
 func TestProduceRoomEventsCanCancelWhileWaitingForRepairLock(t *testing.T) {
 	producer := &RoomEventProducer{
 		FlushPendingRepair: func(context.Context, string, func(string, []api.OutputEvent) error) (bool, error) {

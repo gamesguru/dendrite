@@ -261,7 +261,7 @@ func (r *Inputer) ApplyStateChange(
 		// Mark before commit so later output for the room cannot overtake a
 		// committed repair when the room lock is released.
 		if r.OutputProducer != nil {
-			r.OutputProducer.MarkRepairPending(roomID)
+			r.OutputProducer.MarkRepairStored(roomID)
 		}
 		return localLeft, nil
 	}

@@ -45,11 +45,12 @@ type RoomEventProducer struct {
 	FlushPendingRepair func(context.Context, string, func(string, []api.OutputEvent) error) (bool, error)
 	roomLocks          [repairOutputLockStripes]sync.Mutex
 	pendingMu          sync.RWMutex
-	pendingRepairs     map[string]struct{}
+	pendingRepairs     map[string]uint64
+	storedRepairs      uint64
 }
 
-// MarkRepairPending records rooms which may have undelivered repair output,
-// including transactions awaiting commit. Other rooms need no outbox query.
+// MarkRepairPending records rooms which may have undelivered repair output.
+// Other rooms need no outbox query.
 func (r *RoomEventProducer) MarkRepairPending(roomIDs ...string) {
 	if len(roomIDs) == 0 {
 		return
@@ -57,19 +58,39 @@ func (r *RoomEventProducer) MarkRepairPending(roomIDs ...string) {
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
 	if r.pendingRepairs == nil {
-		r.pendingRepairs = make(map[string]struct{}, len(roomIDs))
+		r.pendingRepairs = make(map[string]uint64, len(roomIDs))
 	}
 	for _, roomID := range roomIDs {
-		r.pendingRepairs[roomID] = struct{}{}
+		if _, ok := r.pendingRepairs[roomID]; !ok {
+			r.pendingRepairs[roomID] = r.storedRepairs
+		}
 	}
+}
+
+// MarkRepairStored is MarkRepairPending for a transaction which has stored
+// repair output and is about to commit. The marker is a new one, as a delivery
+// under way may not have seen that output and must then not clear its marker.
+func (r *RoomEventProducer) MarkRepairStored(roomID string) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if r.pendingRepairs == nil {
+		r.pendingRepairs = make(map[string]uint64, 1)
+	}
+	r.storedRepairs++
+	r.pendingRepairs[roomID] = r.storedRepairs
 }
 
 // HasPendingRepair reports whether the room may have undelivered repair output.
 func (r *RoomEventProducer) HasPendingRepair(roomID string) bool {
-	r.pendingMu.RLock()
-	_, ok := r.pendingRepairs[roomID]
-	r.pendingMu.RUnlock()
+	_, ok := r.pendingRepair(roomID)
 	return ok
+}
+
+func (r *RoomEventProducer) pendingRepair(roomID string) (marker uint64, ok bool) {
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	marker, ok = r.pendingRepairs[roomID]
+	return marker, ok
 }
 
 // ClearRepairPending drops a routing marker after its repair transaction fails
@@ -80,8 +101,13 @@ func (r *RoomEventProducer) ClearRepairPending(roomID string) {
 	r.pendingMu.Unlock()
 }
 
-func (r *RoomEventProducer) clearPendingRepair(roomID string) {
-	r.ClearRepairPending(roomID)
+// clearDeliveredRepair drops the marker unless another repair replaced it.
+func (r *RoomEventProducer) clearDeliveredRepair(roomID string, marker uint64) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if r.pendingRepairs[roomID] == marker {
+		delete(r.pendingRepairs, roomID)
+	}
 }
 
 func (r *RoomEventProducer) roomLock(roomID string) *sync.Mutex {
@@ -128,7 +154,7 @@ func (r *RoomEventProducer) ProduceRoomEvents(ctx context.Context, roomID string
 			}
 		}
 		defer lock.Unlock()
-		if r.HasPendingRepair(roomID) {
+		if marker, pending := r.pendingRepair(roomID); pending {
 			flushed, err := r.FlushPendingRepair(ctx, roomID, r.produceRoomEvents)
 			if err != nil {
 				return err
@@ -136,7 +162,7 @@ func (r *RoomEventProducer) ProduceRoomEvents(ctx context.Context, roomID string
 			// A marker can precede its transaction's commit. An empty read
 			// must not discard it and let output overtake the later commit.
 			if flushed {
-				r.clearPendingRepair(roomID)
+				r.clearDeliveredRepair(roomID, marker)
 			}
 		}
 	}

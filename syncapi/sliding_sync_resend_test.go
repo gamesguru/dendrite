@@ -167,7 +167,7 @@ func TestSlidingSyncDoesNotResendDeclinedInvite(t *testing.T) {
 		// each may be sent once. Responses after both of them may not hold the room.
 		require.Eventually(t, func() bool {
 			_, now := sync()
-			return now.InvitePosition > invited.InvitePosition && now.PDUPosition > invited.PDUPosition
+			return now.InvitePosition > invited.InvitePosition && now.PDUPosition > now.InvitePosition
 		}, 5*time.Second, 20*time.Millisecond, "the token did not move past the decline")
 		for range 3 {
 			sent, _ = sync()

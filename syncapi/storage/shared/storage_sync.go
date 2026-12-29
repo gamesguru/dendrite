@@ -669,7 +669,16 @@ func (d *DatabaseTransaction) GetStateDeltas(
 		if !newlyJoinedRooms[joinedRoomID] && membershipChanged[joinedRoomID] {
 			previous, _, previousErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.Low()))
 			current, _, currentErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.High()))
-			if previousErr == nil && currentErr == nil && previous != spec.Join && current == spec.Join {
+			rejoined := false
+			if previousErr == nil && currentErr == nil && previous == spec.Join && current == spec.Join {
+				// The user may have left and been joined again in between.
+				since, sinceErr := d.Memberships.LatestJoinStreamPosition(ctx, d.txn, joinedRoomID, userID)
+				if sinceErr != nil && !errors.Is(sinceErr, sql.ErrNoRows) {
+					return nil, nil, fmt.Errorf("d.Memberships.LatestJoinStreamPosition: %w", sinceErr)
+				}
+				rejoined = sinceErr == nil && since > r.Low() && since <= r.High()
+			}
+			if previousErr == nil && currentErr == nil && (previous != spec.Join || rejoined) && current == spec.Join {
 				fullState, stateErr := d.currentStateStreamEventsForRoom(ctx, joinedRoomID, stateFilter)
 				if stateErr != nil {
 					if errors.Is(stateErr, sql.ErrNoRows) {
@@ -679,6 +688,10 @@ func (d *DatabaseTransaction) GetStateDeltas(
 				}
 				stateFiltered[joinedRoomID] = fullState
 				newlyJoinedRooms[joinedRoomID] = true
+				// A membership from before the join, such as the leave, is outdated.
+				deltas = slices.DeleteFunc(deltas, func(delta types.StateDelta) bool {
+					return delta.RoomID == joinedRoomID && delta.Membership != spec.Peek
+				})
 			}
 		}
 		deltas = append(deltas, types.StateDelta{
