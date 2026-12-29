@@ -35,9 +35,9 @@ type Invites interface {
 	// for the room.
 	SelectInviteEventsInRange(ctx context.Context, txn *sql.Tx, targetUserID string, r types.Range) (invites map[string]*rstypes.HeaderedEvent, retired map[string]*rstypes.HeaderedEvent, maxID types.StreamPosition, err error)
 	SelectMaxInviteID(ctx context.Context, txn *sql.Tx) (id int64, err error)
-	// SelectRoomsWithInvitesSince returns a list of room IDs that have invite events for the user with stream position > since
+	// SelectRoomsWithInvitesInRange returns the rooms with an invite, or a retired invite, for the user in the range (r.From, r.To].
 	// Used for incremental sync to filter rooms with invite changes
-	SelectRoomsWithInvitesSince(ctx context.Context, txn *sql.Tx, targetUserID string, roomIDs []string, since types.StreamPosition) ([]string, error)
+	SelectRoomsWithInvitesInRange(ctx context.Context, txn *sql.Tx, targetUserID string, roomIDs []string, r types.Range) ([]string, error)
 	PurgeInvites(ctx context.Context, txn *sql.Tx, roomID string) error
 }
 

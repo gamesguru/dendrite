@@ -73,9 +73,9 @@ type DatabaseTransaction interface {
 	GetBackwardTopologyPos(ctx context.Context, events []*rstypes.HeaderedEvent) (types.TopologyToken, error)
 	PositionInTopology(ctx context.Context, eventID string) (pos types.StreamPosition, spos types.StreamPosition, err error)
 	InviteEventsInRange(ctx context.Context, targetUserID string, r types.Range) (map[string]*rstypes.HeaderedEvent, map[string]*rstypes.HeaderedEvent, types.StreamPosition, error)
-	// RoomsWithInvitesSince returns a list of room IDs that have invite events for the user with stream position > since
+	// RoomsWithInvitesInRange returns the rooms with an invite, or a retired invite, for the user in the range (r.From, r.To].
 	// Used for incremental sync to filter rooms with invite changes
-	RoomsWithInvitesSince(ctx context.Context, targetUserID string, roomIDs []string, since types.StreamPosition) ([]string, error)
+	RoomsWithInvitesInRange(ctx context.Context, targetUserID string, roomIDs []string, r types.Range) ([]string, error)
 	PeeksInRange(ctx context.Context, userID, deviceID string, r types.Range) (peeks []types.Peek, err error)
 	RoomReceiptsAfter(ctx context.Context, roomIDs []string, streamPos types.StreamPosition) (types.StreamPosition, []types.OutputReceiptEvent, error)
 	// Per-connection receipt tracking for sliding sync (MSC4186)

@@ -1236,7 +1236,13 @@ func (rp *RequestPool) OnIncomingSyncRequestV4(req *http.Request, device *userap
 			} else {
 				// Also query for rooms with invite changes
 				// Invites are tracked separately in InvitePosition stream
-				roomsWithInviteChanges, inviteChangesErr := filterSnapshot.RoomsWithInvitesSince(ctx, device.UserID, candidateRoomIDs, since.StreamToken.InvitePosition)
+				// Stop at the position this response will return. Accepting an invite
+				// moves it to a new position that the notifier is not told about, so
+				// without an upper bound the room counts as changed on every request.
+				roomsWithInviteChanges, inviteChangesErr := filterSnapshot.RoomsWithInvitesInRange(ctx, device.UserID, candidateRoomIDs, types.Range{
+					From: since.StreamToken.InvitePosition,
+					To:   currentPos.InvitePosition,
+				})
 				if inviteChangesErr != nil {
 					logrus.WithError(inviteChangesErr).Error("[V4_SYNC] Failed to filter invite changed rooms")
 					// Continue with just PDU filtering
