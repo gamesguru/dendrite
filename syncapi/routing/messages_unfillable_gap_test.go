@@ -25,10 +25,6 @@ import (
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
-// When the servers answer but the missing events never arrive, for example
-// because they fail authorization, retrying cannot help. The page must hold the
-// stored history on both sides of the gap rather than fail for good, and the
-// gap must stay recorded so that it can still be filled later.
 // A stalled frontier is not an incomplete page: returning incomplete makes an
 // empty page answer 429 on every retry instead of ending obtainable history.
 func TestStalledBackfillIsNotIncomplete(t *testing.T) {
@@ -64,7 +60,7 @@ func TestStalledBackfillIsNotIncomplete(t *testing.T) {
 		federation := &unmovedGapAPI{join: all[1], around: []*rstypes.HeaderedEvent{all[gap-1], all[gap+2]}}
 		req := &messagesReq{
 			ctx: ctx, db: db, snapshot: snapshot, rsAPI: federation,
-			cfg: &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
+			cfg:    &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
 			roomID: room.ID, device: &userapi.Device{UserID: alice.ID}, deviceUserID: *aliceID,
 			filter: &synctypes.RoomEventFilter{Limit: 20},
 		}
@@ -111,7 +107,7 @@ func TestPagingEmptyHistoryAtUnfillableGap(t *testing.T) {
 			require.NoError(t, err)
 			req := &messagesReq{
 				ctx: ctx, db: db, snapshot: snapshot, rsAPI: federation,
-				cfg: &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
+				cfg:    &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
 				roomID: room.ID, device: &userapi.Device{UserID: alice.ID}, deviceUserID: *aliceID,
 				backwardOrdering: true, fromTopologyToken: true, from: &from, to: &types.TopologyToken{},
 				filter: &synctypes.RoomEventFilter{Limit: 2},
@@ -141,6 +137,10 @@ func TestPagingEmptyHistoryAtUnfillableGap(t *testing.T) {
 	})
 }
 
+// When the servers answer but the missing events never arrive, for example
+// because they fail authorization, retrying cannot help. The page must hold the
+// stored history on both sides of the gap rather than fail for good, and the
+// gap must stay recorded so that it can still be filled later.
 func TestUnfillableGapDoesNotBlockStoredHistory(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
