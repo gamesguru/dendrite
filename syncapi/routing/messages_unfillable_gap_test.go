@@ -29,6 +29,118 @@ import (
 // because they fail authorization, retrying cannot help. The page must hold the
 // stored history on both sides of the gap rather than fail for good, and the
 // gap must stay recorded so that it can still be filled later.
+// A stalled frontier is not an incomplete page: returning incomplete makes an
+// empty page answer 429 on every retry instead of ending obtainable history.
+func TestStalledBackfillIsNotIncomplete(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		ctx := t.Context()
+		db, err := storage.NewSyncServerDatasource(ctx, sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		})
+		require.NoError(t, err)
+		alice := test.NewUser(t)
+		aliceID, err := spec.NewUserID(alice.ID, true)
+		require.NoError(t, err)
+		room := test.NewRoom(t, alice)
+		for i := range 9 {
+			room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": i})
+		}
+		all := room.Events()
+		gap := len(all) - 5
+		for _, ev := range append(append([]*rstypes.HeaderedEvent{}, all[:gap]...), all[gap+2:]...) {
+			ev.UserID = *aliceID
+			_, err = db.WriteEvent(ctx, ev, nil, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+		}
+		snapshot, err := db.NewDatabaseTransaction(ctx)
+		require.NoError(t, err)
+		defer func() { _ = snapshot.Rollback() }()
+		extremities, err := snapshot.BackwardExtremitiesForRoom(ctx, room.ID)
+		require.NoError(t, err)
+		require.NotEmpty(t, extremities)
+
+		federation := &unmovedGapAPI{join: all[1], around: []*rstypes.HeaderedEvent{all[gap-1], all[gap+2]}}
+		req := &messagesReq{
+			ctx: ctx, db: db, snapshot: snapshot, rsAPI: federation,
+			cfg: &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
+			roomID: room.ID, device: &userapi.Device{UserID: alice.ID}, deviceUserID: *aliceID,
+			filter: &synctypes.RoomEventFilter{Limit: 20},
+		}
+		events, incomplete, err := req.backfillBackwardUntilComplete(extremities, nil, 20)
+		require.NoError(t, err)
+		require.NotEmpty(t, events)
+		require.False(t, incomplete, "a frontier that cannot move is not incomplete")
+	})
+}
+
+// An empty page with no stored history below the gap must end instead of
+// returning 429 on every retry, while the gap marker stays for a later fill.
+func TestPagingEmptyHistoryAtUnfillableGap(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)
+		defer closeDB()
+		ctx := t.Context()
+		db, err := storage.NewSyncServerDatasource(ctx, sqlutil.NewConnectionManager(nil, config.DatabaseOptions{}), &config.DatabaseOptions{
+			ConnectionString: config.DataSource(connStr),
+		})
+		require.NoError(t, err)
+		alice := test.NewUser(t)
+		aliceID, err := spec.NewUserID(alice.ID, true)
+		require.NoError(t, err)
+		room := test.NewRoom(t, alice)
+		for i := range 9 {
+			room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": i})
+		}
+		all := room.Events()
+		gap := len(all) - 5
+		stored := all[gap+2:]
+		for _, ev := range stored {
+			ev.UserID = *aliceID
+			_, err = db.WriteEvent(ctx, ev, nil, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+		}
+		federation := &unmovedGapAPI{join: all[1]}
+
+		seen := map[string]bool{}
+		from := types.TopologyToken{Depth: 1 << 40, PDUPosition: 1 << 40}
+		completed := false
+		for range 20 {
+			snapshot, err := db.NewDatabaseTransaction(ctx)
+			require.NoError(t, err)
+			req := &messagesReq{
+				ctx: ctx, db: db, snapshot: snapshot, rsAPI: federation,
+				cfg: &config.SyncAPI{Matrix: &config.Global{ServerName: "test"}},
+				roomID: room.ID, device: &userapi.Device{UserID: alice.ID}, deviceUserID: *aliceID,
+				backwardOrdering: true, fromTopologyToken: true, from: &from, to: &types.TopologyToken{},
+				filter: &synctypes.RoomEventFilter{Limit: 2},
+			}
+			page, _, end, err := req.retrieveEvents(ctx, federation)
+			_ = snapshot.Rollback()
+			require.NoError(t, err, "page from %v", from)
+			for _, ev := range page {
+				seen[ev.EventID] = true
+			}
+			if end == (types.TopologyToken{}) {
+				completed = true
+				break
+			}
+			from = end
+		}
+		require.True(t, completed, "pagination did not reach the end")
+		for i, ev := range stored {
+			require.True(t, seen[ev.EventID()], "stored event %d of %d was skipped", i, len(stored))
+		}
+		after, err := db.NewDatabaseTransaction(ctx)
+		require.NoError(t, err)
+		defer func() { _ = after.Rollback() }()
+		extremities, err := after.BackwardExtremitiesForRoom(ctx, room.ID)
+		require.NoError(t, err)
+		require.Contains(t, extremities, all[gap+2].EventID(), "the gap must stay recorded")
+	})
+}
+
 func TestUnfillableGapDoesNotBlockStoredHistory(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		connStr, closeDB := test.PrepareDBConnectionString(t, dbType)

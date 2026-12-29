@@ -2054,13 +2054,13 @@ func (r *messagesReq) backfillBackwardUntilComplete(
 		}
 		if key := extremitiesKey(backwardExtremities); key == prevKey {
 			// The frontier did not move, for example because the missing events
-			// fail authorization. Return what there is, but keep the result
-			// incomplete so an empty page does not mistake this stalled frontier
-			// for the beginning of room history. The extremity remains, so a
-			// later request can retry the gap.
+			// fail authorization. Repeating the round would only refetch the
+			// same batch, so an empty page must be allowed to end instead of
+			// answering 429 forever. The extremity remains, so a later request
+			// that reaches the gap tries to fill it again.
 			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
 				Warn("backfillBackwardUntilComplete: no progress, returning history with a gap")
-			return events, true, nil
+			return events, false, nil
 		} else {
 			prevKey = key
 		}
