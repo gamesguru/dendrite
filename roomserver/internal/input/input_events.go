@@ -379,12 +379,11 @@ func (r *Inputer) processRoomEvent(
 		if !isRejected && !hasPartialState {
 			for _, knownEvent := range knownEvents {
 				if knownEvent.Rejected {
-					// Old events fetched to fill a gap must not inherit a
-					// permanent rejection from an auth event that was itself
-					// rejected while the room was being created or joined. The
-					// dependent event cannot be validated until that auth event
-					// has been accepted, so leave it unstored for a later retry.
-					if input.Kind == api.KindOld {
+					// During a stub-room join, an auth event may only be rejected
+					// because the join state is not available yet. Defer old events
+					// until that state is installed; in an initialized room, persist
+					// a definitive rejection so unrelated gap branches can proceed.
+					if input.Kind == api.KindOld && (roomInfo == nil || roomInfo.IsStub()) {
 						return fmt.Errorf("auth event %s was rejected: %w", knownEvent.EventID(), errStateUnavailable)
 					}
 					isRejected = true

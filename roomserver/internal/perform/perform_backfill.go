@@ -742,6 +742,10 @@ func (b *backfillRequester) StateIDsBeforeEvent(
 	b.askedForState[targetEvent.EventID()] = true
 	remoteIDs, remoteErr := b.stateIDsFromFederation(ctx, targetEvent, "local-state-denies-event")
 	if remoteErr != nil || len(remoteIDs) == 0 {
+		// stateIDsFromFederation caches successful responses, including an
+		// empty one. This path is falling back to local state, so keep the
+		// original local IDs cached instead of exposing the empty result.
+		b.eventIDToBeforeStateIDs[targetEvent.EventID()] = ids
 		return ids, nil
 	}
 	return remoteIDs, nil

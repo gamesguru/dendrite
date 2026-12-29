@@ -106,8 +106,9 @@ type DeviceListUpdater struct {
 
 	// When device lists are stale for a user, they get inserted into this map with a channel which `Update` will
 	// block on or timeout via a select.
-	userIDToChan   map[string]chan bool
-	userIDToChanMu *sync.Mutex
+	userIDToChan     map[string]chan bool
+	userIDToChanRefs map[string]int
+	userIDToChanMu   *sync.Mutex
 	// fetching holds the users whose device list is being fetched right now, so
 	// that a refresh requested while a fetch is in flight joins that fetch instead
 	// of asking the remote server a second time for the same answer.
@@ -752,6 +753,7 @@ func (u *DeviceListUpdater) notifyWorkers(ctx context.Context, userID string) {
 			// the server directly instead, and the list stays marked stale, so the
 			// next query tries again.
 			backpressure.Dec()
+			u.releaseChannel(userID, ch)
 			return
 		case <-u.process.Context().Done():
 			u.clearChannel(userID)
@@ -778,11 +780,36 @@ func (u *DeviceListUpdater) assignChannel(userID string) chan bool {
 	u.userIDToChanMu.Lock()
 	defer u.userIDToChanMu.Unlock()
 	if ch, ok := u.userIDToChan[userID]; ok {
+		if u.userIDToChanRefs == nil {
+			u.userIDToChanRefs = make(map[string]int)
+		}
+		u.userIDToChanRefs[userID]++
 		return ch
 	}
 	ch := make(chan bool)
 	u.userIDToChan[userID] = ch
+	if u.userIDToChanRefs == nil {
+		u.userIDToChanRefs = make(map[string]int)
+	}
+	u.userIDToChanRefs[userID] = 1
 	return ch
+}
+
+// releaseChannel drops a caller that gave up before its server was queued.
+// Other callers may share the registration, or a worker may already own it.
+func (u *DeviceListUpdater) releaseChannel(userID string, ch chan bool) {
+	u.userIDToChanMu.Lock()
+	defer u.userIDToChanMu.Unlock()
+	if current, ok := u.userIDToChan[userID]; !ok || current != ch {
+		return
+	}
+	if u.userIDToChanRefs[userID] > 1 {
+		u.userIDToChanRefs[userID]--
+		return
+	}
+	close(ch)
+	delete(u.userIDToChan, userID)
+	delete(u.userIDToChanRefs, userID)
 }
 
 func (u *DeviceListUpdater) clearChannel(userID string) {
@@ -791,6 +818,7 @@ func (u *DeviceListUpdater) clearChannel(userID string) {
 	if ch, ok := u.userIDToChan[userID]; ok {
 		close(ch)
 		delete(u.userIDToChan, userID)
+		delete(u.userIDToChanRefs, userID)
 	}
 }
 
@@ -804,6 +832,7 @@ func (u *DeviceListUpdater) releaseServerWaiters(serverName spec.ServerName) {
 		if _, domain, err := gomatrixserverlib.SplitID('@', userID); err == nil && domain == serverName {
 			close(ch)
 			delete(u.userIDToChan, userID)
+			delete(u.userIDToChanRefs, userID)
 		}
 	}
 }

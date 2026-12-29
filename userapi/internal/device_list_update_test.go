@@ -905,6 +905,48 @@ func TestDeviceListUpdaterIgnoreBlacklisted(t *testing.T) {
 	}
 }
 
+func TestNotifyWorkersCancellationReleasesOnlyItsWaiter(t *testing.T) {
+	const userID = "@alice:remote.test"
+	newUpdater := func() *DeviceListUpdater {
+		updater := &DeviceListUpdater{
+			process:     process.NewProcessContextWithParent(t.Context()),
+			workerChans: []chan spec.ServerName{make(chan spec.ServerName, 1)},
+			isBlacklistedOrBackingOffFn: func(spec.ServerName) (*statistics.ServerStatistics, error) {
+				return nil, nil
+			},
+			userIDToChanMu: &sync.Mutex{},
+			userIDToChan:   make(map[string]chan bool),
+		}
+		updater.workerChans[0] <- "already-queued.test"
+		return updater
+	}
+
+	t.Run("last canceled caller removes the registration", func(t *testing.T) {
+		updater := newUpdater()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errors.New("the caller ran out of time"))
+		updater.notifyWorkers(ctx, userID)
+		assert.Empty(t, updater.userIDToChan)
+		assert.Empty(t, updater.userIDToChanRefs)
+	})
+
+	t.Run("shared registration remains for the other caller", func(t *testing.T) {
+		updater := newUpdater()
+		shared := updater.assignChannel(userID)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errors.New("the caller ran out of time"))
+		updater.notifyWorkers(ctx, userID)
+		assert.Equal(t, shared, updater.userIDToChan[userID])
+		assert.Equal(t, 1, updater.userIDToChanRefs[userID])
+		select {
+		case <-shared:
+			t.Fatal("the other caller's waiter was released")
+		default:
+		}
+		updater.clearChannel(userID)
+	})
+}
+
 // While a room has partial state the updater cannot tell who shares a room with the
 // user, so an update it would otherwise ask the user's server about is held back.
 // Once the room's members are known, those who are in it are marked stale, to be

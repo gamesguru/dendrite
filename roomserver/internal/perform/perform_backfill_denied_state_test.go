@@ -7,6 +7,7 @@ package perform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 type stateIDsFedClient struct {
 	federationAPI.RoomserverFederationAPI
 	stateIDs []string
+	err      error
 	lookups  int
 }
 
@@ -30,6 +32,9 @@ func (c *stateIDsFedClient) LookupStateIDs(
 	context.Context, spec.ServerName, spec.ServerName, string, string,
 ) (gomatrixserverlib.StateIDResponse, error) {
 	c.lookups++
+	if c.err != nil {
+		return nil, c.err
+	}
 	return &fclient.RespStateIDs{StateEventIDs: c.stateIDs}, nil
 }
 
@@ -105,5 +110,32 @@ func TestStateIDsBeforeEventAsksFederationWhenLocalStateDeniesEvent(t *testing.T
 			require.Error(t, verify(b, message(10+i, topic)))
 		}
 		require.Equal(t, maxDeniedStateLookups, fed.lookups)
+	})
+	t.Run("empty remote state does not replace the local fallback", func(t *testing.T) {
+		b, fed := setup()
+		want, err := b.stateIDsBeforeEvent(context.Background(), first, 0)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{create.EventID(), aliceJoin.EventID(), topic.EventID()}, want)
+		got, err := b.StateIDsBeforeEvent(context.Background(), first)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, want, b.eventIDToBeforeStateIDs[first.EventID()],
+			"the local fallback must remain cached")
+		got, err = b.StateIDsBeforeEvent(context.Background(), first)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "cached empty federation state must not replace the local fallback")
+		require.Equal(t, 1, fed.lookups)
+	})
+	t.Run("failed remote state keeps the local fallback cached", func(t *testing.T) {
+		b, fed := setup()
+		fed.err = errors.New("state ids unavailable")
+		want, err := b.stateIDsBeforeEvent(context.Background(), first, 0)
+		require.NoError(t, err)
+		got, err := b.StateIDsBeforeEvent(context.Background(), first)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, want, b.eventIDToBeforeStateIDs[first.EventID()],
+			"the local fallback must remain cached after a remote error")
+		require.Equal(t, 1, fed.lookups)
 	})
 }

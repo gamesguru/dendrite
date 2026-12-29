@@ -81,6 +81,16 @@ WHERE room_id = $1 AND user_id = $2 AND stream_pos <= $3
 ORDER BY stream_pos DESC LIMIT 1
 `
 
+// Both tables count: the compact one keeps only the last row of each membership,
+// and SelectMembershipForUserAtStreamPosition can prefer its row to the history's.
+const selectRoomsWithMembershipChangeSQL = `
+SELECT room_id FROM syncapi_membership_history
+WHERE user_id = $1 AND stream_pos > $2 AND stream_pos <= $3
+UNION
+SELECT room_id FROM syncapi_memberships
+WHERE user_id = $1 AND stream_pos > $2 AND stream_pos <= $3
+`
+
 const selectLatestJoinStreamPositionSQL = `
 SELECT MIN(h.stream_pos) FROM syncapi_membership_history h
 WHERE h.room_id = $1 AND h.user_id = $2 AND h.membership = 'join'
@@ -193,6 +203,7 @@ type membershipsStatements struct {
 	purgeMembershipsStmt                *sql.Stmt
 	insertMembershipHistoryStmt         *sql.Stmt
 	selectMembershipHistoryAtStreamStmt *sql.Stmt
+	selectRoomsWithMembershipChangeStmt *sql.Stmt
 	selectLatestJoinStreamPositionStmt  *sql.Stmt
 	insertMissingResyncHistoryStmt      *sql.Stmt
 	purgeMembershipHistoryStmt          *sql.Stmt
@@ -220,6 +231,7 @@ func NewSqliteMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.purgeMembershipsStmt, purgeMembershipsSQL},
 		{&s.insertMembershipHistoryStmt, insertMembershipHistorySQL},
 		{&s.selectMembershipHistoryAtStreamStmt, selectMembershipHistoryAtStreamSQL},
+		{&s.selectRoomsWithMembershipChangeStmt, selectRoomsWithMembershipChangeSQL},
 		{&s.selectLatestJoinStreamPositionStmt, selectLatestJoinStreamPositionSQL},
 		{&s.insertMissingResyncHistoryStmt, insertMissingResyncMembershipHistorySQL},
 		{&s.purgeMembershipHistoryStmt, purgeMembershipHistorySQL},
@@ -373,6 +385,33 @@ func (s *membershipsStatements) SelectMembershipForUserAtStreamPosition(
 		return currentMembership, currentEventID, nil
 	}
 	return "leave", "", nil
+}
+
+// SelectRoomsWithMembershipChange picks the rooms out of the result, as SQLite
+// limits the number of variables and has an index on the stream position.
+func (s *membershipsStatements) SelectRoomsWithMembershipChange(
+	ctx context.Context, txn *sql.Tx, userID string, roomIDs []string, after, upTo types.StreamPosition,
+) ([]string, error) {
+	wanted := make(map[string]struct{}, len(roomIDs))
+	for _, roomID := range roomIDs {
+		wanted[roomID] = struct{}{}
+	}
+	rows, err := sqlutil.TxStmt(txn, s.selectRoomsWithMembershipChangeStmt).QueryContext(ctx, userID, after, upTo)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithMembershipChange: failed to close rows")
+	var changed []string
+	for rows.Next() {
+		var roomID string
+		if err = rows.Scan(&roomID); err != nil {
+			return nil, err
+		}
+		if _, ok := wanted[roomID]; ok {
+			changed = append(changed, roomID)
+		}
+	}
+	return changed, rows.Err()
 }
 
 func (s *membershipsStatements) UpdateMembershipTopologicalPos(

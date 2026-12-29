@@ -649,10 +649,24 @@ func (d *DatabaseTransaction) GetStateDeltas(
 		}
 	}
 
+	// A repair can make the user joined without an event in the range. Most
+	// rooms have no membership change at all, so find those that do at once
+	// instead of comparing the ends of the range room by room.
+	membershipChanged := map[string]bool{}
+	if len(joinedRoomIDs) > 0 && !r.Backwards && r.High() > r.Low() {
+		changedRoomIDs, changedErr := d.Memberships.SelectRoomsWithMembershipChange(ctx, d.txn, userID, joinedRoomIDs, r.Low(), r.High())
+		if changedErr != nil {
+			return nil, nil, fmt.Errorf("d.Memberships.SelectRoomsWithMembershipChange: %w", changedErr)
+		}
+		for _, roomID := range changedRoomIDs {
+			membershipChanged[roomID] = true
+		}
+	}
+
 	// Finally, add in currently joined rooms, including those from the
 	// join transitions above.
 	for _, joinedRoomID := range joinedRoomIDs {
-		if !newlyJoinedRooms[joinedRoomID] && !r.Backwards && r.High() > r.Low() {
+		if !newlyJoinedRooms[joinedRoomID] && membershipChanged[joinedRoomID] {
 			previous, _, previousErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.Low()))
 			current, _, currentErr := d.SelectMembershipForUserAtStreamPosition(ctx, joinedRoomID, userID, int64(r.High()))
 			if previousErr == nil && currentErr == nil && previous != spec.Join && current == spec.Join {

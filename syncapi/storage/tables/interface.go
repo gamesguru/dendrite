@@ -322,6 +322,11 @@ type Memberships interface {
 	// SelectMembershipForUserAtStreamPosition returns the membership of the
 	// user at or before the given stream position.
 	SelectMembershipForUserAtStreamPosition(ctx context.Context, txn *sql.Tx, roomID, userID string, streamPos int64) (membership, eventID string, err error)
+	// SelectRoomsWithMembershipChange returns those of the rooms with a
+	// membership row for the user at a stream position in the range
+	// (after, upTo]. In every other room, the user's membership is the same at
+	// both ends of the range.
+	SelectRoomsWithMembershipChange(ctx context.Context, txn *sql.Tx, userID string, roomIDs []string, after, upTo types.StreamPosition) ([]string, error)
 	// SelectMaxStreamPosition returns the highest membership stream position.
 	SelectMaxStreamPosition(ctx context.Context, txn *sql.Tx) (types.StreamPosition, error)
 	PurgeMemberships(ctx context.Context, txn *sql.Tx, roomID string) error
