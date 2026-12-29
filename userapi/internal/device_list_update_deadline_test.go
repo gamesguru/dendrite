@@ -61,33 +61,24 @@ func TestManualUpdateSucceedsWithoutTheFetch(t *testing.T) {
 	require.Error(t, ctx.Err(), "returned before the fetch or the deadline")
 }
 
-// A caller that stops waiting after the list was marked stale must not stop the
-// worker wake-up, even when the worker queue is still full.
-func TestManualUpdateTimeoutDoesNotDropWorkerWakeUp(t *testing.T) {
+// When the server's worker is behind, queries which are out of time must not queue
+// up for it. The list stays marked stale, so the next query tries again.
+func TestManualUpdateDoesNotStayInAFullQueue(t *testing.T) {
 	const userID = "@elsie:remote.test"
 	updater, db := newBlockedStaleUpdater(t, 1)
 	close(db.release)
 	updater.workerChans[0] <- "busy.test"
-
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	require.NoError(t, updater.ManualUpdate(ctx, "remote.test", userID))
-	require.Error(t, ctx.Err())
-	require.Eventually(t, func() bool { return db.isStale(userID) }, time.Second, time.Millisecond)
+	require.True(t, db.isStale(userID))
 
+	require.EqualValues(t, "busy.test", <-updater.workerChans[0])
 	select {
-	case server := <-updater.workerChans[0]:
-		require.EqualValues(t, "busy.test", server)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the queued worker request disappeared")
+	case serverName := <-updater.workerChans[0]:
+		t.Fatalf("still queued for %s", serverName)
+	case <-time.After(50 * time.Millisecond):
 	}
-	select {
-	case server := <-updater.workerChans[0]:
-		require.EqualValues(t, "remote.test", server)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the caller timeout dropped the worker wake-up")
-	}
-	updater.clearChannel(userID)
 }
 
 // A query for many users goes on to the next one when its time is up. The writes

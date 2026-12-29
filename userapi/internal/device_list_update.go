@@ -315,14 +315,15 @@ func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName 
 }
 
 func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
-	// ctx only limits how long the caller waits, not whether the list is refreshed.
+	// ctx limits how long the caller waits, also for a place in a full queue, but not
+	// whether the list is marked stale.
 	marked, notified := make(chan error, 1), make(chan struct{})
 	if !u.process.Go(func() {
 		defer close(notified)
 		err := u.markStale(u.process.Context(), userID, supersede) //nolint:contextcheck // must outlive the caller
 		marked <- err
 		if err == nil {
-			u.notifyWorkers(u.process.Context(), userID) //nolint:contextcheck // the worker must wake even after a timeout
+			u.notifyWorkers(ctx, userID)
 		}
 	}) {
 		if err := u.process.Context().Err(); err != nil {
@@ -338,11 +339,7 @@ func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID strin
 	case <-ctx.Done():
 		return fmt.Errorf("still marking device list for %s as stale: %w", userID, ctx.Err())
 	}
-	select {
-	case <-notified:
-	case <-ctx.Done():
-		// The mark succeeded. The caller can use stored keys while the fetch continues.
-	}
+	<-notified
 	return nil
 }
 
