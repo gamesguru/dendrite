@@ -56,6 +56,11 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 		between := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "before the join"})
 		join := r.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
 		after := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "after the join"})
+		olderA := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "older delivered event"})
+		olderB := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "delivered event before hidden gap"})
+		hiddenGap := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "excluded event between delivered events"})
+		newerA := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "newer event after hidden gap"})
+		newerB := r.CreateAndInsert(t, alice, "m.room.message", map[string]any{"body": "newest event after hidden gap"})
 
 		history := make([]stored, 0, len(setup)+1)
 		for _, ev := range setup {
@@ -77,6 +82,7 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 			want        []string
 			wantLimited bool
 			wantPaged   []*rstypes.HeaderedEvent
+			limit       int
 		}{
 			{
 				name:        "delivered message withheld by history visibility",
@@ -90,6 +96,16 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 				events:      []stored{{join, false, shared}},
 				want:        []string{join.EventID()},
 				wantLimited: true,
+			},
+			{
+				name: "limited timeline does not jump over an interleaved excluded gap",
+				events: append(append([]stored(nil), history...),
+					stored{join, false, shared}, stored{olderA, false, shared}, stored{olderB, false, shared},
+					stored{hiddenGap, true, shared}, stored{newerA, false, shared}, stored{newerB, false, shared}),
+				limit:       3,
+				want:        []string{newerA.EventID(), newerB.EventID()},
+				wantLimited: true,
+				wantPaged:   []*rstypes.HeaderedEvent{hiddenGap, olderB},
 			},
 			{
 				name:        "hidden events between invite and join",
@@ -172,8 +188,12 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 					from = &types.StreamingToken{}
 				}
 				rp := &RequestPool{rsAPI: &hiddenHistoryRoomserverAPI{}}
+				limit := tt.limit
+				if limit == 0 {
+					limit = 20
+				}
 				timeline, limited, anchor, _, err := rp.getTimelineEvents(
-					ctx, snapshot, r.ID, bob.ID, 20, types.RoomStreamState{}, types.StreamingToken{PDUPosition: to}, from,
+					ctx, snapshot, r.ID, bob.ID, limit, types.RoomStreamState{}, types.StreamingToken{PDUPosition: to}, from,
 				)
 				require.NoError(t, err)
 				got := make([]string, 0, len(timeline))

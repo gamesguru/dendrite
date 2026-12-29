@@ -297,6 +297,9 @@ func (rp *RequestPool) BuildRoomData(
 	roomData.HighlightCount = 0
 
 	// Member counts
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rp.populateMemberCounts(ctx, snapshot, roomID, roomData, currentPos)
 
 	// Limited flag and prev_batch token
@@ -308,7 +311,13 @@ func (rp *RequestPool) BuildRoomData(
 
 	// Additional room fields
 	roomData.IsDM = rp.isDirectMessage(ctx, roomID, userID)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	roomData.BumpStamp = rp.calculateBumpStamp(ctx, snapshot, roomID, roomData.Timeline)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	roomData.Heroes = rp.getHeroes(ctx, snapshot, roomID, userID)
 
 	return roomData, nil
@@ -470,8 +479,8 @@ func (rp *RequestPool) getTimelineEvents(
 
 	// A historical fetch replaces what the client had, so it must say when
 	// older history exists. The query only knows about delivered events.
-	if fromToken == nil && !events.Limited {
-		events.Events, events.Limited, anchor, err = splitAtHiddenHistory(ctx, snapshot, roomID, events.Events)
+	if fromToken == nil {
+		events.Events, events.Limited, anchor, err = splitAtHiddenHistory(ctx, snapshot, roomID, events.Events, events.Limited)
 		if err != nil {
 			return nil, false, nil, 0, fmt.Errorf("look for hidden history: %w", err)
 		}
@@ -540,7 +549,7 @@ func (rp *RequestPool) getTimelineEvents(
 // above any such gap. Only a lone create can be below everything excluded; it
 // is then left to the state, and the returned anchor is where to paginate from.
 func splitAtHiddenHistory(
-	ctx context.Context, snapshot storage.DatabaseTransaction, roomID string, events []types.StreamEvent,
+	ctx context.Context, snapshot storage.DatabaseTransaction, roomID string, events []types.StreamEvent, alreadyLimited bool,
 ) ([]types.StreamEvent, bool, *types.TopologyToken, error) {
 	startsAtCreate := events[0].Type() == spec.MRoomCreate && events[0].StateKeyEquals("")
 	if len(events) == 1 && !startsAtCreate {
@@ -563,7 +572,7 @@ func splitAtHiddenHistory(
 		return nil, false, nil, fmt.Errorf("snapshot.LastExcludedEventAfterTopologyPosition: %w", err)
 	}
 	if !found {
-		return events, !startsAtCreate, nil, nil
+		return events, alreadyLimited || !startsAtCreate, nil, nil
 	}
 
 	if len(events) == 1 {
