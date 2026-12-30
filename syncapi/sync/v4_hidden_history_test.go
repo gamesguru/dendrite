@@ -100,8 +100,10 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 			{
 				name: "retained events arrive out of topology order",
 				events: []stored{
-					{join, false, shared}, {hiddenGap, true, shared},
-					{newerB, false, shared}, {newerA, false, shared},
+					{join, false, shared},
+					{hiddenGap, true, shared},
+					{newerB, false, shared},
+					{newerA, false, shared},
 				},
 				want:        []string{newerB.EventID(), newerA.EventID()},
 				wantLimited: true,
