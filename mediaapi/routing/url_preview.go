@@ -456,7 +456,12 @@ func parseOpenGraphForHost(r io.Reader, host string) map[string]string {
 				switch {
 				case strings.HasPrefix(property, "og:") && content != "":
 					if _, seen := og[property]; !seen && len(og) < urlPreviewMaxKeys {
-						og[property] = truncate(content)
+						// Preserve the full image URL for fetching. Truncation can
+						// invalidate signed URLs. The preview returns an MXC URI.
+						if property != "og:image" {
+							content = truncate(content)
+						}
+						og[property] = content
 					}
 				case metaName == "description" && description == "":
 					description = truncate(content)

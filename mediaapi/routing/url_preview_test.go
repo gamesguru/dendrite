@@ -163,6 +163,19 @@ func previewSite(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="T"><meta property="og:image" content="/missing.png"></head></html>`))
 	})
+	longQuery := strings.Repeat("a", urlPreviewMaxValue)
+	mux.HandleFunc("/long-image-url", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Long image URL"><meta property="og:image" content="/signed.png?sig=` + longQuery + `&amp;end=1"></head></html>`))
+	})
+	mux.HandleFunc("/signed.png", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("sig") != longQuery || r.URL.Query().Get("end") != "1" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(img)
+	})
 	mux.HandleFunc("/large-image", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Large image"><meta property="og:image" content="/large-dim.png"></head></html>`))
@@ -298,6 +311,14 @@ func TestURLPreview(t *testing.T) {
 			code, got := preview(t, p, site.URL+"/broken-image")
 			require.Equal(t, http.StatusOK, code)
 			assert.Equal(t, map[string]any{"og:title": "T"}, got)
+		})
+
+		t.Run("long image URL", func(t *testing.T) {
+			code, got := preview(t, p, site.URL+"/long-image-url")
+			require.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "Long image URL", got["og:title"])
+			assert.Contains(t, got["og:image"], "mxc://localhost/")
+			assert.EqualValues(t, len(testPNG(t)), got["matrix:image:size"])
 		})
 
 		t.Run("pixel limit rejects image", func(t *testing.T) {
