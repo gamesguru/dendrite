@@ -337,11 +337,11 @@ func (s *OutputRoomEventConsumer) rewriteAsStateDelta(ctx context.Context, msg *
 	// snapshot again would remove state changes that committed later. Leave
 	// the stored state alone; the caller still reloads the joined users and
 	// reconciles the notifier from the current state for the redelivery.
-	stored, err := s.db.Events(ctx, []string{msg.Event.EventID()})
+	applied, err := s.db.HasStateDelta(ctx, msg.Event.EventID())
 	if err != nil {
-		return fmt.Errorf("s.db.Events: %w", err)
+		return fmt.Errorf("s.db.HasStateDelta: %w", err)
 	}
-	if len(stored) > 0 {
+	if applied {
 		msg.AddsStateEventIDs = nil
 		msg.RemovesStateEventIDs = nil
 		msg.RewritesState = false
@@ -382,6 +382,11 @@ func (s *OutputRoomEventConsumer) rewriteAsStateDelta(ctx context.Context, msg *
 	}).Debug("Writing a state rewrite as the difference from the current sync API state")
 	msg.AddsStateEventIDs = adds
 	msg.RemovesStateEventIDs = removes
+	// Record an empty rewrite too. A later delivery must not turn it into
+	// a nonempty delta after the room has moved on.
+	if len(adds) == 0 && len(removes) == 0 {
+		msg.RemovesStateEventIDs = nil
+	}
 	msg.RewritesState = false
 	return nil
 }

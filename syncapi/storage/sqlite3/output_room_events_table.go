@@ -58,6 +58,8 @@ CREATE INDEX IF NOT EXISTS syncapi_output_room_events_add_state_ids_idx ON synca
 CREATE INDEX IF NOT EXISTS syncapi_output_room_events_remove_state_ids_idx ON syncapi_output_room_events ((remove_state_ids IS NOT NULL));
 `
 
+const hasStateDeltaSQL = "(COALESCE(add_state_ids, '') != '' OR COALESCE(remove_state_ids, '') != '')"
+
 // The exclusion marker is decided by the first write of an event and is kept
 // on conflict. A backfill write replaying an event that is already live must
 // not hide it from sync, and a later write of a backfilled event (for example
@@ -68,7 +70,9 @@ const insertEventSQL = "" +
 	"INSERT INTO syncapi_output_room_events (" +
 	"id, room_id, event_id, headered_event_json, type, sender, contains_url, add_state_ids, remove_state_ids, session_id, transaction_id, exclude_from_sync, history_visibility" +
 	") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
-	"ON CONFLICT (event_id) DO UPDATE SET exclude_from_sync = exclude_from_sync"
+	"ON CONFLICT (event_id) DO UPDATE SET id = excluded.id, add_state_ids = excluded.add_state_ids, remove_state_ids = excluded.remove_state_ids " +
+	"WHERE NOT " + hasStateDeltaSQL + " " +
+	"AND (excluded.add_state_ids != '' OR excluded.remove_state_ids != '')"
 
 const selectEventsSQL = "" +
 	"SELECT event_id, id, headered_event_json, session_id, exclude_from_sync, transaction_id, history_visibility FROM syncapi_output_room_events WHERE event_id IN ($1)"
@@ -383,8 +387,12 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 	return
 }
 
-// InsertEvent into the output_room_events table. AddState and removeState are an optional list of state event IDs. Returns the position
-// of the inserted event.
+func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID string) (bool, error) {
+	var applied bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND "+hasStateDeltaSQL+")", eventID).Scan(&applied)
+	return applied, err
+}
+
 func (s *outputRoomEventsStatements) InsertEvent(
 	ctx context.Context, txn *sql.Tx,
 	event *rstypes.HeaderedEvent, addState, removeState []string,
@@ -412,7 +420,7 @@ func (s *outputRoomEventsStatements) InsertEvent(
 	}
 
 	var addStateJSON, removeStateJSON []byte
-	if len(addState) > 0 {
+	if len(addState) > 0 || (addState != nil && removeState == nil) {
 		addStateJSON, err = json.Marshal(addState)
 	}
 	if err != nil {
@@ -430,7 +438,7 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		return 0, err
 	}
 	insertStmt := sqlutil.TxStmt(txn, s.insertEventStmt)
-	_, err = insertStmt.ExecContext(
+	result, err := insertStmt.ExecContext(
 		ctx,
 		streamPos,
 		event.RoomID().String(),
@@ -446,6 +454,20 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		excludeFromSync,
 		historyVisibility,
 	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected != 0 {
+		return streamPos, err
+	}
+	// The conflict did not add any state. Return the original position.
+	const query = "SELECT id FROM syncapi_output_room_events WHERE event_id = $1"
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	}
 	return streamPos, err
 }
 

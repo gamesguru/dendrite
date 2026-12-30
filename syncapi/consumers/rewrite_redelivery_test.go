@@ -77,11 +77,17 @@ func (r *rewriteRoomserverAPI) QueryEventsByID(
 // A rewrite whose reload failed after it committed must reconcile the notifier
 // on redelivery without restoring state changes that committed later.
 func TestCommittedRewriteRedeliveryPreservesLaterLeave(t *testing.T) {
-	for _, initialReloadFails := range []bool{false, true} {
-		name := "successful reload"
-		if initialReloadFails {
-			name = "failed reload"
-		}
+	for _, tc := range []struct {
+		name                           string
+		initialReloadFails, backfilled bool
+		emptyDelta                     bool
+	}{
+		{name: "successful reload"},
+		{name: "failed reload", initialReloadFails: true},
+		{name: "backfilled before the first rewrite", backfilled: true},
+		{name: "empty rewrite", emptyDelta: true},
+	} {
+		name, initialReloadFails := tc.name, tc.initialReloadFails
 		t.Run(name, func(t *testing.T) {
 			test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 				alice := test.NewUser(t)
@@ -132,11 +138,35 @@ func TestCommittedRewriteRedeliveryPreservesLaterLeave(t *testing.T) {
 					RewritesState:     true,
 					SendAsServer:      api.DoNotSendToOtherServers,
 				}
+				var backfillPos types.StreamPosition
+				if tc.emptyDelta {
+					require.NoError(t, consumer.onNewRoomEvent(ctx, api.OutputNewRoomEvent{
+						Event: bobJoin, AddsStateEventIDs: joinStateIDs,
+					}))
+				}
+				if tc.backfilled {
+					backfillPos, err = db.WriteEvent(ctx, rewriteEvent, nil, []string{}, []string{}, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+					require.NoError(t, err)
+				}
 				err = consumer.onNewRoomEvent(ctx, rewrite)
 				if initialReloadFails {
 					require.ErrorContains(t, err, "reload joined users")
 				} else {
 					require.NoError(t, err)
+				}
+
+				if tc.backfilled {
+					reader := db.NewDatabaseReader(ctx)
+					state, err := reader.GetStateEvent(ctx, room.ID, spec.MRoomMember, bob.ID)
+					require.NoError(t, err)
+					require.NotNil(t, state)
+					require.Equal(t, bobJoin.EventID(), state.EventID())
+					pos, err := reader.EventPositionInTopology(ctx, rewriteEvent.EventID())
+					require.NoError(t, err)
+					require.Greater(t, pos.PDUPosition, backfillPos)
+					ids, _, err := reader.OutputEvents.SelectStateInRange(ctx, nil, types.Range{From: backfillPos, To: pos.PDUPosition}, nil, []string{room.ID})
+					require.NoError(t, err)
+					require.True(t, ids[room.ID][bobJoin.EventID()])
 				}
 
 				// A later leave commits while the rewrite is waiting for redelivery.
@@ -150,16 +180,14 @@ func TestCommittedRewriteRedeliveryPreservesLaterLeave(t *testing.T) {
 				member, err := consumer.db.Events(t.Context(), []string{bobLeave.EventID()})
 				require.NoError(t, err)
 				require.Len(t, member, 1)
-				snapshot, err := consumer.db.NewDatabaseSnapshot(t.Context())
-				require.NoError(t, err)
-				defer func() { _ = snapshot.Rollback() }()
-				state, err := snapshot.GetStateEvent(t.Context(), room.ID, spec.MRoomMember, bob.ID)
+				reader := consumer.db.NewDatabaseReader(t.Context())
+				state, err := reader.GetStateEvent(t.Context(), room.ID, spec.MRoomMember, bob.ID)
 				require.NoError(t, err)
 				require.Equal(t, bobLeave.EventID(), state.EventID())
 
 				require.NoError(t, consumer.onNewRoomEvent(t.Context(), rewrite),
 					fmt.Sprintf("redelivered rewrite in %s case", name))
-				state, err = snapshot.GetStateEvent(t.Context(), room.ID, spec.MRoomMember, bob.ID)
+				state, err = reader.GetStateEvent(t.Context(), room.ID, spec.MRoomMember, bob.ID)
 				require.NoError(t, err)
 				require.Equal(t, bobLeave.EventID(), state.EventID(), "the redelivered rewrite must not restore the old join")
 			})

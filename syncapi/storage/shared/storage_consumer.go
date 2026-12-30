@@ -102,6 +102,10 @@ func (d *Database) NewDatabaseTransaction(ctx context.Context) (*DatabaseTransac
 	}, nil
 }
 
+func (d *Database) HasStateDelta(ctx context.Context, eventID string) (bool, error) {
+	return d.OutputEvents.HasStateDelta(ctx, eventID)
+}
+
 func (d *Database) Events(ctx context.Context, eventIDs []string) ([]*rstypes.HeaderedEvent, error) {
 	streamEvents, err := d.OutputEvents.SelectEvents(ctx, nil, eventIDs, nil, false)
 	if err != nil {
@@ -477,6 +481,16 @@ func (d *Database) writeEvent(
 			}
 		}
 		ev.Visibility = historyVisibility
+		// A backfilled event can receive its first state delta after clients
+		// have synced past its original position. Keep only one topology row
+		// when the output table assigns it a new stream position.
+		var previous types.StreamPosition
+		if addStateEventIDs != nil || len(removeStateEventIDs) > 0 {
+			_, previous, err = d.Topology.SelectPositionInTopology(ctx, txn, ev.EventID())
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		pos, err := d.OutputEvents.InsertEvent(
 			ctx, txn, ev, addStateEventIDs, removeStateEventIDs, transactionID, excludeFromSync, historyVisibility,
 		)
@@ -484,6 +498,11 @@ func (d *Database) writeEvent(
 			return fmt.Errorf("d.OutputEvents.InsertEvent: %w", err)
 		}
 		pduPosition = pos
+		if previous != 0 && previous != pos {
+			if err = d.Topology.DeleteEventFromTopology(ctx, txn, ev.EventID()); err != nil {
+				return err
+			}
+		}
 		var topoPosition types.StreamPosition
 		if topoPosition, err = d.Topology.InsertEventInTopology(ctx, txn, ev, pos); err != nil {
 			return fmt.Errorf("d.Topology.InsertEventInTopology: %w", err)

@@ -243,6 +243,8 @@ type Database interface {
 	// CurrentStateEventIDs returns the event IDs of a room's current state in
 	// the sync API, which is empty if the sync API has no state for the room.
 	CurrentStateEventIDs(ctx context.Context, roomID string) ([]string, error)
+	// HasStateDelta distinguishes a committed rewrite from a timeline-only copy.
+	HasStateDelta(ctx context.Context, eventID string) (bool, error)
 	// PurgeRoom entirely eliminates a room from the sync API, timeline, state and all.
 	PurgeRoom(ctx context.Context, roomID string) error
 	// DeleteRejectedEvents drops events that the roomserver found to be rejected after it had accepted them.
