@@ -779,15 +779,13 @@ func (t *missingStateReq) lookupStateAfterEventLocally(ctx context.Context, even
 			}
 			for i := range events {
 				found = append(found, t.cacheAndReturn(events[i].PDU))
+				t.hadEvent(events[i].EventID())
 			}
 		}
 		if len(found) == 0 {
 			break
 		}
-		for _, ev := range found {
-			res.AuthEvents = append(res.AuthEvents, ev)
-			t.hadEvent(ev.EventID())
-		}
+		res.AuthEvents = append(res.AuthEvents, found...)
 		nextAuthIDs := make([][]string, 0, len(found))
 		for _, ev := range found {
 			nextAuthIDs = append(nextAuthIDs, ev.AuthEventIDs())

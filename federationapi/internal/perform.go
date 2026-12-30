@@ -41,7 +41,7 @@ func (r *FederationInternalAPI) PerformDirectoryLookup(
 		request.RoomAlias,
 	)
 	if err != nil {
-		r.statistics.ForServer(request.ServerName).Failure() //nolint:contextcheck
+		failBlacklistableError(err, r.statistics.ForServer(request.ServerName)) //nolint:contextcheck
 		return err
 	}
 	response.RoomID = dir.RoomID

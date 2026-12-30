@@ -30,7 +30,8 @@ Install Staticcheck and golangci-lint, then add the Go binary directory to your 
 ```bash
 go install honnef.co/go/tools/cmd/staticcheck@latest
 curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.16.0
-export PATH="$(go env GOPATH)/bin:$PATH"
+go_bin="$(go env GOBIN)"
+export PATH="${go_bin:-$(go env GOPATH)/bin}:$(go env GOPATH)/bin:$PATH"
 
 staticcheck -version
 golangci-lint version
@@ -40,7 +41,8 @@ make lint
 To add the Go binary directory to PATH in future Bash sessions:
 
 ```bash
-echo 'export PATH="$(go env GOPATH)/bin:$PATH"' >> ~/.bashrc
+echo 'go_bin="$(go env GOBIN)"
+export PATH="${go_bin:-$(go env GOPATH)/bin}:$(go env GOPATH)/bin:$PATH"' >> ~/.bashrc
 ```
 
 ## Downloads

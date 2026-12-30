@@ -832,7 +832,15 @@ func (d *Database) GetRoomUpdater(
 	if d.GetRoomUpdaterFn != nil {
 		return d.GetRoomUpdaterFn(ctx, roomInfo)
 	}
-	txn, err := d.DB.Begin()
+	var (
+		txn *sql.Tx
+		err error
+	)
+	if ctx == nil {
+		txn, err = d.DB.Begin()
+	} else {
+		txn, err = d.DB.BeginTx(ctx, nil)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,104 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
 
+// DownloadedState identifies the state returned for one federation lookup.
+type DownloadedState struct {
+	Anchor   string
+	EventIDs []string
+}
+
+// InstallDownloadedState fills missing state keys under the room updater.
+// The notification is an output-only carrier. Storing it as a new event would
+// make the next client event depend on a predecessor that peers cannot auth.
+func (r *Inputer) InstallDownloadedState(
+	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []DownloadedState,
+) (err error) {
+	// Load the accepted outliers before taking the updater's connection.
+	// Keep the order of the queried extremities when combining their state.
+	byAnchor := make(map[string][]types.StateEntry, len(responses))
+	var downloaded []types.StateEntry
+	for _, response := range responses {
+		if len(response.EventIDs) == 0 {
+			continue
+		}
+		entries, loadErr := r.DB.StateEntriesForEventIDs(ctx, response.EventIDs, true)
+		if loadErr != nil {
+			return fmt.Errorf("load downloaded state at %s: %w", response.Anchor, loadErr)
+		}
+		byAnchor[response.Anchor] = entries
+		downloaded = append(downloaded, missingStateEntries(downloaded, entries)...)
+	}
+
+	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+	if err != nil {
+		return err
+	}
+	var succeeded bool
+	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+	latest := updater.LatestEvents()
+	if len(latest) == 0 {
+		return fmt.Errorf("room %s has no latest events", notification.RoomID())
+	}
+	resolver := state.NewStateResolution(updater, roomInfo, r.Queryer)
+	current, err := resolver.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
+	if err != nil {
+		return err
+	}
+	missing := missingStateEntries(current, downloaded)
+	// Only the response for this exact extremity can fill its before-state.
+	// This lets subsequent messages inherit the state without grafting a
+	// sibling's state onto the branch.
+	for _, extremity := range latest {
+		entries := byAnchor[extremity.EventID]
+		if len(entries) == 0 {
+			continue
+		}
+		branch := []types.StateAtEventAndReference{extremity}
+		if _, _, err = repairExtremityState(ctx, updater, &resolver, roomInfo.RoomNID, branch, entries); err != nil {
+			return err
+		}
+	}
+	snapshot := updater.CurrentStateSnapshotNID()
+	if len(missing) > 0 {
+		current = types.DeduplicateStateEntries(append(current, missing...))
+		snapshot, err = updater.AddState(ctx, roomInfo.RoomNID, current)
+		if err != nil {
+			return err
+		}
+	}
+	updates, _, err := r.updateMemberships(ctx, updater, nil, current)
+	if err != nil {
+		return err
+	}
+	last, err := updater.StateAtEventIDs(ctx, []string{updater.LastEventIDSent()})
+	if err != nil {
+		return err
+	}
+	if len(last) != 1 {
+		return fmt.Errorf("missing last sent event in room %s", notification.RoomID())
+	}
+	if err = updater.SetLatestEvents(roomInfo.RoomNID, latest, last[0].EventNID, snapshot); err != nil {
+		return err
+	}
+	// Send the full state even when this download filled no keys: a
+	// downstream component may have lost its copy of the room.
+	u := latestEventsUpdater{
+		ctx: ctx, updater: updater, latest: latest, added: current,
+		event: notification.PDU, lastEventIDSent: updater.LastEventIDSent(),
+		rewritesState: true, sendAsServer: api.DoNotSendToOtherServers,
+		historyVisibility: gomatrixserverlib.HistoryVisibilityJoined,
+	}
+	output, err := u.makeOutputNewRoomEvent()
+	if err != nil {
+		return err
+	}
+	if err = r.OutputProducer.ProduceRoomEvents(notification.RoomID().String(), append(updates, *output)); err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
+}
+
 // updateLatestEvents updates the list of latest events for this room in the database and writes the
 // event to the output log.
 // The latest events are the events that aren't referenced by another event in the database:

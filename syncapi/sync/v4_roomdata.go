@@ -580,16 +580,26 @@ func splitAtHiddenHistory(
 	}
 
 	kept := make([]types.StreamEvent, 0, len(events))
+	var anchor types.TopologyToken
 	for _, ev := range events {
 		pos, err := snapshot.EventPositionInTopology(ctx, ev.EventID())
 		if err != nil {
 			return nil, false, nil, fmt.Errorf("snapshot.EventPositionInTopology: %w", err)
 		}
 		if pos.Depth > gap.Depth || (pos.Depth == gap.Depth && pos.PDUPosition > gap.PDUPosition) {
+			// Stream order can differ from topology order. Page from just
+			// before the earliest retained event in topology order.
+			if len(kept) == 0 || pos.Depth < anchor.Depth || (pos.Depth == anchor.Depth && pos.PDUPosition < anchor.PDUPosition) {
+				anchor = pos
+			}
 			kept = append(kept, ev)
 		}
 	}
-	return kept, true, nil, nil
+	if len(kept) == 0 {
+		return kept, true, &gap, nil
+	}
+	anchor.Decrement()
+	return kept, true, &anchor, nil
 }
 
 // visibleStreamEvents returns the events the user may see under the room's

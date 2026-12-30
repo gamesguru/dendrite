@@ -50,7 +50,7 @@ func Setup(
 	db storage.Database,
 	fileStore filestore.FileStore,
 	userAPI userapi.MediaUserAPI,
-	client *fclient.Client,
+	clients DownloadClients,
 	federationClient fclient.FederationClient,
 	keyRing gomatrixserverlib.JSONVerifier,
 	rsAPI rsAPI.ClientRoomserverAPI,
@@ -129,25 +129,25 @@ func Setup(
 		MXCToResult: map[string]*types.RemoteRequestResult{},
 	}
 
-	downloadHandler := makeDownloadAPI("download_unauthed", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI)
+	downloadHandler := makeDownloadAPI("download_unauthed", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI)
 	v3mux.Handle("/download/{serverName}/{mediaId}", downloadHandler).Methods(http.MethodGet, http.MethodOptions)
 	v3mux.Handle("/download/{serverName}/{mediaId}/{downloadName}", downloadHandler).Methods(http.MethodGet, http.MethodOptions)
 
 	v3mux.Handle(
 		"/thumbnail/{serverName}/{mediaId}",
-		makeDownloadAPI("thumbnail_unauthed", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI),
+		makeDownloadAPI("thumbnail_unauthed", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI),
 	).Methods(http.MethodGet, http.MethodOptions)
 
 	// v1 client endpoints requiring auth. Call guests may download media to
 	// display it in the rooms they joined, but not upload any.
-	downloadHandlerAuthed := httputil.MakeHTTPAPI("download", userAPI, cfg.Global.Metrics.Enabled, makeDownloadAPI("download_authed_client", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI), httputil.WithAuth(), httputil.WithAllowCallGuests())
+	downloadHandlerAuthed := httputil.MakeHTTPAPI("download", userAPI, cfg.Global.Metrics.Enabled, makeDownloadAPI("download_authed_client", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI), httputil.WithAuth(), httputil.WithAllowCallGuests())
 	v1mux.Handle("/config", configHandler).Methods(http.MethodGet, http.MethodOptions)
 	v1mux.Handle("/download/{serverName}/{mediaId}", downloadHandlerAuthed).Methods(http.MethodGet, http.MethodOptions)
 	v1mux.Handle("/download/{serverName}/{mediaId}/{downloadName}", downloadHandlerAuthed).Methods(http.MethodGet, http.MethodOptions)
 
 	v1mux.Handle(
 		"/thumbnail/{serverName}/{mediaId}",
-		httputil.MakeHTTPAPI("thumbnail", userAPI, cfg.Global.Metrics.Enabled, makeDownloadAPI("thumbnail_authed_client", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI), httputil.WithAuth(), httputil.WithAllowCallGuests()),
+		httputil.MakeHTTPAPI("thumbnail", userAPI, cfg.Global.Metrics.Enabled, makeDownloadAPI("thumbnail_authed_client", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, false, rsAPI, fsAPI, userAPI), httputil.WithAuth(), httputil.WithAllowCallGuests()),
 	).Methods(http.MethodGet, http.MethodOptions)
 
 	// URL previews. Disabled, the routes stay unregistered and answer 404
@@ -172,11 +172,11 @@ func Setup(
 	// same, but for federation
 	v1fedMux.Handle("/download/{mediaId}", federationrouting.MakeFedHTTPAPI(
 		cfg.Global.ServerName, cfg.Global.IsLocalServerName, keyRing,
-		makeDownloadAPI("download_authed_federation", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, true, rsAPI, fsAPI, userAPI),
+		makeDownloadAPI("download_authed_federation", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, true, rsAPI, fsAPI, userAPI),
 	)).Methods(http.MethodGet, http.MethodOptions)
 	v1fedMux.Handle("/thumbnail/{mediaId}", federationrouting.MakeFedHTTPAPI(
 		cfg.Global.ServerName, cfg.Global.IsLocalServerName, keyRing,
-		makeDownloadAPI("thumbnail_authed_federation", &cfg.MediaAPI, rateLimits, db, fileStore, client, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, true, rsAPI, fsAPI, userAPI),
+		makeDownloadAPI("thumbnail_authed_federation", &cfg.MediaAPI, rateLimits, db, fileStore, clients, federationClient, activeRemoteRequests, activeThumbnailGeneration, pendingUploads, true, rsAPI, fsAPI, userAPI),
 	)).Methods(http.MethodGet, http.MethodOptions)
 }
 
@@ -228,7 +228,7 @@ func makeDownloadAPI(
 	rateLimits *httputil.RateLimits,
 	db storage.Database,
 	fileStore filestore.FileStore,
-	client *fclient.Client,
+	clients DownloadClients,
 	fedClient fclient.FederationClient,
 	activeRemoteRequests *types.ActiveRemoteRequests,
 	activeThumbnailGeneration *types.ActiveThumbnailGeneration,
@@ -300,7 +300,7 @@ func makeDownloadAPI(
 			cfg,
 			db,
 			fileStore,
-			client,
+			clients,
 			fedClient,
 			activeRemoteRequests,
 			activeThumbnailGeneration,

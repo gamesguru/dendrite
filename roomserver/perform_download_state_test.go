@@ -199,7 +199,7 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		require.NoError(t, rig.rsAPI.QueryServerBannedFromRoom(ctx, &api.QueryServerBannedFromRoomRequest{RoomID: room.ID, ServerName: "banned.example"}, &banned))
 		require.True(t, banned.Banned, "the downloaded ACL must be in force")
 
-		// The state arrives with one ordinary event, which stays on this server.
+		// One local notification carries the state to the other components.
 		msg, err := output.NextMsg(5 * time.Second)
 		require.NoError(t, err)
 		var out api.OutputEvent
@@ -232,17 +232,23 @@ func TestPerformAdminDownloadState(t *testing.T) {
 		}
 		require.ElementsMatch(t, missing, delivered)
 
-		// The other server continues from the last event it knows. That must not
-		// take the downloaded state away again.
-		rig.send(room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "next"}, test.WithPrevEvents(latest.EventID())))
+		// The download must leave the room's graph at the last event known to peers.
+		var state api.QueryLatestEventsAndStateResponse
+		require.NoError(t, rig.rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &state))
+		require.Equal(t, []string{latest.EventID()}, state.LatestEvents)
+		require.Equal(t, state.LatestEvents, out.NewRoomEvent.LatestEventIDs)
+
+		// The other server continues from the last event it knows.
+		next := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "next"}, test.WithPrevEvents(latest.EventID()))
+		rig.send(next)
 		requireState()
 
 		// Our next event reaches the missing member's server. No server gets the
 		// event which came with the state.
-		var state api.QueryLatestEventsAndStateResponse
 		require.NoError(t, rig.rsAPI.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: room.ID}, &state))
-		require.Contains(t, state.LatestEvents, out.NewRoomEvent.Event.EventID())
+		require.Equal(t, []string{next.EventID()}, state.LatestEvents)
 		ours := room.CreateEvent(t, dave, "m.room.message", map[string]any{"body": "ours"}, test.WithPrevEvents(state.LatestEvents...))
+		require.Equal(t, []string{next.EventID()}, ours.PrevEventIDs())
 		rig.send(ours)
 		requireState()
 		for _, server := range []spec.ServerName{remoteServer, "other.example"} {

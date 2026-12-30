@@ -413,7 +413,10 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	}
 
 	started := time.Now()
-	if msg.RewritesState {
+	// A rewrite can become an empty delta on redelivery. Always reconcile
+	// the notifier against the committed state for the original rewrite.
+	rewritesState := msg.RewritesState
+	if rewritesState {
 		if err := s.rewriteAsStateDelta(ctx, &msg); err != nil {
 			return err
 		}
@@ -592,13 +595,30 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	// Queue room for metadata recalculation if this is a relevant state event
 	s.queueRoomMetadataUpdate(ev, pduPos)
 
+	roomID := ev.RoomID().String()
+	var joinedUsers []string
+	if rewritesState {
+		// Read outside the notifier lock, without holding a snapshot across
+		// other calls that may need the same database connection.
+		joined, lookupErr := s.db.NewDatabaseReader(ctx).AllJoinedUsersInRoom(ctx, []string{roomID})
+		if lookupErr != nil {
+			return fmt.Errorf("reload joined users for %s: %w", roomID, lookupErr)
+		}
+		joinedUsers = joined[roomID]
+	}
+
 	// Add tracing for the notification step
 	trace.SetTag("pdu_position", pduPos)
 	notifyRegion, _ := zendriteInternal.StartRegion(ctx, "NotifySyncClients")
 	notifyRegion.SetTag("pdu_position", pduPos)
 	s.pduStream.Advance(pduPos)
 	s.advanceSticky(stickyPos)
-	s.notifier.OnNewEvent(ctx, ev, ev.RoomID().String(), nil, types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos})
+	pos := types.StreamingToken{PDUPosition: pduPos, StickyPosition: stickyPos}
+	if rewritesState {
+		s.notifier.OnStateRewrite(roomID, joinedUsers, pos)
+	} else {
+		s.notifier.OnNewEvent(ctx, ev, roomID, nil, pos)
+	}
 	notifyRegion.EndRegion()
 
 	return nil

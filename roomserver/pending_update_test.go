@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/roomserver/api"
@@ -61,5 +62,32 @@ func TestQueryLatestStateAfterPendingUpdate(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			require.Fail(t, "the query must continue after the update")
 		}
+	})
+}
+
+func TestMediaReferencesWithIncompleteState(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		ctx := t.Context()
+		rig := newRoomRig(t, dbType, nil)
+		alice, bob := test.NewUser(t), test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"url": "mxc://remote/before"})
+		join := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"url": "mxc://remote/after"})
+		rig.send(room.Events()...)
+		info, err := rig.db.RoomInfo(ctx, room.ID)
+		require.NoError(t, err)
+		references := func(uri string) []string {
+			var res api.QueryMediaReferencesResponse
+			require.NoError(t, rig.rsAPI.QueryMediaReferences(ctx, &api.QueryMediaReferencesRequest{UserID: bob.ID, MediaURI: uri}, &res))
+			return res.RoomIDs
+		}
+		require.Contains(t, references("mxc://remote/before"), room.ID)
+		require.NoError(t, rig.rsAPI.SetRoomPartialState(ctx, info.RoomNID, join.EventID(), "test", []string{"test"}, 0))
+		require.Empty(t, references("mxc://remote/before"))
+		require.Contains(t, references("mxc://remote/after"), room.ID)
+		_, err = rig.rsAPI.ClearRoomPartialState(ctx, info.RoomNID)
+		require.NoError(t, err)
+		require.Empty(t, references("mxc://remote/before"))
 	})
 }

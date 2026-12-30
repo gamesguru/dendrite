@@ -77,6 +77,7 @@ type downloadRequest struct {
 	Logger            *log.Entry
 	DownloadFilename  string
 	multipartResponse bool // whether we need to return a multipart/mixed response (for requests coming in over federation)
+	responseStarted   bool
 	fedClient         fclient.FederationClient
 	origin            spec.ServerName
 	// pendingTimeout is how long to wait for media created with POST /create
@@ -123,6 +124,13 @@ var allowInlineTypes = map[types.ContentType]struct{}{
 // uploads before spec v1.12 and non-compliant remote servers did (MSC2701).
 const defaultContentType types.ContentType = "application/octet-stream"
 
+// DownloadClients keeps origin fetches bounded while peer transfers use the
+// incoming request's lifetime after the peer has returned its headers.
+type DownloadClients struct {
+	Origin *fclient.Client
+	Peer   *fclient.Client
+}
+
 // Download implements GET /download and GET /thumbnail
 // Files from this server (i.e. origin == cfg.ServerName) are served directly
 // Files from remote servers (i.e. origin != cfg.ServerName) are cached locally.
@@ -137,7 +145,7 @@ func Download(
 	cfg *config.MediaAPI,
 	db storage.Database,
 	fileStore filestore.FileStore,
-	client *fclient.Client,
+	clients DownloadClients,
 	fedClient fclient.FederationClient,
 	activeRemoteRequests *types.ActiveRemoteRequests,
 	activeThumbnailGeneration *types.ActiveThumbnailGeneration,
@@ -202,9 +210,16 @@ func Download(
 	allowRemote := !strings.EqualFold(req.URL.Query().Get("allow_remote"), "false")
 	metadata, err := dReq.doDownload(
 		req.Context(), w, cfg, db, fileStore,
-		client, activeRemoteRequests, activeThumbnailGeneration, allowRemote,
+		clients.Origin, activeRemoteRequests, activeThumbnailGeneration, allowRemote,
 	)
 	if err != nil {
+		if dReq.responseStarted {
+			// A failed copy may already have committed headers and media bytes.
+			// The response is already committed, so do not attempt a fallback
+			// or append a JSON error to the partial body.
+			dReq.Logger.WithError(err).Warn("Media response interrupted")
+			return
+		}
 		if errors.Is(err, errNotYetUploaded) {
 			// The content may still arrive, so this must not be cached.
 			w.Header().Set("Cache-Control", "no-store")
@@ -218,7 +233,7 @@ func Download(
 			dReq.jsonErrorResponse(w, httputil.LimitExceededResponse("Too many thumbnails are being generated", time.Second))
 			return
 		}
-		if dReq.tryRoomMediaFallback(req, w, cfg, client, roomserverAPI, federationAPI, userAPI) {
+		if dReq.tryRoomMediaFallback(req, w, cfg, clients.Peer, roomserverAPI, federationAPI, userAPI) {
 			return
 		}
 		// Whether the fallback can help depends on who asks, so this failure must
@@ -233,7 +248,6 @@ func Download(
 			})
 			return
 		}
-		// TODO: Handle the fact we might have started writing the response
 		dReq.jsonErrorResponse(w, util.JSONResponse{
 			Code: http.StatusNotFound,
 			JSON: spec.NotFound("Failed to download: " + err.Error()),
@@ -579,7 +593,7 @@ func (r *downloadRequest) doDownload(
 	// delete the stale DB record and re-fetch from the remote server.
 	// This handles the case where the media storage was wiped but the database
 	// still has stale records.
-	if errors.Is(err, filestore.ErrNotFound) && r.MediaMetadata.Origin != cfg.Matrix.ServerName {
+	if !r.responseStarted && errors.Is(err, filestore.ErrNotFound) && r.MediaMetadata.Origin != cfg.Matrix.ServerName {
 		if !allowRemote {
 			return nil, err
 		}
@@ -700,6 +714,7 @@ func (r *downloadRequest) respondFromStore(
 	w.Header().Set("Content-Type", string(contentType))
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(responseMetadata.FileSizeBytes), 10))
 	contentSecurityPolicy := mediaContentSecurityPolicy
+	r.responseStarted = true
 
 	if !r.multipartResponse {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)

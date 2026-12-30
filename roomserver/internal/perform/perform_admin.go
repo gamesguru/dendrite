@@ -272,9 +272,8 @@ const stateDownloadEventType = "org.matrix.zendrite.state_download"
 // serverName has at the room's latest events. Where the two servers disagree on
 // a state key, ours is kept.
 //
-// The state is installed by an ordinary event which isn't sent to other servers,
-// as it is for a federated join. The memberships and the other components are
-// therefore updated in the same way as for any other event.
+// The local notification carries the state to other components. It is never
+// a predecessor of a federated event.
 func (r *Admin) PerformAdminDownloadState(
 	ctx context.Context,
 	roomID, userID string, serverName spec.ServerName,
@@ -300,7 +299,7 @@ func (r *Admin) PerformAdminDownloadState(
 	if err != nil {
 		return err
 	}
-	authEvents, remoteState, err := r.fetchRemoteState(ctx, roomID, serverName, roomInfo, roomState.LatestEvents)
+	authEvents, remoteState, byEvent, err := r.fetchRemoteState(ctx, roomID, serverName, roomInfo, roomState.LatestEvents)
 	if err != nil {
 		return err
 	}
@@ -321,28 +320,11 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("failed to store %d auth/state events needed to rebuild room state: %w", len(outlierReq.InputRoomEvents), outlierRes.Err())
 	}
 
-	// The other server can take minutes to answer. Read our own state again, as
-	// installing the one from before would undo what has changed since.
+	// Build the local notification against the latest state. The installer
+	// reads the current snapshot again under the room updater.
 	if roomState, err = r.latestEventsAndState(ctx, roomID, roomInfo); err != nil {
 		return err
 	}
-	have := make(map[gomatrixserverlib.StateKeyTuple]struct{}, len(roomState.StateEvents)+len(remoteState))
-	stateIDs := make([]string, 0, len(roomState.StateEvents)+len(remoteState))
-	// Our own events come first, so they are the ones kept. GET /state returns
-	// the state before the queried event, so if that event is a join, for
-	// example, the other server answers with the membership from before it.
-	installed := slices.Concat(roomState.StateEvents, remoteState)
-	roomState.StateEvents = roomState.StateEvents[:0:0]
-	for _, event := range installed {
-		key := gomatrixserverlib.StateKeyTuple{EventType: event.Type(), StateKey: *event.StateKey()}
-		if _, ok := have[key]; ok {
-			continue
-		}
-		have[key] = struct{}{}
-		roomState.StateEvents = append(roomState.StateEvents, event)
-		stateIDs = append(stateIDs, event.EventID())
-	}
-
 	// The administrator need not be in the room, and then has no sender ID.
 	sender := userID
 	senderID, err := r.Queryer.QuerySenderIDForUser(ctx, *validRoomID, *fullUserID)
@@ -371,26 +353,11 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("eventutil.BuildEvent: %w", err)
 	}
 
-	stateReq := &api.InputRoomEventsRequest{
-		InputRoomEvents: []api.InputRoomEvent{{
-			Kind:          api.KindNew,
-			Event:         event,
-			Origin:        r.Cfg.Matrix.ServerName,
-			HasState:      true,
-			StateEventIDs: stateIDs,
-			SendAsServer:  api.DoNotSendToOtherServers,
-			SkipEventAuth: true,
-		}},
-		Asynchronous: false,
-	}
-	stateRes := &api.InputRoomEventsResponse{}
-	r.Inputer.InputRoomEvents(ctx, stateReq, stateRes)
-	if stateRes.ErrMsg != "" {
-		return stateRes.Err()
+	if err = r.Inputer.InstallDownloadedState(ctx, roomInfo, event, byEvent); err != nil {
+		return err
 	}
 
-	// The input applies a server ACL that is sent to the room, but not one that
-	// comes with the state of another event.
+	// Apply the ACL from the committed state.
 	aclEvent, err := r.DB.GetStateEvent(ctx, roomID, acls.MRoomServerACL, "")
 	if err != nil {
 		return fmt.Errorf("r.DB.GetStateEvent: %w", err)
@@ -457,9 +424,12 @@ func (r *Admin) fetchRemoteState(
 	serverName spec.ServerName,
 	roomInfo *types.RoomInfo,
 	latestEvents []string,
-) (authEvents, stateEvents []*types.HeaderedEvent, err error) {
+) (authEvents, stateEvents []*types.HeaderedEvent, byEvent []input.DownloadedState, err error) {
 	verify := func(events []gomatrixserverlib.PDU, seen map[string]struct{}) (valid []*types.HeaderedEvent) {
 		for _, event := range events {
+			if event.RoomID().String() != roomID {
+				continue
+			}
 			if _, ok := seen[event.EventID()]; ok {
 				continue
 			}
@@ -480,18 +450,28 @@ func (r *Admin) fetchRemoteState(
 	}
 
 	seenAuth, seenState := make(map[string]struct{}), make(map[string]struct{})
+	byEvent = make([]input.DownloadedState, 0, len(latestEvents))
 	for _, latest := range latestEvents {
 		remote, lookupErr := r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, latest, roomInfo.RoomVersion)
 		if lookupErr != nil {
-			return nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", latest, lookupErr)
+			return nil, nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", latest, lookupErr)
 		}
 		authEvents = append(authEvents, verify(remote.GetAuthEvents().UntrustedEvents(roomInfo.RoomVersion), seenAuth)...)
 		state := slices.DeleteFunc(remote.GetStateEvents().UntrustedEvents(roomInfo.RoomVersion), func(event gomatrixserverlib.PDU) bool {
 			return event.StateKey() == nil
 		})
-		stateEvents = append(stateEvents, verify(state, seenState)...)
+		// Keep each verified response tied to the event it describes.
+		response := input.DownloadedState{Anchor: latest}
+		for _, event := range verify(state, make(map[string]struct{})) {
+			response.EventIDs = append(response.EventIDs, event.EventID())
+			if _, known := seenState[event.EventID()]; !known {
+				seenState[event.EventID()] = struct{}{}
+				stateEvents = append(stateEvents, event)
+			}
+		}
+		byEvent = append(byEvent, response)
 	}
-	return authEvents, stateEvents, nil
+	return authEvents, stateEvents, byEvent, nil
 }
 
 // PerformAdminBridgeState submits an ordinary new event from userID whose

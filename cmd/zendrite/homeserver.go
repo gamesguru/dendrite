@@ -132,10 +132,11 @@ func startHomeserver(processCtx *process.ProcessContext, cfg *config.Zendrite, h
 	fsAPI.SetUserAPI(userAPI)
 
 	monolith := setup.Monolith{
-		Config:    cfg,
-		Client:    httpClient,
-		FedClient: federationClient,
-		KeyRing:   keyRing,
+		Config:              cfg,
+		Client:              httpClient,
+		MediaFallbackClient: basepkg.CreateMediaFallbackClient(cfg, dnsCache),
+		FedClient:           federationClient,
+		KeyRing:             keyRing,
 
 		AppserviceAPI: asAPI,
 		// always use the concrete impl here even in -http mode because adding public routes

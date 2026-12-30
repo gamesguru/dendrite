@@ -74,6 +74,20 @@ func (n *Notifier) SetCurrentPosition(currPos types.StreamingToken) {
 	n.currPos = currPos
 }
 
+// OnStateRewrite replaces the room's joined users and wakes both the old
+// and new sets. A rewrite may restore or remove memberships without a
+// membership event of its own.
+func (n *Notifier) OnStateRewrite(roomID string, joinedUsers []string, posUpdate types.StreamingToken) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.currPos.ApplyUpdates(posUpdate)
+	n._removeEmptyUserStreams()
+	previous := n._joinedUsers(roomID)
+	delete(n.roomIDToJoinedUsers, roomID)
+	n.setUsersJoinedToRooms(map[string][]string{roomID: joinedUsers})
+	n._wakeupUsers(append(previous, joinedUsers...), n._peekingDevices(roomID), n.currPos)
+}
+
 // OnNewEvent is called when a new event is received from the room server. Must only be
 // Called from a single goroutine, to avoid races between updates which could set the
 // current sync position incorrectly.

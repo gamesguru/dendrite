@@ -17,6 +17,7 @@ import (
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/matrix-org/util"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
@@ -427,5 +428,39 @@ func newTestSyncRequest(userID, deviceID string, since types.StreamingToken) typ
 		WantFullState: false,
 		Log:           util.GetLogger(context.TODO()),
 		Context:       context.TODO(),
+	}
+}
+
+func TestStateRewriteWakesRestoredUsers(t *testing.T) {
+	n := NewNotifier(&TestRoomServer{})
+	n.setUsersJoinedToRooms(map[string][]string{roomID: {alice}})
+	restored := n.GetListener(newTestSyncRequest(bob, bobDev, syncPositionBefore))
+	defer restored.Close()
+	removed := n.GetListener(newTestSyncRequest(alice, aliceDev, syncPositionBefore))
+	defer removed.Close()
+	restoredReady := restored.GetNotifyChannel(syncPositionBefore)
+	removedReady := removed.GetNotifyChannel(syncPositionBefore)
+
+	n.OnStateRewrite(roomID, []string{bob}, syncPositionAfter)
+	require.Equal(t, []string{bob}, n.JoinedUsers(roomID))
+	for _, ready := range []<-chan struct{}{restoredReady, removedReady} {
+		select {
+		case <-ready:
+		default:
+			t.Fatal("state rewrite did not wake a user whose membership changed")
+		}
+	}
+	restoredReady = restored.GetNotifyChannel(syncPositionAfter)
+	removedReady = removed.GetNotifyChannel(syncPositionAfter)
+	n.OnNewEvent(t.Context(), &randomMessageEvent, roomID, nil, syncPositionAfter2)
+	select {
+	case <-restoredReady:
+	default:
+		t.Fatal("the restored user missed the next room event")
+	}
+	select {
+	case <-removedReady:
+		t.Fatal("the removed user still received room wakeups")
+	default:
 	}
 }

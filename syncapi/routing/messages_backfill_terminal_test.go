@@ -29,8 +29,9 @@ import (
 // that every server lacks the remaining history.
 type terminalAfterBatchesAPI struct {
 	noPrevStateRoomserver
-	batches [][]*rstypes.HeaderedEvent
-	calls   int
+	batches   [][]*rstypes.HeaderedEvent
+	calls     int
+	retryable bool
 }
 
 func (f *terminalAfterBatchesAPI) PerformBackfill(_ context.Context, _ *api.PerformBackfillRequest, res *api.PerformBackfillResponse) error {
@@ -40,7 +41,7 @@ func (f *terminalAfterBatchesAPI) PerformBackfill(_ context.Context, _ *api.Perf
 		res.HistoryVisibility = gomatrixserverlib.HistoryVisibilityShared
 		return nil
 	}
-	return &api.BackfillUnavailableError{Retryable: false, Err: errors.New("no server has these events")}
+	return &api.BackfillUnavailableError{Retryable: f.retryable, Err: errors.New("backfill unavailable")}
 }
 
 // After an earlier round left a gap open, a definitive "no server has the
@@ -48,6 +49,15 @@ func (f *terminalAfterBatchesAPI) PerformBackfill(_ context.Context, _ *api.Perf
 // events fetched so far as a complete page instead of making the client retry
 // the same cursor forever.
 func TestBackwardBackfillTerminalAnswerAfterIncompleteIsComplete(t *testing.T) {
+	testBackfillAfterPartialProgress(t, false)
+}
+
+func TestBackwardBackfillRetryableFailurePreservesCursor(t *testing.T) {
+	testBackfillAfterPartialProgress(t, true)
+}
+
+func testBackfillAfterPartialProgress(t *testing.T, retryable bool) {
+	t.Helper()
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)
 		room := test.NewRoom(t, alice)
@@ -79,7 +89,7 @@ func TestBackwardBackfillTerminalAnswerAfterIncompleteIsComplete(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, extremities, child.EventID())
 
-		federation := &terminalAfterBatchesAPI{batches: [][]*rstypes.HeaderedEvent{{backfilled}}}
+		federation := &terminalAfterBatchesAPI{retryable: retryable, batches: [][]*rstypes.HeaderedEvent{{backfilled}}}
 		req := &messagesReq{
 			ctx:              ctx,
 			db:               db,
@@ -91,6 +101,15 @@ func TestBackwardBackfillTerminalAnswerAfterIncompleteIsComplete(t *testing.T) {
 			backwardOrdering: true,
 			from:             &types.TopologyToken{Depth: 35},
 			filter:           &synctypes.RoomEventFilter{Limit: 10},
+		}
+		if retryable {
+			page := []types.StreamEvent{{HeaderedEvent: child}}
+			req.filter.Limit = len(page)
+			events, err := req.handleNonEmptyEventsSlice(page)
+			require.ErrorIs(t, err, errBackwardBackfillIncomplete)
+			require.Empty(t, events)
+			require.Equal(t, 2, federation.calls)
+			return
 		}
 		fetched, incomplete, err := req.backfillBackwardUntilComplete(extremities, nil, 10)
 		require.NoError(t, err)

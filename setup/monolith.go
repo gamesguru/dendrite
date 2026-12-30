@@ -34,10 +34,11 @@ import (
 // Monolith represents an instantiation of all dependencies required to build
 // all components of Zendrite, for use in monolith mode.
 type Monolith struct {
-	Config    *config.Zendrite
-	KeyRing   *gomatrixserverlib.KeyRing
-	Client    *fclient.Client
-	FedClient fclient.FederationClient
+	Config              *config.Zendrite
+	KeyRing             *gomatrixserverlib.KeyRing
+	Client              *fclient.Client
+	MediaFallbackClient *fclient.Client
+	FedClient           fclient.FederationClient
 
 	AppserviceAPI appserviceAPI.AppServiceInternalAPI
 	FederationAPI federationAPI.FederationInternalAPI
@@ -76,7 +77,7 @@ func (m *Monolith) AddAllPublicRoutes(
 	federationapi.AddPublicRoutes(
 		processCtx, routers, cfg, natsInstance, m.UserAPI, m.FedClient, m.KeyRing, m.RoomserverAPI, m.FederationAPI, enableMetrics,
 	)
-	mediaapi.AddPublicRoutes(routers, cm, cfg, m.UserAPI, m.Client, m.FedClient, m.KeyRing, m.Owner, m.RoomserverAPI, m.FederationAPI, processCtx.Context())
+	mediaapi.AddPublicRoutes(routers, cm, cfg, m.UserAPI, m.Client, m.MediaFallbackClient, m.FedClient, m.KeyRing, m.Owner, m.RoomserverAPI, m.FederationAPI, processCtx.Context())
 	syncapi.AddPublicRoutes(processCtx, routers, cfg, cm, natsInstance, m.UserAPI, m.RoomserverAPI, caches, enableMetrics, m.FedClient, m.KeyRing)
 
 	if m.RelayAPI != nil {

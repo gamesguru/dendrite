@@ -98,6 +98,16 @@ func TestHistoricalTimelineReachesHiddenHistory(t *testing.T) {
 				wantLimited: true,
 			},
 			{
+				name: "retained events arrive out of topology order",
+				events: []stored{
+					{join, false, shared}, {hiddenGap, true, shared},
+					{newerB, false, shared}, {newerA, false, shared},
+				},
+				want:        []string{newerB.EventID(), newerA.EventID()},
+				wantLimited: true,
+				wantPaged:   []*rstypes.HeaderedEvent{hiddenGap, join},
+			},
+			{
 				name: "limited timeline does not jump over an interleaved excluded gap",
 				events: append(append([]stored(nil), history...),
 					stored{join, false, shared}, stored{olderA, false, shared}, stored{olderB, false, shared},

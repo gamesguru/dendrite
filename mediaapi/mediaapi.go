@@ -31,7 +31,7 @@ func AddPublicRoutes(
 	cm *sqlutil.Connections,
 	cfg *config.Zendrite,
 	userAPI userapi.MediaUserAPI,
-	client *fclient.Client,
+	client, peerClient *fclient.Client,
 	fedClient fclient.FederationClient,
 	keyRing gomatrixserverlib.JSONVerifier,
 	owner ownership.Owner,
@@ -62,6 +62,6 @@ func AddPublicRoutes(
 	go routing.SweepExpiredPendingMedia(ctx, mediaDB)
 
 	routing.Setup(
-		routers, cfg, mediaDB, fileStore, userAPI, client, fedClient, keyRing, rsAPI, fsAPI, ctx,
+		routers, cfg, mediaDB, fileStore, userAPI, routing.DownloadClients{Origin: client, Peer: peerClient}, fedClient, keyRing, rsAPI, fsAPI, ctx,
 	)
 }

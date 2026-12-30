@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
@@ -18,6 +19,7 @@ import (
 
 	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage"
+	"codefloe.com/pat-s/zendrite/mediaapi/storage/filestore"
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
 	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -221,7 +223,7 @@ func TestFailedMediaFallback(t *testing.T) {
 			rec := httptest.NewRecorder()
 			rec.Header().Set("Cache-Control", "public,max-age=86400,s-maxage=86400")
 			Download(
-				rec, req, "remote", "media", cfg, failingMediaDatabase{}, nil, fclient.NewClient(), nil,
+				rec, req, "remote", "media", cfg, failingMediaDatabase{}, nil, DownloadClients{Peer: fclient.NewClient()}, nil,
 				nil, nil, nil, false, "", false, roomserver, mediaReferenceFederation{}, tc.userAPI,
 			)
 			require.Equal(t, http.StatusNotFound, rec.Code)
@@ -229,4 +231,37 @@ func TestFailedMediaFallback(t *testing.T) {
 			require.Equal(t, tc.wantLookups, lookups)
 		})
 	}
+}
+
+type cachedMediaDatabase struct{ storage.Database }
+
+func (cachedMediaDatabase) GetMediaMetadata(context.Context, types.MediaID, spec.ServerName) (*types.MediaMetadata, error) {
+	return &types.MediaMetadata{Origin: "remote", MediaID: "media", FileSizeBytes: 10}, nil
+}
+
+type interruptedMediaStore struct{ filestore.FileStore }
+
+func (interruptedMediaStore) Stat(context.Context, types.Base64Hash) (types.FileSizeBytes, bool, error) {
+	return 10, true, nil
+}
+
+func (interruptedMediaStore) Open(context.Context, types.Base64Hash) (io.ReadCloser, types.FileSizeBytes, error) {
+	body := io.MultiReader(strings.NewReader("first"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	return io.NopCloser(body), 10, nil
+}
+
+func TestInterruptedMediaResponseDoesNotStartFallback(t *testing.T) {
+	cfg := &config.MediaAPI{Matrix: &config.Global{ServerName: "local"}}
+	req := httptest.NewRequest(http.MethodGet, "/_matrix/media/v3/download/remote/media", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rec := httptest.NewRecorder()
+	roomserver := mediaReferenceRoomserver{query: func(context.Context, *rsAPI.QueryMediaReferencesRequest, *rsAPI.QueryMediaReferencesResponse) error {
+		t.Fatal("fallback attempted after the response started")
+		return nil
+	}}
+	Download(rec, req, "remote", "media", cfg, cachedMediaDatabase{}, interruptedMediaStore{},
+		DownloadClients{Peer: fclient.NewClient()}, nil, nil, nil, nil, false, "", false,
+		roomserver, mediaReferenceFederation{}, callGuestTokenAPI{})
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "first", rec.Body.String())
 }

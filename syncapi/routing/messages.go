@@ -1706,27 +1706,11 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 				util.GetLogger(r.ctx).WithError(err).Debug("Backfill found no events on the attempted servers")
 				return []*rstypes.HeaderedEvent{}, nil
 			}
-			if errors.Is(err, errBackwardBackfillFetch) && len(events) > 0 {
-				// A later round failed after an earlier round supplied events.
-				// Return that progress and leave the frontier open for a retry.
-				util.GetLogger(r.ctx).WithError(err).Warn("Backfill stopped after partial progress; returning fetched history")
-				err = nil
-			} else {
-				// A transient failure must not look like the end of history: the
-				// client would stop paginating and never retry the extremity.
-				util.GetLogger(r.ctx).WithError(err).Warn("Backfill failed; returning an error so the client can retry")
-				return nil, err
-			}
+			// A transient failure must not look like the end of history.
+			return nil, err
 		}
 		if incomplete {
-			if len(events) == 0 {
-				return nil, errBackwardBackfillIncomplete
-			}
-			// A partial batch is useful history. Return it and leave the gap
-			// open so the next page can retry from its cursor; do not hide the
-			// events already fetched behind a 429 response.
-			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
-				Warn("Backfill left a gap; returning the events fetched so far")
+			return nil, errBackwardBackfillIncomplete
 		}
 		if justAbove && len(events) == 0 {
 			// Later requests end here without asking every server again.
@@ -1878,8 +1862,7 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 				util.GetLogger(r.ctx).WithError(bfErr).Warn("Backfill at backward extremity failed")
 			}
 			if incomplete {
-				util.GetLogger(r.ctx).WithField("room_id", r.roomID).
-					Warn("Backfill at page boundary left a gap; returning available events")
+				return nil, errBackwardBackfillIncomplete
 			}
 			// Backfilled events come from federation and are not pre-filtered
 			// by the database query, so apply the client's filter here too.
@@ -1937,16 +1920,9 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 			}
 			// Backfill is best effort: fall back to the events we have locally.
 			util.GetLogger(r.ctx).WithError(err).Warn("Backfill failed, returning only local events")
-		case incomplete && len(pdus) == 0:
-			// Backfill is best effort. Keep the local page and leave the
-			// extremity open so a later request can retry the gap.
-			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
-				Warn("Backfill made no progress, returning only local events")
+		case incomplete:
+			return nil, errBackwardBackfillIncomplete
 		default:
-			if incomplete {
-				util.GetLogger(r.ctx).WithField("room_id", r.roomID).
-					Warn("Backfill left a gap; returning the events fetched so far")
-			}
 			r.didBackfill = true
 			if len(pdus) > 0 {
 				if err = r.sortByTopology(pdus); err != nil {
