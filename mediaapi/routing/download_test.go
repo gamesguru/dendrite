@@ -187,6 +187,18 @@ func Test_Multipart(t *testing.T) {
 	assert.Equal(t, responseBody, string(gotResponse))
 }
 
+func Test_MultipartDoesNotCloseAfterInterruptedMedia(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := &downloadRequest{MediaMetadata: &types.MediaMetadata{}}
+	reader := io.MultiReader(strings.NewReader("partial media"), iotest.ErrReader(errors.New("interrupted")))
+
+	_, err := multipartResponse(rec, r, "application/octet-stream", reader)
+	require.Error(t, err)
+	boundary := strings.TrimPrefix(rec.Header().Get("Content-Type"), "multipart/mixed; boundary=")
+	require.Contains(t, rec.Body.String(), "partial media")
+	require.NotContains(t, rec.Body.String(), "--"+boundary+"--")
+}
+
 type lockedTokenAPI struct{}
 
 func (lockedTokenAPI) QueryAccessToken(_ context.Context, _ *userapi.QueryAccessTokenRequest, res *userapi.QueryAccessTokenResponse) error {
@@ -264,4 +276,22 @@ func TestInterruptedMediaResponseDoesNotStartFallback(t *testing.T) {
 		roomserver, mediaReferenceFederation{}, callGuestTokenAPI{})
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "first", rec.Body.String())
+}
+
+func TestInterruptedFederationMediaAbortsConnection(t *testing.T) {
+	cfg := &config.MediaAPI{Matrix: &config.Global{ServerName: "local"}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		Download(w, req, "", "media", cfg, cachedMediaDatabase{}, interruptedMediaStore{},
+			DownloadClients{}, nil, nil, nil, nil, false, "", true, nil, nil, nil)
+	}))
+	defer srv.Close()
+
+	// Not every server checks for the closing boundary, so the transfer itself
+	// has to fail, either before or after the headers were sent.
+	resp, err := srv.Client().Get(srv.URL)
+	if err == nil {
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+	}
+	require.Error(t, err)
 }

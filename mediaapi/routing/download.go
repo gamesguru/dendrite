@@ -218,6 +218,11 @@ func Download(
 			// The response is already committed, so do not attempt a fallback
 			// or append a JSON error to the partial body.
 			dReq.Logger.WithError(err).Warn("Media response interrupted")
+			if dReq.multipartResponse {
+				// Multipart responses have no Content-Length, so returning would
+				// end a truncated one like a complete one: abort the connection.
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		if errors.Is(err, errNotYetUploaded) {
@@ -737,11 +742,6 @@ func multipartResponse(w http.ResponseWriter, r *downloadRequest, contentType st
 	// Update the header to be multipart/mixed; boundary=$randomBoundary
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
 	w.Header().Del("Content-Length") // let Go handle the content length
-	defer func() {
-		if err := mw.Close(); err != nil {
-			r.Logger.WithError(err).Error("Failed to close multipart writer")
-		}
-	}()
 
 	// JSON object part
 	jsonWriter, err := mw.CreatePart(textproto.MIMEHeader{
@@ -761,7 +761,16 @@ func multipartResponse(w http.ResponseWriter, r *downloadRequest, contentType st
 	if err != nil {
 		return 0, fmt.Errorf("failed to create media writer: %w", err)
 	}
-	return io.Copy(mediaWriter, responseFile)
+	written, err := io.Copy(mediaWriter, responseFile)
+	if err != nil {
+		// Do not close the multipart writer: that would add a valid ending
+		// boundary to a response whose media part was truncated.
+		return written, err
+	}
+	if err = mw.Close(); err != nil {
+		return written, fmt.Errorf("failed to close multipart writer: %w", err)
+	}
+	return written, nil
 }
 
 func (r *downloadRequest) addDownloadFilenameToHeaders(
