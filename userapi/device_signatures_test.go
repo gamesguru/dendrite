@@ -400,3 +400,71 @@ func TestDeviceUploadRetriesSignatureLookup(t *testing.T) {
 		s.requireSigned(updates[0].KeyJSON)
 	})
 }
+
+func TestDeviceRenameRetriesSignatureLookup(t *testing.T) {
+	withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
+		s.signDevice("FIRST")
+		before := changes.takeDeviceUpdates()
+		userAPI, ok := s.userAPI.(*internal.UserInternalAPI)
+		require.True(t, ok)
+		db := userAPI.KeyDatabase
+		name := "renamed"
+		req := &api.PerformDeviceUpdateRequest{RequestingUserID: s.userID, DeviceID: "FIRST", DisplayName: &name}
+		userAPI.KeyDatabase = unavailableSignaturesDB{db}
+		var failed api.PerformDeviceUpdateResponse
+		require.Error(t, userAPI.PerformDeviceUpdate(t.Context(), req, &failed))
+		require.Empty(t, changes.takeDeviceUpdates())
+
+		// The device name must not have changed, or retrying the same rename
+		// would believe the key update was already done.
+		var devices api.QueryDevicesResponse
+		require.NoError(t, userAPI.QueryDevices(t.Context(), &api.QueryDevicesRequest{UserID: s.userID}, &devices))
+		require.Len(t, devices.Devices, 1)
+		require.Empty(t, devices.Devices[0].DisplayName)
+
+		userAPI.KeyDatabase = db
+		var retried api.PerformDeviceUpdateResponse
+		require.NoError(t, userAPI.PerformDeviceUpdate(t.Context(), req, &retried))
+		updates := changes.takeDeviceUpdates()
+		require.Len(t, updates, 1)
+		require.Equal(t, before[len(before)-1].StreamID+1, updates[0].StreamID)
+		require.Equal(t, name, updates[0].DisplayName)
+		s.requireSigned(updates[0].KeyJSON)
+	})
+}
+
+type cancelAfterStoreKeysDB struct {
+	storage.KeyDatabase
+	cancel context.CancelCauseFunc
+}
+
+func (d *cancelAfterStoreKeysDB) StoreLocalDeviceKeys(ctx context.Context, keys []api.DeviceMessage) error {
+	err := d.KeyDatabase.StoreLocalDeviceKeys(ctx, keys)
+	if err == nil {
+		d.cancel(nil)
+	}
+	return err
+}
+
+func TestDeviceKeyChangeAnnouncedWhenClientDisconnects(t *testing.T) {
+	withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
+		s.signDevice("FIRST")
+		changes.takeDeviceUpdates()
+		userAPI, ok := s.userAPI.(*internal.UserInternalAPI)
+		require.True(t, ok)
+		db := userAPI.KeyDatabase
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		userAPI.KeyDatabase = &cancelAfterStoreKeysDB{KeyDatabase: db, cancel: cancel}
+		req := &api.PerformUploadKeysRequest{
+			UserID: s.userID, DeviceID: "FIRST",
+			DeviceKeys: []api.DeviceKeys{{UserID: s.userID, DeviceID: "FIRST", DisplayName: "renamed", KeyJSON: s.deviceKeys("FIRST")}},
+		}
+		var res api.PerformUploadKeysResponse
+		_ = userAPI.PerformUploadKeys(ctx, req, &res)
+		updates := changes.takeDeviceUpdates()
+		require.Len(t, updates, 1)
+		require.Equal(t, "renamed", updates[0].DisplayName)
+		s.requireSigned(updates[0].KeyJSON)
+	})
+}

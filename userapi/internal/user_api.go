@@ -540,13 +540,9 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 	}
 	res.DeviceExists = true
 
-	err = a.DB.UpdateDevice(ctx, localpart, domain, req.DeviceID, req.DisplayName)
-	if err != nil {
-		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")
-		return err
-	}
 	if req.DisplayName != nil && dev.DisplayName != *req.DisplayName {
-		// display name has changed: update the device key
+		// Display name has changed: update the device key before the device row,
+		// so a failed key lookup leaves the old name and the rename can be retried.
 		var uploadRes api.PerformUploadKeysResponse
 		if err := a.PerformUploadKeys(context.Background(), &api.PerformUploadKeysRequest{ //nolint:contextcheck
 			UserID: req.RequestingUserID,
@@ -568,6 +564,10 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 		if len(uploadRes.KeyErrors) > 0 {
 			return fmt.Errorf("failed to update device key display name, key errors: %+v", uploadRes.KeyErrors)
 		}
+	}
+	if err = a.DB.UpdateDevice(ctx, localpart, domain, req.DeviceID, req.DisplayName); err != nil {
+		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")
+		return err
 	}
 	return nil
 }

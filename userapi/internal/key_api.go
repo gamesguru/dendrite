@@ -972,15 +972,17 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 
 	// If the request does _not_ come right after registering an account
 	// inform downstream components. However, we're fine with just creating the
-	// database entries above in other cases.
+	// database entries above in other cases. The keys are already committed, so
+	// don't let a client disconnect suppress the announcement to other servers.
 	if !req.FromRegistration {
+		announceCtx := context.WithoutCancel(ctx)
 		if a.Updater != nil {
-			a.Updater.NoteLocalDeviceChange(ctx, req.UserID)
+			a.Updater.NoteLocalDeviceChange(announceCtx, req.UserID)
 		}
 		for i, index := range indices {
 			announcements[i].StreamID = keysToStore[index].StreamID
 		}
-		err = a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, announcements)
+		err = a.KeyChangeProducer.ProduceSignedKeyChanges(announceCtx, announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
 		}
