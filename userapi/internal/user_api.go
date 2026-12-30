@@ -565,7 +565,9 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 			return fmt.Errorf("failed to update device key display name, key errors: %+v", uploadRes.KeyErrors)
 		}
 	}
-	if err = a.DB.UpdateDevice(ctx, localpart, domain, req.DeviceID, req.DisplayName); err != nil {
+	// Other servers may already have been told the new name, so finish the rename
+	// even if the client disconnected.
+	if err = a.DB.UpdateDevice(context.WithoutCancel(ctx), localpart, domain, req.DeviceID, req.DisplayName); err != nil {
 		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")
 		return err
 	}

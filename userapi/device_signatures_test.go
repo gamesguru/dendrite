@@ -468,3 +468,30 @@ func TestDeviceKeyChangeAnnouncedWhenClientDisconnects(t *testing.T) {
 		s.requireSigned(updates[0].KeyJSON)
 	})
 }
+
+func TestDeviceRenameFinishesWhenClientDisconnects(t *testing.T) {
+	withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
+		s.signDevice("FIRST")
+		changes.takeDeviceUpdates()
+		userAPI, ok := s.userAPI.(*internal.UserInternalAPI)
+		require.True(t, ok)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		userAPI.KeyDatabase = &cancelAfterStoreKeysDB{KeyDatabase: userAPI.KeyDatabase, cancel: cancel}
+		name := "renamed"
+		var res api.PerformDeviceUpdateResponse
+		require.NoError(t, userAPI.PerformDeviceUpdate(ctx, &api.PerformDeviceUpdateRequest{
+			RequestingUserID: s.userID, DeviceID: "FIRST", DisplayName: &name,
+		}, &res))
+		require.Error(t, ctx.Err())
+
+		// Other servers and our own device list must agree on the name.
+		updates := changes.takeDeviceUpdates()
+		require.Len(t, updates, 1)
+		require.Equal(t, name, updates[0].DisplayName)
+		var devices api.QueryDevicesResponse
+		require.NoError(t, userAPI.QueryDevices(t.Context(), &api.QueryDevicesRequest{UserID: s.userID}, &devices))
+		require.Len(t, devices.Devices, 1)
+		require.Equal(t, name, devices.Devices[0].DisplayName)
+	})
+}
