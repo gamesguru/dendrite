@@ -170,7 +170,7 @@ func Test_Multipart(t *testing.T) {
 	data.WriteString(responseBody)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, err := multipartResponse(w, r, "text/plain", &data)
+		_, err := multipartResponse(w, "text/plain", &data)
 		assert.NoError(t, err)
 	}))
 	defer srv.Close()
@@ -189,10 +189,9 @@ func Test_Multipart(t *testing.T) {
 
 func Test_MultipartDoesNotCloseAfterInterruptedMedia(t *testing.T) {
 	rec := httptest.NewRecorder()
-	r := &downloadRequest{MediaMetadata: &types.MediaMetadata{}}
 	reader := io.MultiReader(strings.NewReader("partial media"), iotest.ErrReader(errors.New("interrupted")))
 
-	_, err := multipartResponse(rec, r, "application/octet-stream", reader)
+	_, err := multipartResponse(rec, "application/octet-stream", reader)
 	require.Error(t, err)
 	boundary := strings.TrimPrefix(rec.Header().Get("Content-Type"), "multipart/mixed; boundary=")
 	require.Contains(t, rec.Body.String(), "partial media")
@@ -290,7 +289,7 @@ func TestInterruptedFederationMediaAbortsConnection(t *testing.T) {
 	// has to fail, either before or after the headers were sent.
 	resp, err := srv.Client().Get(srv.URL)
 	if err == nil {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		_, err = io.ReadAll(resp.Body)
 	}
 	require.Error(t, err)

@@ -728,7 +728,7 @@ func (r *downloadRequest) respondFromStore(
 		}
 	} else {
 		var written int64
-		written, err = multipartResponse(w, r, string(contentType), responseFile)
+		written, err = multipartResponse(w, string(contentType), responseFile)
 		if err != nil {
 			return nil, err
 		}
@@ -737,7 +737,7 @@ func (r *downloadRequest) respondFromStore(
 	return responseMetadata, nil
 }
 
-func multipartResponse(w http.ResponseWriter, r *downloadRequest, contentType string, responseFile io.Reader) (int64, error) {
+func multipartResponse(w http.ResponseWriter, contentType string, responseFile io.Reader) (int64, error) {
 	mw := multipart.NewWriter(w)
 	// Update the header to be multipart/mixed; boundary=$randomBoundary
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
