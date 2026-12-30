@@ -282,6 +282,16 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 		for keyID, keyOrDevice := range forUserID {
 			switch key := keyOrDevice.CrossSigningBody.(type) {
 			case *fclient.CrossSigningKey:
+				if key.UserID != userID {
+					res.Error = &api.KeyError{
+						Err: fmt.Sprintf(
+							"cross-signing key user %q does not match target user %q",
+							key.UserID, userID,
+						),
+						IsInvalidParam: true,
+					}
+					return
+				}
 				if key.UserID == req.UserID {
 					if _, ok := selfSignatures[userID]; !ok {
 						selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
@@ -295,17 +305,23 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 				}
 
 			case *fclient.DeviceKeys:
-				if key.UserID == req.UserID {
-					if _, ok := selfSignatures[userID]; !ok {
-						selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
+				// Device signatures are self-signatures: only the user who owns
+				// the device may upload them. Otherwise a local user could
+				// overwrite another user's device signature with garbage.
+				if userID != req.UserID || key.UserID != req.UserID || string(keyID) != key.DeviceID {
+					res.Error = &api.KeyError{
+						Err: fmt.Sprintf(
+							"user %q cannot upload a signature for device %q of user %q under key %q",
+							req.UserID, key.DeviceID, userID, keyID,
+						),
+						IsInvalidParam: true,
 					}
-					selfSignatures[userID][keyID] = keyOrDevice
-				} else {
-					if _, ok := otherSignatures[userID]; !ok {
-						otherSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
-					}
-					otherSignatures[userID][keyID] = keyOrDevice
+					return
 				}
+				if _, ok := selfSignatures[userID]; !ok {
+					selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
+				}
+				selfSignatures[userID][keyID] = keyOrDevice
 
 			default:
 				continue

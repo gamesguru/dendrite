@@ -149,6 +149,19 @@ func (s *deviceSigner) requireSigned(keyJSON []byte) {
 		"the device's own signature must be kept: %s", keyJSON)
 }
 
+func (s *deviceSigner) queryDevice(deviceID string) []byte {
+	s.t.Helper()
+	var res api.QueryDeviceMessagesResponse
+	require.NoError(s.t, s.userAPI.QueryDeviceMessages(s.t.Context(), &api.QueryDeviceMessagesRequest{UserID: s.userID}, &res))
+	for _, device := range res.Devices {
+		if device.DeviceID == deviceID {
+			return append([]byte(nil), device.KeyJSON...)
+		}
+	}
+	s.t.Fatalf("device %q not found for %s", deviceID, s.userID)
+	return nil
+}
+
 func withDeviceSigner(t *testing.T, deviceIDs []string, f func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder)) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		changes := &keyChangeRecorder{}
@@ -182,6 +195,41 @@ func TestSigningDeviceAnnouncesSignedKeys(t *testing.T) {
 		// keys again is still recognized as no change.
 		s.uploadKeys("FIRST")
 		require.Empty(t, changes.takeDeviceUpdates())
+	})
+}
+
+// Only the owner of a device may upload its cross-signing signature.
+func TestCannotOverwriteAnotherUsersDeviceSignature(t *testing.T) {
+	withDeviceSigner(t, []string{"TARGET"}, func(t *testing.T, alice *deviceSigner, changes *keyChangeRecorder) {
+		alice.signDevice("TARGET")
+		changes.takeDeviceUpdates()
+		alice.requireSigned(alice.queryDevice("TARGET"))
+
+		bob := newDeviceSignerNamed(t, alice.userAPI, "bob")
+		body, err := json.Marshal(map[string]any{
+			"user_id": bob.userID, "device_id": "TARGET",
+			"algorithms": []string{"m.olm.v1.curve25519-aes-sha2"},
+			"keys":       map[string]string{"ed25519:TARGET": "MKkClRdltZlOHyCzxiDrm7MsDAsohXmAyeu2cYO6how"},
+			"signatures": map[string]any{
+				alice.userID: map[string]string{
+					string(alice.selfKeyID): base64.RawStdEncoding.EncodeToString([]byte("garbage")),
+				},
+			},
+		})
+		require.NoError(t, err)
+		var malicious fclient.CrossSigningForKeyOrDevice
+		require.NoError(t, json.Unmarshal(body, &malicious))
+
+		var res api.PerformUploadDeviceSignaturesResponse
+		bob.userAPI.PerformUploadDeviceSignatures(t.Context(), &api.PerformUploadDeviceSignaturesRequest{
+			UserID: bob.userID,
+			Signatures: map[string]map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{
+				alice.userID: {gomatrixserverlib.KeyID("TARGET"): malicious},
+			},
+		}, &res)
+		require.NotNil(t, res.Error, "uploading a signature for another user's device must fail")
+
+		alice.requireSigned(alice.queryDevice("TARGET"))
 	})
 }
 
