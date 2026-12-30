@@ -25,7 +25,7 @@ func TestQueryLatestStateAfterPendingUpdate(t *testing.T) {
 	room.CreateAndInsert(t, alice, "m.room.topic", map[string]any{"topic": "removed"}, test.WithStateKey(""))
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		ctx := t.Context()
-		rig := newRepairRig(t, dbType, nil)
+		rig := newRoomRig(t, dbType, nil)
 		rig.send(room.Events()...)
 		info, err := rig.db.RoomInfo(ctx, room.ID)
 		require.NoError(t, err)
@@ -36,7 +36,7 @@ func TestQueryLatestStateAfterPendingUpdate(t *testing.T) {
 		require.NoError(t, err)
 		nid, err := updater.AddState(ctx, info.RoomNID, created)
 		require.NoError(t, err)
-		require.NoError(t, updater.SetCurrentStateSnapshotNID(nid))
+		require.NoError(t, updater.SetLatestEvents(info.RoomNID, updater.LatestEvents(), updater.LatestEvents()[0].EventNID, nid))
 
 		type result struct {
 			state []*types.HeaderedEvent

@@ -183,9 +183,6 @@ column roomserver_published | room_id | text | NO |
 column roomserver_redactions | redaction_event_id | text | NO |
 column roomserver_redactions | redacts_event_id | text | NO |
 column roomserver_redactions | validated | boolean | NO |
-column roomserver_repair_acl | room_id | text | NO |
-column roomserver_repair_output | output_json | text | NO |
-column roomserver_repair_output | room_id | text | NO |
 column roomserver_reported_events | event_nid | bigint | NO |
 column roomserver_reported_events | event_sender_nid | bigint | NO |
 column roomserver_reported_events | id | bigint | NO | nextval('roomserver_reported_events_id_seq'::regclass)
@@ -645,8 +642,6 @@ index roomserver_previous_events | roomserver_previous_event_id_unique | CREATE 
 index roomserver_published | roomserver_published_pkey | CREATE UNIQUE INDEX roomserver_published_pkey ON public.roomserver_published USING btree (room_id, appservice_id, network_id)
 index roomserver_redactions | roomserver_redactions_pkey | CREATE UNIQUE INDEX roomserver_redactions_pkey ON public.roomserver_redactions USING btree (redaction_event_id)
 index roomserver_redactions | roomserver_redactions_redacts_event_id | CREATE INDEX roomserver_redactions_redacts_event_id ON public.roomserver_redactions USING btree (redacts_event_id)
-index roomserver_repair_acl | roomserver_repair_acl_pkey | CREATE UNIQUE INDEX roomserver_repair_acl_pkey ON public.roomserver_repair_acl USING btree (room_id)
-index roomserver_repair_output | roomserver_repair_output_pkey | CREATE UNIQUE INDEX roomserver_repair_output_pkey ON public.roomserver_repair_output USING btree (room_id)
 index roomserver_reported_events | roomserver_reported_events_pkey | CREATE UNIQUE INDEX roomserver_reported_events_pkey ON public.roomserver_reported_events USING btree (id)
 index roomserver_reported_rooms | roomserver_reported_rooms_pkey | CREATE UNIQUE INDEX roomserver_reported_rooms_pkey ON public.roomserver_reported_rooms USING btree (id)
 index roomserver_reported_users | roomserver_reported_users_pkey | CREATE UNIQUE INDEX roomserver_reported_users_pkey ON public.roomserver_reported_users USING btree (id)
@@ -680,7 +675,6 @@ index syncapi_invite_events | syncapi_invite_events_pkey | CREATE UNIQUE INDEX s
 index syncapi_invite_events | syncapi_invites_event_id_unique_idx | CREATE UNIQUE INDEX syncapi_invites_event_id_unique_idx ON public.syncapi_invite_events USING btree (event_id)
 index syncapi_invite_events | syncapi_invites_target_user_id_idx | CREATE INDEX syncapi_invites_target_user_id_idx ON public.syncapi_invite_events USING btree (target_user_id, id)
 index syncapi_membership_history | syncapi_membership_history_pkey | CREATE UNIQUE INDEX syncapi_membership_history_pkey ON public.syncapi_membership_history USING btree (room_id, user_id, stream_pos)
-index syncapi_memberships | syncapi_memberships_stream_pos_idx | CREATE INDEX syncapi_memberships_stream_pos_idx ON public.syncapi_memberships USING btree (stream_pos)
 index syncapi_memberships | syncapi_memberships_unique | CREATE UNIQUE INDEX syncapi_memberships_unique ON public.syncapi_memberships USING btree (room_id, user_id, membership)
 index syncapi_notification_data | syncapi_notification_data_pkey | CREATE UNIQUE INDEX syncapi_notification_data_pkey ON public.syncapi_notification_data USING btree (id)
 index syncapi_notification_data | syncapi_notification_data_unique | CREATE UNIQUE INDEX syncapi_notification_data_unique ON public.syncapi_notification_data USING btree (user_id, room_id)
@@ -833,8 +827,6 @@ constraint roomserver_partial_state_rooms_servers | roomserver_partial_state_roo
 constraint roomserver_previous_events | roomserver_previous_event_id_unique | UNIQUE (previous_event_id)
 constraint roomserver_published | roomserver_published_pkey | PRIMARY KEY (room_id, appservice_id, network_id)
 constraint roomserver_redactions | roomserver_redactions_pkey | PRIMARY KEY (redaction_event_id)
-constraint roomserver_repair_acl | roomserver_repair_acl_pkey | PRIMARY KEY (room_id)
-constraint roomserver_repair_output | roomserver_repair_output_pkey | PRIMARY KEY (room_id)
 constraint roomserver_reported_events | roomserver_reported_events_pkey | PRIMARY KEY (id)
 constraint roomserver_reported_rooms | roomserver_reported_rooms_pkey | PRIMARY KEY (id)
 constraint roomserver_reported_users | roomserver_reported_users_pkey | PRIMARY KEY (id)

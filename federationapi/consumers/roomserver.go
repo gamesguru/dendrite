@@ -132,7 +132,7 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 
 	// Only handle events we care about, avoids unneeded unmarshalling
 	switch receivedType {
-	case api.OutputTypeNewRoomEvent, api.OutputTypeNewInboundPeek, api.OutputTypePurgeRoom, api.OutputTypeRepairedState:
+	case api.OutputTypeNewRoomEvent, api.OutputTypeNewInboundPeek, api.OutputTypePurgeRoom:
 	default:
 		return true
 	}
@@ -146,13 +146,6 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	}
 
 	switch output.Type {
-	case api.OutputTypeRepairedState:
-		// The joined hosts follow from the membership events in the state.
-		if err := s.replaceJoinedHosts(*output.RepairedState, jetstream.Redelivered(msg)); err != nil {
-			log.WithError(err).WithField("room_id", output.RepairedState.RoomID).Error("Failed to update joined hosts after a state repair")
-			return false
-		}
-
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
 		// A database that is only unreachable, as during a PostgreSQL
@@ -266,30 +259,6 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 	// This is making the tests flakey.
 
 	return s.db.AddInboundPeek(s.ctx, orp.ServerName, orp.RoomID, orp.PeekID, orp.RenewalInterval)
-}
-
-// replaceJoinedHosts replaces a room's joined hosts with those in its repaired
-// state. That is the state which the next room event's changes are relative to,
-// unlike the roomserver's current state, which can already include later joins.
-func (s *OutputRoomEventConsumer) replaceJoinedHosts(msg api.OutputRepairedState, redelivered bool) error {
-	stateEvents, err := api.RepairedStateEvents(s.ctx, s.rsAPI, msg, redelivered)
-	if err != nil {
-		return fmt.Errorf("api.RepairedStateEvents: %w", err)
-	}
-	if len(stateEvents) == 0 {
-		// Replacing the hosts would stop events from being sent to them.
-		return nil
-	}
-	events := make([]gomatrixserverlib.PDU, len(stateEvents))
-	for i := range events {
-		events[i] = stateEvents[i].PDU
-	}
-	joined, err := JoinedHostsFromEvents(s.ctx, events, s.rsAPI)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.UpdateRoom(s.ctx, msg.RoomID, joined, nil, nil, true)
-	return err
 }
 
 // processMessage updates the list of currently joined hosts in the room

@@ -253,3 +253,35 @@ func TestRepairResyncedRooms(t *testing.T) {
 		}
 	})
 }
+
+// A partial-state resync of a room with two latest events must give both of them
+// the members only the resync knows. Otherwise the next join evicts them.
+func TestResyncRepairsAllLatestEvents(t *testing.T) {
+	alice, bob, dave := test.NewUser(t), test.NewUser(t), test.NewUser(t)
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	fork := room.Events()[len(room.Events())-1].EventID()
+	message := func(body string) *types.HeaderedEvent {
+		return room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": body}, test.WithPrevEvents(fork))
+	}
+	one, two := message("one"), message("two")
+	bobJoin := room.CreateEvent(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+	daveJoin := room.CreateEvent(t, dave, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(dave.ID),
+		test.WithPrevEvents(one.EventID(), two.EventID()))
+	stateIDs := []string{bobJoin.EventID()}
+	for _, ev := range room.CurrentState() {
+		stateIDs = append(stateIDs, ev.EventID())
+	}
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		ctx := context.Background()
+		rig := newRoomRig(t, dbType, nil)
+		rig.send(append(room.Events(), one, two)...)
+		require.NoError(t, api.SendEvents(ctx, rig.rsAPI, api.KindOutlier, cloneEvents([]*types.HeaderedEvent{bobJoin}), "test", "test", "test", nil, false))
+		require.NoError(t, rig.rsAPI.UpdateCurrentStateAfterResync(ctx, room.ID, stateIDs, nil, []string{one.EventID(), two.EventID()}))
+		require.Equal(t, bobJoin.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
+
+		rig.send(daveJoin)
+		require.Equal(t, daveJoin.EventID(), rig.current(room.ID, spec.MRoomMember, dave.ID))
+		require.Equal(t, bobJoin.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID), "the next join must not evict a member")
+	})
+}

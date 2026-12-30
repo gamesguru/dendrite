@@ -260,8 +260,6 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 			log.WithField("room_id", output.PurgeRoom.RoomID).WithError(err).Error("Failed to purge room from sync API")
 			return true // non-fatal, as otherwise we end up in a loop of trying to purge the room
 		}
-	case api.OutputTypeRepairedState:
-		err = s.onRepairedState(s.ctx, *output.RepairedState, jetstream.Redelivered(msg)) //nolint:contextcheck
 	case api.OutputTypeUnPartialStatedRoom:
 		err = s.onUnPartialStatedRoom(s.ctx, *output.UnPartialStatedRoom) //nolint:contextcheck
 	case api.OutputTypeRejectedEvents:
@@ -326,23 +324,6 @@ func (s *OutputRoomEventConsumer) producePushEvent(msg *nats.Msg) error {
 		return err
 	}
 	return nil
-}
-
-// newInvitePushMsg wraps an invite embedded in a repaired-state output as the
-// standalone invite output userapi consumes. The repaired-state envelope must
-// not be forwarded unchanged: userapi would ignore it.
-func newInvitePushMsg(roomID string, invite *api.OutputNewInviteEvent) (*nats.Msg, error) {
-	data, err := json.Marshal(api.OutputEvent{
-		Type:           api.OutputTypeNewInviteEvent,
-		NewInviteEvent: invite,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal repaired invite output: %w", err)
-	}
-	msg := &nats.Msg{Header: nats.Header{}, Data: data}
-	msg.Header.Set(jetstream.RoomEventType, string(api.OutputTypeNewInviteEvent))
-	msg.Header.Set(jetstream.RoomID, roomID)
-	return msg, nil
 }
 
 // rewriteAsStateDelta turns an event that rewrites a room's state into the
@@ -989,10 +970,8 @@ func (s *OutputRoomEventConsumer) onRetireInviteEvent(
 
 	// Only notify clients about retired invite events, if the user didn't accept the invite.
 	// The PDU stream will also receive an event about accepting the invitation, so there should
-	// be a "smooth" transition from invite -> join, and not invite -> leave -> join.
-	// A state repair adds no new PDU for an accepted invite, so advance the
-	// invite stream for its markers.
-	if msg.Membership == spec.Join && !msg.Repaired {
+	// be a "smooth" transition from invite -> join, and not invite -> leave -> join
+	if msg.Membership == spec.Join {
 		return nil
 	}
 
@@ -1092,107 +1071,6 @@ func (s *OutputRoomEventConsumer) onPurgeRoom(
 		log.WithField("room_id", req.RoomID).Info("Room purged from sync API")
 		return nil
 	}
-}
-
-// onRepairedState replaces a room's current state with the repaired one.
-// Incremental syncs read state changes from the event stream, which a repair
-// adds nothing to, so clients see it on their next initial sync.
-func (s *OutputRoomEventConsumer) onRepairedState(
-	ctx context.Context, msg api.OutputRepairedState, redelivered bool,
-) error {
-	stateEvents, err := api.RepairedStateEvents(ctx, s.rsAPI, msg, redelivered)
-	if err != nil {
-		return fmt.Errorf("api.RepairedStateEvents: %w", err)
-	}
-	if len(stateEvents) == 0 {
-		return nil
-	}
-	if err = s.updateStateEvents(ctx, stateEvents); err != nil {
-		return err
-	}
-	visibility := gomatrixserverlib.HistoryVisibilityShared
-	for _, event := range stateEvents {
-		if event.Type() == spec.MRoomHistoryVisibility && event.StateKeyEquals("") {
-			if v, err := event.HistoryVisibility(); err == nil {
-				visibility = v
-			}
-		}
-	}
-	for _, event := range stateEvents {
-		event.Visibility = visibility
-	}
-	joinedPos, err := s.db.RepairRoomStateWithJoins(ctx, msg.RoomID, msg.LatestEventID, stateEvents)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Retrying cannot help and would hold up the events of every other room.
-		log.WithField("room_id", msg.RoomID).Error("Not repairing the sync API's room state: it has no events of the room")
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	// On redelivery the loaded snapshot can supersede the original repair.
-	// Embedded invite operations must agree with that snapshot before writing
-	// durable invite retirements or creating/pushing an obsolete invitation.
-	memberships := make(map[string]*rstypes.HeaderedEvent)
-	for _, event := range stateEvents {
-		if event.Type() == spec.MRoomMember && event.StateKey() != nil {
-			memberships[*event.StateKey()] = event
-		}
-	}
-	for i := range msg.RetireInviteEvents {
-		retirement := msg.RetireInviteEvents[i]
-		if redelivered {
-			current := memberships[string(retirement.TargetSenderID)]
-			retirement.Membership = spec.Leave
-			retirement.RetiredByEventID = ""
-			if current != nil {
-				membership, membershipErr := current.Membership()
-				if membershipErr != nil || membership == spec.Invite || membership == spec.Knock {
-					// Retiring any older invite/knock can hide the active pending
-					// membership for this user, even if its event ID differs.
-					continue
-				}
-				retirement.Membership = membership
-				retirement.RetiredByEventID = current.EventID()
-			}
-		}
-		if err = s.onRetireInviteEvent(ctx, retirement); err != nil {
-			return err
-		}
-	}
-	for i := range msg.NewInviteEvents {
-		invite := msg.NewInviteEvents[i].Event
-		if invite == nil || invite.StateKey() == nil {
-			continue
-		}
-		current := memberships[*invite.StateKey()]
-		if current == nil || current.EventID() != invite.EventID() {
-			continue
-		}
-		var active bool
-		if active, err = s.onNewInviteEvent(ctx, msg.NewInviteEvents[i]); err != nil {
-			return err
-		}
-		if active {
-			pushMsg, pushErr := newInvitePushMsg(msg.RoomID, &msg.NewInviteEvents[i])
-			if pushErr != nil {
-				return pushErr
-			}
-			if err = s.producePushEvent(pushMsg); err != nil {
-				return err
-			}
-		}
-	}
-	if err = s.notifier.ReloadJoinedUsers(ctx, s.db, msg.RoomID); err != nil {
-		return err
-	}
-	if joinedPos > 0 {
-		if s.pduStream != nil {
-			s.pduStream.Advance(joinedPos)
-		}
-		s.notifier.OnNewEvent(ctx, nil, msg.RoomID, nil, types.StreamingToken{PDUPosition: joinedPos})
-	}
-	return nil
 }
 
 // onUnPartialStatedRoom handles a room completing its partial state resync (MSC3706).

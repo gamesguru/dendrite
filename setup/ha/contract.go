@@ -113,9 +113,12 @@ var release = Contract{
 // Level 38 commits repair output in a durable outbox. Older writers cannot
 // drain it before later room output, so rollback stops at level 38. Level 39
 // records pending server-ACL reconciliation alongside repair output; older
-// builds ignore the table, so it rolls back to level 38.
+// builds ignore the table, so it rolls back to level 38. Level 40 removes the
+// state repairs which levels 38 and 39 stored output for. It neither creates nor
+// reads their two tables, nor the level 37 index, and leaves existing ones in
+// place.
 const (
-	releaseLevel           = 39
+	releaseLevel           = 40
 	rollbackToLevel        = 38
 	membershipHistoryLevel = 19
 	topologyLiftLevel      = 22

@@ -86,7 +86,7 @@ func (d *Database) UpdateRoom(
 				}
 			}
 			for _, add := range addHosts {
-				// A rewrite or repair may bring back a state event which was
+				// A rewrite may bring back a state event which was
 				// removed earlier; it is active again in this state.
 				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
 					return err

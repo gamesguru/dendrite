@@ -27,13 +27,12 @@ import (
 
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
-	"codefloe.com/pat-s/zendrite/internal/sqlutil"
+	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/input"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/query"
-	"codefloe.com/pat-s/zendrite/roomserver/state"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -200,7 +199,7 @@ func (r *Admin) PerformAdminEvacuateUser(
 		if len(outputEvents) == 0 {
 			continue
 		}
-		if err := r.Inputer.OutputProducer.ProduceRoomEvents(ctx, roomID, outputEvents); err != nil {
+		if err := r.Inputer.OutputProducer.ProduceRoomEvents(roomID, outputEvents); err != nil {
 			return nil, err
 		}
 	}
@@ -225,7 +224,7 @@ func (r *Admin) PerformAdminPurgeRoom(
 
 	logrus.WithField("room_id", roomID).Warn("Room purged from roomserver, informing other components")
 
-	return r.Inputer.OutputProducer.ProduceRoomEvents(ctx, roomID, []api.OutputEvent{
+	return r.Inputer.OutputProducer.ProduceRoomEvents(roomID, []api.OutputEvent{
 		{
 			Type: api.OutputTypePurgeRoom,
 			PurgeRoom: &api.OutputPurgeRoom{
@@ -265,51 +264,56 @@ func (r *Admin) AutoPurgeRoom(ctx context.Context, roomID, reason string) {
 	}
 }
 
-// PerformAdminDownloadState repairs a room's current state with the state
-// serverName has at the room's latest events. State resolution picks the winner
-// for every key the two servers disagree on. The other components are always sent
-// the resulting state, so repeating a download also repairs their copies.
+// stateDownloadEventType is the type of the local-only event which carries the
+// downloaded state into the room.
+const stateDownloadEventType = "org.matrix.zendrite.state_download"
+
+// PerformAdminDownloadState fills in the state a room is missing with the state
+// serverName has at the room's latest events. Where the two servers disagree on
+// a state key, ours is kept.
+//
+// The state is installed by an ordinary event which isn't sent to other servers,
+// as it is for a federated join. The memberships and the other components are
+// therefore updated in the same way as for any other event.
 func (r *Admin) PerformAdminDownloadState(
 	ctx context.Context,
 	roomID, userID string, serverName spec.ServerName,
 ) error {
+	fullUserID, err := spec.NewUserID(userID, true)
+	if err != nil {
+		return err
+	}
+	validRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return err
+	}
+
 	roomInfo, err := r.DB.RoomInfo(ctx, roomID)
 	if err != nil {
 		return err
 	}
-
 	if roomInfo == nil || roomInfo.IsStub() {
 		return eventutil.ErrRoomNoExists{}
 	}
 
-	fwdExtremities, _, _, err := r.DB.LatestEventIDs(ctx, roomInfo.RoomNID)
+	roomState, err := r.latestEventsAndState(ctx, roomID, roomInfo)
+	if err != nil {
+		return err
+	}
+	authEvents, remoteState, err := r.fetchRemoteState(ctx, roomID, serverName, roomInfo, roomState.LatestEvents)
 	if err != nil {
 		return err
 	}
 
-	// The state we install is resolved from our own current state and the
-	// remote's, so that what we already have right isn't dropped just because
-	// serverName's snapshot predates it.
-	var localState api.QueryLatestEventsAndStateResponse
-	if err = r.Queryer.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{
-		RoomID: roomID,
-	}, &localState); err != nil {
-		return fmt.Errorf("r.Queryer.QueryLatestEventsAndState: %w", err)
-	}
-
-	authEvents, stateEvents, remoteStates, err := r.fetchRemoteStates(ctx, roomID, serverName, roomInfo, fwdExtremities, localState.StateEvents)
-	if err != nil {
-		return err
-	}
-
-	// Store the fetched auth/state events first so the repair snapshot can be
-	// built from local data only. We do not create a synthetic event here.
+	// Store the fetched events on their own first. InputRoomEvents reports only
+	// the last error of a request, so a failure to store one of them could
+	// otherwise go unnoticed and leave the installed state incomplete.
 	outlierReq := &api.InputRoomEventsRequest{Asynchronous: false}
 	outlierRes := &api.InputRoomEventsResponse{}
-	for _, authEvent := range append(authEvents, stateEvents...) {
+	for _, event := range slices.Concat(authEvents, remoteState) {
 		outlierReq.InputRoomEvents = append(outlierReq.InputRoomEvents, api.InputRoomEvent{
 			Kind:  api.KindOutlier,
-			Event: authEvent,
+			Event: event,
 		})
 	}
 	r.Inputer.InputRoomEvents(ctx, outlierReq, outlierRes)
@@ -317,434 +321,177 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("failed to store %d auth/state events needed to rebuild room state: %w", len(outlierReq.InputRoomEvents), outlierRes.Err())
 	}
 
-	return r.installRepairedState(ctx, roomID, roomInfo, remoteStates)
-}
-
-// installRepairedState resolves the room's current state with the remote states
-// and makes the result the state of the room and of its latest events, as a new
-// event would, while the room is locked. The state and output notice commit
-// together on both databases. Publication follows commit; an outage leaves a
-// durable notice for retry rather than exposing an uncommitted repair.
-func (r *Admin) installRepairedState(
-	ctx context.Context,
-	roomID string,
-	roomInfo *types.RoomInfo,
-	remoteStates []remoteState,
-) (err error) {
-	var stateSets [][]types.StateEntry
-	replacedByLatest := make(map[string]string, len(remoteStates))
-	remoteAfter := make(map[string][]types.StateEntry, len(remoteStates))
-	for _, remote := range remoteStates {
-		replacedByLatest[remote.latestEventID] = remote.replacedEventID
-		if len(remote.eventIDs) == 0 {
+	// The other server can take minutes to answer. Read our own state again, as
+	// installing the one from before would undo what has changed since.
+	if roomState, err = r.latestEventsAndState(ctx, roomID, roomInfo); err != nil {
+		return err
+	}
+	have := make(map[gomatrixserverlib.StateKeyTuple]struct{}, len(roomState.StateEvents)+len(remoteState))
+	stateIDs := make([]string, 0, len(roomState.StateEvents)+len(remoteState))
+	// Our own events come first, so they are the ones kept. GET /state returns
+	// the state before the queried event, so if that event is a join, for
+	// example, the other server answers with the membership from before it.
+	installed := slices.Concat(roomState.StateEvents, remoteState)
+	roomState.StateEvents = roomState.StateEvents[:0:0]
+	for _, event := range installed {
+		key := gomatrixserverlib.StateKeyTuple{EventType: event.Type(), StateKey: *event.StateKey()}
+		if _, ok := have[key]; ok {
 			continue
 		}
-		remoteEntries, entriesErr := r.DB.StateEntriesForEventIDs(ctx, remote.eventIDs, true)
-		if entriesErr != nil {
-			return fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", entriesErr)
-		}
-		stateSets = append(stateSets, remoteEntries)
-		remoteAfter[remote.latestEventID] = remoteEntries
+		have[key] = struct{}{}
+		roomState.StateEvents = append(roomState.StateEvents, event)
+		stateIDs = append(stateIDs, event.EventID())
 	}
 
-	// The updater locks the room's latest events. Fetching the remote states can
-	// take minutes, so only now read the state they are resolved with: anything
-	// that changed in the meantime must not be undone.
-	//
-	// An earlier repair must be delivered before that, as the outbox holds one
-	// notice per room. Look for one even if the room isn't marked.
-	if r.Inputer.OutputProducer != nil {
-		r.Inputer.OutputProducer.MarkRepairPending(roomID)
-	}
-	updater, err := r.Inputer.LockRoomForOutput(ctx, roomInfo, roomID)
-	if err != nil {
-		return fmt.Errorf("r.Inputer.LockRoomForOutput: %w", err)
-	}
-	var succeeded bool
-	defer func() {
-		if !succeeded && r.Inputer.OutputProducer != nil {
-			// The repair is rolled back. The room is still locked, so this can't
-			// drop the marker of a repair which follows this one.
-			r.Inputer.OutputProducer.ClearRepairPending(roomID)
-		}
-		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
-		if !succeeded {
-			return
-		}
-		// Both actions concern committed state and must survive cancellation of
-		// the administrator's request. Reconcile each independently: a commit
-		// error can still have stored the repair, so read the ACL from whichever
-		// state is committed rather than assuming the requested one was stored.
-		lifetime := process.Lifetime(ctx)
-		aclErr := r.Inputer.RefreshServerACL(lifetime, roomID)
-		if err != nil {
-			if aclErr != nil {
-				logrus.WithField("room_id", roomID).WithError(aclErr).Warn("Failed to reconcile the server ACL after an uncertain repair commit")
-			}
-			return
-		}
-		publishErr := r.Inputer.FlushRepairOutput(lifetime, roomID)
-		err = errors.Join(aclErr, publishErr)
-	}()
-
-	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
-	oldStateEntries, err := roomState.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
-	if err != nil {
-		return fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
-	}
-	newStateEntries, err := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, append(stateSets, oldStateEntries)...)
-	if err != nil {
-		return fmt.Errorf("roomState.ResolveStateEntries: %w", err)
-	}
-	stateSnapshotNID, err := updater.AddState(ctx, roomInfo.RoomNID, newStateEntries)
-	if err != nil {
-		return fmt.Errorf("updater.AddState: %w", err)
-	}
-	removed, added, err := roomState.DifferenceBetweeenStateSnapshots(ctx, updater.CurrentStateSnapshotNID(), stateSnapshotNID)
-	if err != nil {
-		return fmt.Errorf("roomState.DifferenceBetweeenStateSnapshots: %w", err)
-	}
-
-	var newest types.EventNID
-	var latestEventID string
-	latestEvents := updater.LatestEvents()
-	branches, err := r.repairedBranches(ctx, updater, &roomState, roomInfo, latestEvents, remoteAfter, replacedByLatest, newStateEntries)
+	// The administrator need not be in the room, and then has no sender ID.
+	sender := userID
+	senderID, err := r.Queryer.QuerySenderIDForUser(ctx, *validRoomID, *fullUserID)
 	if err != nil {
 		return err
 	}
-	beforeNIDs := make([]types.StateSnapshotNID, len(latestEvents))
-	for i, latest := range latestEvents {
-		if latest.EventNID > newest {
-			newest, latestEventID = latest.EventNID, latest.EventID
-		}
-		var beforeEntries []types.StateEntry
-		switch {
-		case branches != nil:
-			beforeEntries = branches[i]
-		case latest.IsStateEvent():
-			if beforeEntries, err = r.repairedStateBefore(ctx, updater, &roomState, newStateEntries, latest, replacedByLatest[latest.EventID]); err != nil {
-				return err
-			}
-		default:
-			beforeNIDs[i] = stateSnapshotNID
-			continue
-		}
-		if beforeNIDs[i], err = updater.AddState(ctx, roomInfo.RoomNID, beforeEntries); err != nil {
-			return fmt.Errorf("updater.AddState(%d): %w", latest.EventNID, err)
-		}
+	if senderID != nil {
+		sender = string(*senderID)
 	}
-	err = updater.Atomically(func() error {
-		_, err := r.Inputer.ApplyStateChange(ctx, updater, roomID, removed, added, true,
-			func() error {
-				for i, latest := range latestEvents {
-					if err := updater.SetState(ctx, latest.EventNID, beforeNIDs[i]); err != nil {
-						return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
-					}
-				}
-				if err := updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
-					return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
-				}
-				return nil
-			},
-			func() (*api.OutputEvent, error) {
-				return repairedStateOutput(ctx, roomID, updater, latestEventID, newStateEntries)
-			},
-		)
-		return err
-	})
+	proto := &gomatrixserverlib.ProtoEvent{
+		Type:     stateDownloadEventType,
+		SenderID: sender,
+		RoomID:   roomID,
+		Content:  spec.RawJSON("{}"),
+	}
+	eventsNeeded, err := gomatrixserverlib.StateNeededForProtoEvent(proto)
+	if err != nil {
+		return fmt.Errorf("gomatrixserverlib.StateNeededForProtoEvent: %w", err)
+	}
+	identity, err := r.Cfg.Matrix.SigningIdentityFor(fullUserID.Domain())
 	if err != nil {
 		return err
 	}
+	event, err := eventutil.BuildEvent(ctx, proto, identity, time.Now(), &eventsNeeded, roomState)
+	if err != nil {
+		return fmt.Errorf("eventutil.BuildEvent: %w", err)
+	}
 
-	succeeded = true
+	stateReq := &api.InputRoomEventsRequest{
+		InputRoomEvents: []api.InputRoomEvent{{
+			Kind:          api.KindNew,
+			Event:         event,
+			Origin:        r.Cfg.Matrix.ServerName,
+			HasState:      true,
+			StateEventIDs: stateIDs,
+			SendAsServer:  api.DoNotSendToOtherServers,
+			SkipEventAuth: true,
+		}},
+		Asynchronous: false,
+	}
+	stateRes := &api.InputRoomEventsResponse{}
+	r.Inputer.InputRoomEvents(ctx, stateReq, stateRes)
+	if stateRes.ErrMsg != "" {
+		return stateRes.Err()
+	}
+
+	// The input applies a server ACL that is sent to the room, but not one that
+	// comes with the state of another event.
+	aclEvent, err := r.DB.GetStateEvent(ctx, roomID, acls.MRoomServerACL, "")
+	if err != nil {
+		return fmt.Errorf("r.DB.GetStateEvent: %w", err)
+	}
+	if aclEvent != nil {
+		r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
+			RoomID:       roomID,
+			EventType:    acls.MRoomServerACL,
+			ContentValue: string(aclEvent.Content()),
+		})
+	}
 	return nil
 }
 
-// repairedBranches returns the state to store as the state before each of a
-// room's latest events if there are several. Each is on a branch of its own, and
-// gets our state on that branch resolved with the remote server's, so that what
-// only happened on one branch doesn't become part of another one's history.
-//
-// It returns nil if the repaired state still cannot be made to follow from the
-// branches after adding to each any state that none of them has. In that case
-// all of them must be given the repaired state, or the next event, whose state
-// is calculated from them, would undo a part of the repair.
-func (r *Admin) repairedBranches(
-	ctx context.Context,
-	updater *shared.RoomUpdater,
-	roomState *state.StateResolution,
-	roomInfo *types.RoomInfo,
-	latestEvents []types.StateAtEventAndReference,
-	remoteAfter map[string][]types.StateEntry,
-	replacedByLatest map[string]string,
-	repaired []types.StateEntry,
-) ([][]types.StateEntry, error) {
-	if len(latestEvents) <= 1 {
-		return nil, nil
+// latestEventsAndState returns the room's current state, and the latest events as
+// other servers know them.
+func (r *Admin) latestEventsAndState(ctx context.Context, roomID string, roomInfo *types.RoomInfo) (*api.QueryLatestEventsAndStateResponse, error) {
+	var res api.QueryLatestEventsAndStateResponse
+	err := r.Queryer.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: roomID}, &res)
+	if err != nil {
+		return nil, fmt.Errorf("r.Queryer.QueryLatestEventsAndState: %w", err)
 	}
-	// The state after latest, given the state before it.
-	stateAfter := func(before []types.StateEntry, latest types.StateAtEventAndReference) []types.StateEntry {
-		if !latest.IsStateEvent() || latest.IsRejected {
-			return before
-		}
-		after := slices.DeleteFunc(slices.Clone(before), func(entry types.StateEntry) bool {
-			return entry.StateKeyTuple == latest.StateKeyTuple
-		})
-		return append(after, latest.StateEntry)
+	if res.LatestEvents, err = r.resolveLocalExtremities(ctx, roomInfo, res.LatestEvents); err != nil {
+		return nil, fmt.Errorf("r.resolveLocalExtremities: %w", err)
 	}
-	befores := make([][]types.StateEntry, len(latestEvents))
-	afters := make([][]types.StateEntry, len(latestEvents))
-	for i, latest := range latestEvents {
-		if latest.BeforeStateSnapshotNID == 0 {
-			return nil, nil
-		}
-		before, err := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
-		if err != nil {
-			return nil, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
-		}
-		branch, err := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, remoteAfter[latest.EventID], stateAfter(before, latest))
-		if err != nil {
-			return nil, fmt.Errorf("roomState.ResolveStateEntries(%d): %w", latest.EventNID, err)
-		}
-		if latest.IsStateEvent() {
-			if branch, err = r.repairedStateBefore(ctx, updater, roomState, branch, latest, replacedByLatest[latest.EventID]); err != nil {
-				return nil, err
+	return &res, nil
+}
+
+// resolveLocalExtremities replaces the latest events that other servers don't
+// know, or don't accept, with their prev events. These are the events of earlier
+// state downloads and rejected events.
+func (r *Admin) resolveLocalExtremities(ctx context.Context, roomInfo *types.RoomInfo, extremities []string) ([]string, error) {
+	events, err := r.DB.EventsFromIDs(ctx, roomInfo, extremities)
+	if err != nil {
+		return nil, fmt.Errorf("r.DB.EventsFromIDs: %w", err)
+	}
+	resolved := make([]string, 0, len(events))
+	for _, event := range events {
+		local := event.Type() == stateDownloadEventType
+		if !local {
+			if local, err = r.DB.IsEventRejected(ctx, roomInfo.RoomNID, event.EventID()); err != nil {
+				return nil, fmt.Errorf("r.DB.IsEventRejected: %w", err)
 			}
 		}
-		befores[i], afters[i] = branch, stateAfter(branch, latest)
-	}
-	next, err := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, afters...)
-	if err != nil {
-		return nil, fmt.Errorf("roomState.ResolveStateEntries: %w", err)
-	}
-	if slices.Equal(next, repaired) {
-		return befores, nil
-	}
-	// The repaired state can include entries which follow from none of the
-	// branches, as when it holds state only the current snapshot has. Add just
-	// those entries to every branch and keep the state that follows from each
-	// branch on its own; giving every branch the whole repaired state would
-	// make one branch's state part of another branch's history.
-	inNext := make(map[types.StateKeyTuple]struct{}, len(next))
-	for _, entry := range next {
-		inNext[entry.StateKeyTuple] = struct{}{}
-	}
-	var missing []types.StateEntry
-	for _, entry := range repaired {
-		if _, ok := inNext[entry.StateKeyTuple]; !ok {
-			missing = append(missing, entry)
+		if local {
+			resolved = append(resolved, event.PrevEventIDs()...)
+		} else {
+			resolved = append(resolved, event.EventID())
 		}
 	}
-	if len(missing) > 0 {
-		missingKeys := make(map[types.StateKeyTuple]struct{}, len(missing))
-		for _, entry := range missing {
-			missingKeys[entry.StateKeyTuple] = struct{}{}
-		}
-		withMissing := make([][]types.StateEntry, len(latestEvents))
-		aftersWithMissing := make([][]types.StateEntry, len(latestEvents))
-		for i, latest := range latestEvents {
-			before := slices.DeleteFunc(slices.Clone(befores[i]), func(entry types.StateEntry) bool {
-				_, replaced := missingKeys[entry.StateKeyTuple]
-				return replaced
-			})
-			before = append(before, missing...)
-			sort.Slice(before, func(a, b int) bool { return before[a].LessThan(before[b]) })
-			withMissing[i], aftersWithMissing[i] = before, stateAfter(before, latest)
-		}
-		resolved, resolveErr := roomState.ResolveStateEntries(ctx, roomInfo.RoomVersion, aftersWithMissing...)
-		if resolveErr != nil {
-			return nil, fmt.Errorf("roomState.ResolveStateEntries(missing state): %w", resolveErr)
-		}
-		if slices.Equal(resolved, repaired) {
-			return withMissing, nil
-		}
+	if len(resolved) == 0 {
+		return nil, fmt.Errorf("no usable latest events found in room %d", roomInfo.RoomNID)
 	}
-	logrus.WithField("room_nid", roomInfo.RoomNID).Warn("The repaired state doesn't follow from the room's branches; giving all of them the repaired state")
-	return nil, nil
+	slices.Sort(resolved)
+	return slices.Compact(resolved), nil
 }
 
-// repairedStateBefore returns the state to store as the state before a latest
-// event that is a state event. This is the repaired state, but with the event
-// that the latest event replaced in place of the latest event itself. The remote
-// server's replacedEventID is only used if our own state before the latest event
-// is wrong because it contains that event.
-func (r *Admin) repairedStateBefore(
-	ctx context.Context,
-	updater *shared.RoomUpdater,
-	roomState *state.StateResolution,
-	repaired []types.StateEntry,
-	latest types.StateAtEventAndReference,
-	replacedEventID string,
-) ([]types.StateEntry, error) {
-	if !slices.Contains(repaired, latest.StateEntry) {
-		return repaired, nil
-	}
-	before := slices.DeleteFunc(slices.Clone(repaired), func(entry types.StateEntry) bool {
-		return entry.StateKeyTuple == latest.StateKeyTuple
-	})
-	if latest.BeforeStateSnapshotNID == 0 {
-		if replacedEventID != "" && replacedEventID != latest.EventID {
-			replaced, err := updater.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
-			if err != nil {
-				return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
-			}
-			before = append(before, replaced...)
-		}
-		sort.Slice(before, func(i, j int) bool { return before[i].LessThan(before[j]) })
-		return before, nil
-	}
-	oldBefore, err := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
-	if err != nil {
-		return nil, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
-	}
-	if !slices.Contains(oldBefore, latest.StateEntry) {
-		for _, entry := range oldBefore {
-			if entry.StateKeyTuple == latest.StateKeyTuple {
-				before = append(before, entry)
-			}
-		}
-		return before, nil
-	}
-	if replacedEventID != "" && replacedEventID != latest.EventID {
-		replaced, err := updater.StateEntriesForEventIDs(ctx, []string{replacedEventID}, true)
-		if err != nil {
-			return nil, fmt.Errorf("r.DB.StateEntriesForEventIDs: %w", err)
-		}
-		before = append(before, replaced...)
-	}
-	return before, nil
-}
-
-// repairedStateOutput tells the other components about the repaired state.
-func repairedStateOutput(
-	ctx context.Context,
-	roomID string,
-	updater *shared.RoomUpdater,
-	latestEventID string,
-	stateEntries []types.StateEntry,
-) (*api.OutputEvent, error) {
-	eventNIDs := make([]types.EventNID, len(stateEntries))
-	for i := range stateEntries {
-		eventNIDs[i] = stateEntries[i].EventNID
-	}
-	eventIDsByNID, err := updater.EventIDs(ctx, eventNIDs)
-	if err != nil {
-		return nil, fmt.Errorf("updater.EventIDs: %w", err)
-	}
-	stateEventIDs := make([]string, 0, len(eventNIDs))
-	for _, eventNID := range eventNIDs {
-		eventID, ok := eventIDsByNID[eventNID]
-		if !ok {
-			return nil, fmt.Errorf("missing event ID for event NID %d", eventNID)
-		}
-		stateEventIDs = append(stateEventIDs, eventID)
-	}
-
-	return &api.OutputEvent{
-		Type: api.OutputTypeRepairedState,
-		RepairedState: &api.OutputRepairedState{
-			RoomID: roomID, LatestEventID: latestEventID, StateEventIDs: stateEventIDs,
-		},
-	}, nil
-}
-
-// remoteState is another server's state after one of our latest events.
-type remoteState struct {
-	latestEventID string
-	eventIDs      []string
-	// replacedEventID is the state event that latestEventID replaced, if any.
-	replacedEventID string
-}
-
-// fetchRemoteStates fetches the room's state from serverName at each of the
-// given forward extremities and verifies signatures. It returns the events to
-// store, and the state after each extremity.
-//
-// GET /state returns the state *before* the queried event. An extremity which is
-// itself a state event is therefore added to the remote's state. Otherwise the
-// remote would seem to disagree with, for example, a join that has just happened.
-func (r *Admin) fetchRemoteStates(
+// fetchRemoteState fetches the room's state from serverName at each of the given
+// latest events. It returns the auth events and the state events whose signatures
+// are valid.
+func (r *Admin) fetchRemoteState(
 	ctx context.Context,
 	roomID string,
 	serverName spec.ServerName,
 	roomInfo *types.RoomInfo,
-	fwdExtremities []string,
-	localStateEvents []*types.HeaderedEvent,
-) (authEvents, stateEvents []*types.HeaderedEvent, remoteStates []remoteState, err error) {
-	authEventMap := map[string]gomatrixserverlib.PDU{}
-	stateEventMap := map[string]gomatrixserverlib.PDU{}
-	localState := make(map[string]gomatrixserverlib.PDU, len(localStateEvents))
-	for _, ev := range localStateEvents {
-		if ev.StateKey() != nil {
-			localState[ev.EventID()] = ev.PDU
+	latestEvents []string,
+) (authEvents, stateEvents []*types.HeaderedEvent, err error) {
+	verify := func(events []gomatrixserverlib.PDU, seen map[string]struct{}) (valid []*types.HeaderedEvent) {
+		for _, event := range events {
+			if _, ok := seen[event.EventID()]; ok {
+				continue
+			}
+			seen[event.EventID()] = struct{}{}
+			if verifyErr := gomatrixserverlib.VerifyEventSignatures(ctx, event, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
+			}); verifyErr != nil {
+				logrus.WithError(verifyErr).WithFields(logrus.Fields{
+					"room_id":  roomID,
+					"event_id": event.EventID(),
+					"type":     event.Type(),
+				}).Warn("downloadState: skipping event that failed signature verification")
+				continue
+			}
+			valid = append(valid, &types.HeaderedEvent{PDU: event})
 		}
-	}
-	stateKeyOf := func(ev gomatrixserverlib.PDU) gomatrixserverlib.StateKeyTuple {
-		return gomatrixserverlib.StateKeyTuple{EventType: ev.Type(), StateKey: *ev.StateKey()}
+		return valid
 	}
 
-	for _, fwdExtremity := range fwdExtremities {
-		var remote gomatrixserverlib.StateResponse
-		remote, err = r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, fwdExtremity, roomInfo.RoomVersion)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", fwdExtremity, err)
+	seenAuth, seenState := make(map[string]struct{}), make(map[string]struct{})
+	for _, latest := range latestEvents {
+		remote, lookupErr := r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, latest, roomInfo.RoomVersion)
+		if lookupErr != nil {
+			return nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", latest, lookupErr)
 		}
-		for _, authEvent := range remote.GetAuthEvents().UntrustedEvents(roomInfo.RoomVersion) {
-			if err = gomatrixserverlib.VerifyEventSignatures(ctx, authEvent, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
-				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
-			}); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"room_id":  roomID,
-					"event_id": authEvent.EventID(),
-					"type":     authEvent.Type(),
-				}).Warn("downloadState: skipping auth event that failed signature verification")
-				continue
-			}
-			authEventMap[authEvent.EventID()] = authEvent
-		}
-		stateIDs := map[gomatrixserverlib.StateKeyTuple]string{}
-		for _, stateEvent := range remote.GetStateEvents().UntrustedEvents(roomInfo.RoomVersion) {
-			if err = gomatrixserverlib.VerifyEventSignatures(ctx, stateEvent, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
-				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
-			}); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"room_id":  roomID,
-					"event_id": stateEvent.EventID(),
-					"type":     stateEvent.Type(),
-				}).Warn("downloadState: skipping state event that failed signature verification")
-				continue
-			}
-			if stateEvent.StateKey() == nil {
-				continue
-			}
-			stateEventMap[stateEvent.EventID()] = stateEvent
-			stateIDs[stateKeyOf(stateEvent)] = stateEvent.EventID()
-		}
-		var replacedEventID string
-		if latest, ok := localState[fwdExtremity]; ok {
-			replacedEventID = stateIDs[stateKeyOf(latest)]
-			stateIDs[stateKeyOf(latest)] = fwdExtremity
-		}
-		ids := make([]string, 0, len(stateIDs))
-		for _, id := range stateIDs {
-			ids = append(ids, id)
-		}
-		remoteStates = append(remoteStates, remoteState{
-			latestEventID: fwdExtremity, eventIDs: ids, replacedEventID: replacedEventID,
+		authEvents = append(authEvents, verify(remote.GetAuthEvents().UntrustedEvents(roomInfo.RoomVersion), seenAuth)...)
+		state := slices.DeleteFunc(remote.GetStateEvents().UntrustedEvents(roomInfo.RoomVersion), func(event gomatrixserverlib.PDU) bool {
+			return event.StateKey() == nil
 		})
+		stateEvents = append(stateEvents, verify(state, seenState)...)
 	}
-
-	authEvents = make([]*types.HeaderedEvent, 0, len(authEventMap))
-	stateEvents = make([]*types.HeaderedEvent, 0, len(stateEventMap))
-
-	for _, authEvent := range authEventMap {
-		authEvents = append(authEvents, &types.HeaderedEvent{PDU: authEvent})
-	}
-	for _, stateEvent := range stateEventMap {
-		stateEvents = append(stateEvents, &types.HeaderedEvent{PDU: stateEvent})
-	}
-
-	return authEvents, stateEvents, remoteStates, nil
+	return authEvents, stateEvents, nil
 }
 
 // PerformAdminBridgeState submits an ordinary new event from userID whose
@@ -848,7 +595,7 @@ func (r *Admin) PerformAdminBridgeState(
 	}
 
 	// Custom, non-message type (matching PerformAdminDownloadState's
-	// org.matrix.dendrite.state_download below) - ordinary clients don't
+	// state_download event above) - ordinary clients don't
 	// recognize it and won't render it in the timeline. Nothing about the
 	// bridging mechanism requires a message specifically; only that this be
 	// an ordinary, non-state KindNew event (see the function doc comment).

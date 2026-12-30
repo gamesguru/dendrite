@@ -216,23 +216,3 @@ The response holds `user_reports` (each with `id`, `received_ts`, `target_user_i
 From the [Matrix Spec](https://spec.matrix.org/v1.3/client-server-api/#get_matrixclientv3adminwhoisuserid).
 Gets information about a particular user.
 `userId` is the full user ID (e.g. `@alice:domain.com`)
-
-## State repair delivery
-
-Administrative state repairs commit the repaired state and its output notice in
-one database transaction. A repair that is rolled back leaves the repaired room
-state unchanged and publishes no notice, but may not undo every write: auth and
-state events fetched for it are stored as outliers beforehand and can remain
-stored. If the commit itself returns an error, for example because the database
-connection was lost before the confirmation arrived, the repair may still have
-been stored. Zendrite then goes by what the database holds: if the repair is
-there, its notice is published by the retries described below.
-
-If the broker is unavailable after commit, the request reports a delivery error
-but the repair remains committed. Zendrite retains the notice in a durable
-outbox and retries delivery automatically, including after restart and for rooms
-with no new events. Later room state changes flush this notice first. Repeating
-the administrative repair is unnecessary to recover delivery.
-
-The server ACL that Zendrite enforces is read from the committed state after a
-repair, and is retried separately from the notice if that fails.

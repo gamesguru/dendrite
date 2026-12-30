@@ -56,9 +56,9 @@ func (r *Inputer) updateLatestEvents(
 	defer trace.EndRegion()
 
 	var succeeded bool
-	updater, err := r.LockRoomForOutput(ctx, roomInfo, event.RoomID().String())
+	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
 	if err != nil {
-		return false, fmt.Errorf("r.LockRoomForOutput: %w", err)
+		return false, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
 	}
 
 	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
@@ -117,7 +117,7 @@ type latestEventsUpdater struct {
 	newStateNID types.StateSnapshotNID
 	// The history visibility of the event itself (from the state before the event).
 	historyVisibility gomatrixserverlib.HistoryVisibility
-	// localLeftJoin is set true when UpdateMemberships detects at least one
+	// localLeftJoin is set true when updateMemberships detects at least one
 	// local user transitioning out of join. The auto-purge schedule is fired
 	// by updateLatestEvents's caller AFTER the deferred commit completes.
 	localLeftJoin bool
@@ -161,13 +161,34 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 
 	// Now that we know what the latest events are, it's time to get the
 	// latest state.
+	var updates []api.OutputEvent
 	if extremitiesChanged || u.rewritesState {
 		if err = u.latestState(); err != nil {
 			return fmt.Errorf("u.latestState: %w", err)
 		}
+
+		// If we need to generate any output events then here's where we do it.
+		// TODO: Move this!
+		var localLeft bool
+		if updates, localLeft, err = u.api.updateMemberships(u.ctx, u.updater, u.removed, u.added); err != nil {
+			return fmt.Errorf("u.api.updateMemberships: %w", err)
+		}
+		if localLeft {
+			u.localLeftJoin = true
+		}
 	} else {
 		u.newStateNID = u.oldStateNID
 	}
+
+	if err = u.updater.SetLatestEvents(u.roomInfo.RoomNID, u.latest, u.stateAtEvent.EventNID, u.newStateNID); err != nil {
+		return fmt.Errorf("u.updater.SetLatestEvents: %w", err)
+	}
+
+	update, err := u.makeOutputNewRoomEvent()
+	if err != nil {
+		return fmt.Errorf("u.makeOutputNewRoomEvent: %w", err)
+	}
+	updates = append(updates, *update)
 
 	// Send the event to the output logs.
 	// We do this inside the database transaction to ensure that we only mark an event as sent if we sent it.
@@ -177,20 +198,8 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 	// send the event asynchronously but we would need to ensure that 1) the events are written to the log in
 	// the correct order, 2) that pending writes are resent across restarts. In order to avoid writing all the
 	// necessary bookkeeping we'll keep the event sending synchronous for now.
-	localLeft, err := u.api.ApplyStateChange(u.ctx, u.updater, u.event.RoomID().String(), u.removed, u.added, false,
-		func() error {
-			if err := u.updater.SetLatestEvents(u.roomInfo.RoomNID, u.latest, u.stateAtEvent.EventNID, u.newStateNID); err != nil {
-				return fmt.Errorf("u.updater.SetLatestEvents: %w", err)
-			}
-			return nil
-		},
-		u.makeOutputNewRoomEvent,
-	)
-	if err != nil {
-		return err
-	}
-	if localLeft {
-		u.localLeftJoin = true
+	if err = u.api.OutputProducer.ProduceRoomEvents(u.event.RoomID().String(), updates); err != nil {
+		return fmt.Errorf("u.api.WriteOutputEvents: %w", err)
 	}
 
 	if err = u.updater.MarkEventAsSent(u.stateAtEvent.EventNID); err != nil {
@@ -198,77 +207,6 @@ func (u *latestEventsUpdater) doUpdateLatestEvents() error {
 	}
 
 	return nil
-}
-
-// ApplyStateChange is how a room's state changes, both for a new event and for a
-// repair. It updates the memberships for the removed and added state, has the
-// caller store the new state, then publishes the caller's output after any invite
-// changes. The room must be locked by updater, obtained from LockRoomForOutput. If repaired is set, retired invites
-// are marked as such. It reports whether a local user left.
-//
-// PostgreSQL rolls back the updater's transaction if publishing fails. SQLite
-// updaters normally have no transaction, so callers that need rollback (state
-// repair) wrap this in updater.Atomically. Repairs save their output in that
-// transaction and publish it only after commit, with durable retries.
-func (r *Inputer) ApplyStateChange(
-	ctx context.Context,
-	updater *shared.RoomUpdater,
-	roomID string,
-	removed, added []types.StateEntry,
-	repaired bool,
-	store func() error,
-	output func() (*api.OutputEvent, error),
-) (localLeft bool, err error) {
-	var updates []api.OutputEvent
-	if len(removed) > 0 || len(added) > 0 {
-		if updates, localLeft, err = r.UpdateMemberships(ctx, updater, removed, added); err != nil {
-			return false, fmt.Errorf("r.UpdateMemberships: %w", err)
-		}
-		for i := range updates {
-			if updates[i].RetireInviteEvent != nil {
-				updates[i].RetireInviteEvent.Repaired = repaired
-			}
-		}
-	}
-	if err = store(); err != nil {
-		return false, err
-	}
-	update, err := output()
-	if err != nil {
-		return false, fmt.Errorf("output: %w", err)
-	}
-	if repaired && update.RepairedState != nil {
-		remaining := make([]api.OutputEvent, 0, len(updates))
-		for _, ev := range updates {
-			switch {
-			case ev.RetireInviteEvent != nil:
-				update.RepairedState.RetireInviteEvents = append(update.RepairedState.RetireInviteEvents, *ev.RetireInviteEvent)
-			case ev.NewInviteEvent != nil:
-				update.RepairedState.NewInviteEvents = append(update.RepairedState.NewInviteEvents, *ev.NewInviteEvent)
-			default:
-				remaining = append(remaining, ev)
-			}
-		}
-		updates = remaining
-	}
-	if repaired {
-		if err = updater.StoreRepairOutput(ctx, roomID, append(updates, *update)); err != nil {
-			return false, fmt.Errorf("updater.StoreRepairOutput: %w", err)
-		}
-		if err = updater.StoreRepairACL(ctx, roomID); err != nil {
-			return false, fmt.Errorf("updater.StoreRepairACL: %w", err)
-		}
-		// Mark before commit so later output for the room cannot overtake a
-		// committed repair when the room lock is released.
-		if r.OutputProducer != nil {
-			r.OutputProducer.MarkRepairStored(roomID)
-		}
-		return localLeft, nil
-	}
-	if err = r.OutputProducer.ProduceLockedRoomEvents(roomID, append(updates, *update)); err != nil {
-		return false, fmt.Errorf("r.OutputProducer.ProduceLockedRoomEvents: %w", err)
-	}
-	return localLeft, nil
 }
 
 // reconcileStateEpoch decides which part of an out-of-order state delta to
