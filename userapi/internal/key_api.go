@@ -949,7 +949,19 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 		}
 	}
 
-	// store the device keys and emit changes
+	// Prepare announcements before committing. Otherwise an identical retry
+	// after a lookup failure would see no change and skip the announcement.
+	var indices []int
+	var announcements []api.DeviceMessage
+	if !req.FromRegistration {
+		indices = changedDeviceKeyIndices(existingKeys, keysToStore, req.OnlyDisplayNameUpdates)
+		announcements, err = a.KeyDatabase.WithDeviceSignatures(ctx, deviceKeysAt(keysToStore, indices))
+		if err != nil {
+			res.Error = &api.KeyError{Err: fmt.Sprintf("failed to load device signatures: %s", err)}
+			return
+		}
+	}
+
 	err = a.KeyDatabase.StoreLocalDeviceKeys(ctx, keysToStore)
 	if err != nil {
 		res.Error = &api.KeyError{
@@ -965,7 +977,10 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 		if a.Updater != nil {
 			a.Updater.NoteLocalDeviceChange(ctx, req.UserID)
 		}
-		err = emitDeviceKeyChanges(a.KeyChangeProducer, existingKeys, keysToStore, req.OnlyDisplayNameUpdates)
+		for i, index := range indices {
+			announcements[i].StreamID = keysToStore[index].StreamID
+		}
+		err = a.KeyChangeProducer.ProduceSignedKeyChanges(announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
 		}
@@ -1030,13 +1045,24 @@ func (a *UserInternalAPI) uploadOneTimeAndFallbackKeys(ctx context.Context, req 
 }
 
 func emitDeviceKeyChanges(producer KeyChangeProducer, existing, new []api.DeviceMessage, onlyUpdateDisplayName bool) error {
-	// if we only want to update the display names, we can skip the checks below
-	if onlyUpdateDisplayName {
-		return producer.ProduceKeyChanges(new)
+	return producer.ProduceKeyChanges(deviceKeysAt(new, changedDeviceKeyIndices(existing, new, onlyUpdateDisplayName)))
+}
+
+func deviceKeysAt(keys []api.DeviceMessage, indices []int) []api.DeviceMessage {
+	result := make([]api.DeviceMessage, len(indices))
+	for i, index := range indices {
+		result[i] = keys[index]
 	}
-	// find keys in new that are not in existing
-	var keysAdded []api.DeviceMessage
-	for _, newKey := range new {
+	return result
+}
+
+func changedDeviceKeyIndices(existing, new []api.DeviceMessage, onlyUpdateDisplayName bool) []int {
+	var indices []int
+	for i, newKey := range new {
+		if onlyUpdateDisplayName {
+			indices = append(indices, i)
+			continue
+		}
 		exists := false
 		for _, existingKey := range existing {
 			// Do not treat the absence of keys as equal, or else we will not emit key changes
@@ -1047,8 +1073,8 @@ func emitDeviceKeyChanges(producer KeyChangeProducer, existing, new []api.Device
 			}
 		}
 		if !exists {
-			keysAdded = append(keysAdded, newKey)
+			indices = append(indices, i)
 		}
 	}
-	return producer.ProduceKeyChanges(keysAdded)
+	return indices
 }

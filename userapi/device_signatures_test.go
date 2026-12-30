@@ -366,3 +366,36 @@ func TestDeviceDeletedDuringUpdateStaysDeleted(t *testing.T) {
 		})
 	}
 }
+
+type unavailableSignaturesDB struct{ storage.KeyDatabase }
+
+func (d unavailableSignaturesDB) WithDeviceSignatures(context.Context, []api.DeviceMessage) ([]api.DeviceMessage, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestDeviceUploadRetriesSignatureLookup(t *testing.T) {
+	withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
+		s.signDevice("FIRST")
+		before := changes.takeDeviceUpdates()
+		userAPI := s.userAPI.(*internal.UserInternalAPI)
+		db := userAPI.KeyDatabase
+		req := &api.PerformUploadKeysRequest{
+			UserID: s.userID, DeviceID: "FIRST",
+			DeviceKeys: []api.DeviceKeys{{UserID: s.userID, DeviceID: "FIRST", DisplayName: "new", KeyJSON: s.deviceKeys("FIRST")}},
+		}
+		userAPI.KeyDatabase = unavailableSignaturesDB{db}
+		var failed api.PerformUploadKeysResponse
+		require.NoError(t, userAPI.PerformUploadKeys(t.Context(), req, &failed))
+		require.NotNil(t, failed.Error)
+		require.Empty(t, changes.takeDeviceUpdates())
+
+		userAPI.KeyDatabase = db
+		var retried api.PerformUploadKeysResponse
+		require.NoError(t, userAPI.PerformUploadKeys(t.Context(), req, &retried))
+		require.Nil(t, retried.Error)
+		updates := changes.takeDeviceUpdates()
+		require.Len(t, updates, 1)
+		require.Equal(t, before[len(before)-1].StreamID+1, updates[0].StreamID)
+		s.requireSigned(updates[0].KeyJSON)
+	})
+}
