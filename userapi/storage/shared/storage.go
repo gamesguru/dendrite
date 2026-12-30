@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
 
 	clientapi "codefloe.com/pat-s/zendrite/clientapi/api"
@@ -1615,6 +1617,35 @@ func (d *KeyDatabase) CrossSigningKeysDataForUser(ctx context.Context, userID st
 // CrossSigningSigsForTarget returns the signatures for a given user's key ID, if any.
 func (d *KeyDatabase) CrossSigningSigsForTarget(ctx context.Context, originUserID, targetUserID string, targetKeyID gomatrixserverlib.KeyID) (types.CrossSigningSigMap, error) {
 	return d.CrossSigningSigsTable.SelectCrossSigningSigsForTarget(ctx, nil, originUserID, targetUserID, targetKeyID)
+}
+
+// WithDeviceSignatures returns the device keys with their owners' cross-signing signatures added.
+// The given messages are left as they are.
+func (d *KeyDatabase) WithDeviceSignatures(ctx context.Context, keys []api.DeviceMessage) ([]api.DeviceMessage, error) {
+	signed := slices.Clone(keys)
+	for i, key := range keys {
+		if key.DeviceKeys == nil || len(key.KeyJSON) == 0 {
+			continue // not a device, or a deleted one
+		}
+		sigs, err := d.CrossSigningSigsForTarget(ctx, key.UserID, key.UserID, gomatrixserverlib.KeyID(key.DeviceID))
+		if err != nil {
+			return nil, fmt.Errorf("d.CrossSigningSigsForTarget: %w", err)
+		}
+		if len(sigs) == 0 {
+			continue
+		}
+		deviceKeys := *key.DeviceKeys
+		if deviceKeys.KeyJSON, err = sigs.AddToJSON(key.KeyJSON); err != nil {
+			// Clients choose what they upload. Failing here would hold up the
+			// user's other devices, and callers which retry, for good.
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"user_id": key.UserID, "device_id": key.DeviceID,
+			}).Warn("Failed to add signatures to malformed device keys")
+			continue
+		}
+		signed[i].DeviceKeys = &deviceKeys
+	}
+	return signed, nil
 }
 
 // StoreCrossSigningKeysForUser stores the latest known cross-signing keys for a user.

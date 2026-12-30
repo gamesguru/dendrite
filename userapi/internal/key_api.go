@@ -217,6 +217,13 @@ func (a *UserInternalAPI) QueryDeviceMessages(ctx context.Context, req *api.Quer
 		}
 		result = append(result, m)
 	}
+	// Both callers send these to other servers.
+	if result, err = a.KeyDatabase.WithDeviceSignatures(ctx, result); err != nil {
+		res.Error = &api.KeyError{
+			Err: fmt.Sprintf("failed to query DB for device signatures: %s", err),
+		}
+		return nil
+	}
 	res.Devices = result
 	res.StreamID = maxStreamID
 	return nil

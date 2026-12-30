@@ -327,6 +327,13 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 		return
 	}
 
+	if err := a.announceSignedDevices(ctx, req.UserID, selfSignatures[req.UserID]); err != nil {
+		res.Error = &api.KeyError{
+			Err: fmt.Sprintf("a.announceSignedDevices: %s", err),
+		}
+		return
+	}
+
 	// Finally, generate a notification that we updated the signatures.
 	for userID := range req.Signatures {
 		masterKey := queryRes.MasterKeys[userID]
@@ -343,6 +350,43 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 			return
 		}
 	}
+}
+
+// announceSignedDevices announces those of the user's own devices that are among the
+// newly signed keys. Signing a device does not change the user's cross-signing keys, so
+// other servers ignore the signing key update and only learn of it from a device update.
+func (a *UserInternalAPI) announceSignedDevices(
+	ctx context.Context, userID string,
+	signatures map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice,
+) error {
+	var deviceIDs []string
+	for keyID, signature := range signatures {
+		if _, ok := signature.CrossSigningBody.(*fclient.DeviceKeys); ok {
+			deviceIDs = append(deviceIDs, string(keyID))
+		}
+	}
+	if len(deviceIDs) == 0 {
+		return nil // asking for no device IDs would return all devices
+	}
+	keys, err := a.KeyDatabase.DeviceKeysForUser(ctx, userID, deviceIDs, false)
+	if err != nil {
+		return fmt.Errorf("a.KeyDatabase.DeviceKeysForUser: %w", err)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	// Store the unchanged keys again to give them new stream IDs, which is how other
+	// servers tell whether they have missed an update.
+	if err = a.KeyDatabase.StoreLocalDeviceKeys(ctx, keys); err != nil {
+		return fmt.Errorf("a.KeyDatabase.StoreLocalDeviceKeys: %w", err)
+	}
+	if a.Updater != nil {
+		a.Updater.NoteLocalDeviceChange(ctx, userID)
+	}
+	if err = a.KeyChangeProducer.ProduceKeyChanges(keys); err != nil { //nolint:contextcheck
+		return fmt.Errorf("a.KeyChangeProducer.ProduceKeyChanges: %w", err)
+	}
+	return nil
 }
 
 func (a *UserInternalAPI) processSelfSignatures(

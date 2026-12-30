@@ -25,8 +25,14 @@ type KeyChange struct {
 	DB        storage.KeyChangeDatabase
 }
 
-// ProduceKeyChanges creates new change events for each key.
+// ProduceKeyChanges creates new change events for each key. The federation sender
+// passes the keys on as they are and other servers replace their copy with them, so
+// they must include the cross-signing signatures.
 func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
+	keys, err := p.DB.WithDeviceSignatures(context.Background(), keys)
+	if err != nil {
+		return err
+	}
 	userToDeviceCount := make(map[string]int)
 	// The change ID and the update's stream ID link this notification to the
 	// device-list update that caused it. /sync logs the key-change range it read,

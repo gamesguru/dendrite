@@ -7,6 +7,8 @@
 package types
 
 import (
+	"encoding/json"
+	"errors"
 	"math"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -42,3 +44,41 @@ type CrossSigningKeyMap map[fclient.CrossSigningKeyPurpose]spec.Base64Bytes
 
 // Map of user ID -> key ID -> signature.
 type CrossSigningSigMap map[string]map[gomatrixserverlib.KeyID]spec.Base64Bytes
+
+// AddToJSON returns the signed JSON object with these signatures added to it. All
+// other fields are kept, known or not, as the signatures cover them too.
+func (m CrossSigningSigMap) AddToJSON(object []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(object, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	var signatures map[string]map[gomatrixserverlib.KeyID]json.RawMessage
+	if existing, ok := fields["signatures"]; ok {
+		if err := json.Unmarshal(existing, &signatures); err != nil {
+			return nil, err
+		}
+	}
+	if signatures == nil { // absent or null
+		signatures = make(map[string]map[gomatrixserverlib.KeyID]json.RawMessage, len(m))
+	}
+	for userID, forUser := range m {
+		if signatures[userID] == nil {
+			signatures[userID] = make(map[gomatrixserverlib.KeyID]json.RawMessage, len(forUser))
+		}
+		for keyID, sig := range forUser {
+			encoded, err := json.Marshal(sig)
+			if err != nil {
+				return nil, err
+			}
+			signatures[userID][keyID] = encoded
+		}
+	}
+	var err error
+	if fields["signatures"], err = json.Marshal(signatures); err != nil {
+		return nil, err
+	}
+	return json.Marshal(fields)
+}
