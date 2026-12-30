@@ -540,6 +540,41 @@ func TestProcessTransactionRequestEDUSigningKeyUpdate(t *testing.T) {
 	poll.WaitOn(t, check, poll.WithTimeout(2*time.Second), poll.WithDelay(10*time.Millisecond))
 }
 
+type presencePublisher struct {
+	nats.JetStreamContext
+	messages []*nats.Msg
+}
+
+func (p *presencePublisher) PublishMsg(msg *nats.Msg, _ ...nats.PubOpt) (*nats.PubAck, error) {
+	p.messages = append(p.messages, msg)
+	return &nats.PubAck{}, nil
+}
+
+func TestFederatedPresenceClearsStatus(t *testing.T) {
+	js := &presencePublisher{}
+	txn := TxnReq{
+		ourServerName: testDestination,
+		producer:      &producers.SyncAPIProducer{JetStream: js, TopicPresenceEvent: "presence"},
+	}
+	txn.Origin = testOrigin
+	err := txn.processPresence(t.Context(), gomatrixserverlib.EDU{
+		Type: spec.MPresence,
+		Content: spec.RawJSON(`{"push":[
+			{"user_id":"@john:kaer.morhen","presence":"online","status_msg":"busy"},
+			{"user_id":"@john:kaer.morhen","presence":"online","status_msg":""},
+			{"user_id":"@john:kaer.morhen","presence":"online","status_msg":null},
+			{"user_id":"@john:kaer.morhen","presence":"online"}
+		]}`),
+	})
+	if !assert.NoError(t, err) || !assert.Len(t, js.messages, 4) {
+		return
+	}
+	assert.Equal(t, []string{"busy"}, js.messages[0].Header["status_msg"])
+	for _, msg := range js.messages[1:] {
+		assert.Equal(t, []string{""}, msg.Header["status_msg"])
+	}
+}
+
 func TestProcessTransactionRequestEDUPresence(t *testing.T) {
 	var err error
 	userID := "@john:kaer.morhen"

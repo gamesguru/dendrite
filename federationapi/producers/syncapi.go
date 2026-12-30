@@ -199,9 +199,12 @@ func (p *SyncAPIProducer) SendPresence(
 	m := nats.NewMsg(p.TopicPresenceEvent)
 	m.Header.Set(jetstream.UserID, userID)
 	m.Header.Set("presence", presence.String())
-	if statusMsg != nil {
-		m.Header.Set("status_msg", *statusMsg)
+	// A remote presence replaces the previous status. Pass an explicit
+	// empty value for an omitted or null status so the sync consumer clears it.
+	if statusMsg == nil {
+		statusMsg = new(string)
 	}
+	m.Header.Set("status_msg", *statusMsg)
 	lastActiveTS := spec.AsTimestamp(time.Now().Add(-(time.Duration(lastActiveAgo) * time.Millisecond)))
 
 	m.Header.Set("last_active_ts", strconv.Itoa(int(lastActiveTS)))

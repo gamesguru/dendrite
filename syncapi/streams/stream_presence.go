@@ -7,9 +7,11 @@
 package streams
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
@@ -58,10 +60,21 @@ func (p *PresenceStreamProvider) IncrementalSync(
 	from, to types.StreamPosition,
 ) types.StreamPosition {
 	// We pull out a larger number than the filter asks for, since we're filtering out events later
-	presences, err := snapshot.PresenceAfter(ctx, from, synctypes.EventFilter{Limit: 1000}) //nolint:mnd
+	const pageSize = 1000
+	presences, err := snapshot.PresenceAfter(ctx, from, synctypes.EventFilter{Limit: pageSize})
 	if err != nil {
 		req.Log.WithError(err).Error("p.DB.PresenceAfter failed")
 		return from
+	}
+
+	// Even a page containing only unrelated users must not advance past
+	// the last row read. More changes may be waiting on the next page.
+	if len(presences) == pageSize {
+		lastRead := from
+		for _, presence := range presences {
+			lastRead = max(lastRead, presence.StreamPos)
+		}
+		to = min(to, lastRead)
 	}
 
 	getPresenceForUsers, err := p.getNeededUsersFromRequest(ctx, req, presences)
@@ -85,19 +98,26 @@ func (p *PresenceStreamProvider) IncrementalSync(
 		presences[presence.UserID] = presence
 	}
 	presenceUsers := make([]string, 0, len(presences))
-	for userID, presence := range presences {
-		if presence != nil && userID != req.Device.UserID {
-			presenceUsers = append(presenceUsers, userID)
-		}
-	}
-	sharedUsers := p.notifier.SharedUsersForCandidates(req.Device.UserID, presenceUsers)
-	partialStateSharedUsers := p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)
-
-	lastPos := from
+	ordered := make([]*types.PresenceInternal, 0, len(presences))
 	for _, presence := range presences {
 		if presence == nil {
 			continue
 		}
+		ordered = append(ordered, presence)
+		if presence.UserID != req.Device.UserID {
+			presenceUsers = append(presenceUsers, presence.UserID)
+		}
+	}
+	// Apply the client limit in stream order so a later update cannot
+	// advance the token past a clear that has yet to be sent.
+	slices.SortFunc(ordered, func(a, b *types.PresenceInternal) int {
+		return cmp.Compare(a.StreamPos, b.StreamPos)
+	})
+	sharedUsers := p.notifier.SharedUsersForCandidates(req.Device.UserID, presenceUsers)
+	partialStateSharedUsers := p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)
+
+	lastPos := from
+	for _, presence := range ordered {
 		// Ignore users we don't share a room with
 		if req.Device.UserID != presence.UserID {
 			if _, shared := sharedUsers[presence.UserID]; !shared {
