@@ -1103,7 +1103,7 @@ func TestDeviceListUpdaterAnnouncesLocalDeviceListsAfterResync(t *testing.T) {
 	}
 	updater := NewDeviceListUpdater(process.NewProcessContext(), db, &mockDeviceListUpdaterAPI{}, producer, nil, 2, rsAPI, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
 
-	updater.NoteLocalDeviceChange(ctx, changed)
+	require.NoError(t, updater.NoteLocalDeviceChange(ctx, changed))
 	rsAPI.partialRooms = nil
 	require.NoError(t, updater.HandleRoomUnPartialStated(ctx, room))
 	require.Len(t, producer.events, 1, "only the local user whose list changed is announced")
@@ -1115,7 +1115,7 @@ func TestDeviceListUpdaterAnnouncesLocalDeviceListsAfterResync(t *testing.T) {
 	assert.Len(t, producer.events, 1)
 
 	// A change made while no room has partial state is not noted.
-	updater.NoteLocalDeviceChange(ctx, quiet)
+	require.NoError(t, updater.NoteLocalDeviceChange(ctx, quiet))
 	require.NoError(t, updater.HandleRoomUnPartialStated(ctx, room))
 	assert.Len(t, producer.events, 1)
 }

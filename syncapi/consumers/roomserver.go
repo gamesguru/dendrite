@@ -333,6 +333,20 @@ func (s *OutputRoomEventConsumer) producePushEvent(msg *nats.Msg) error {
 // made each such event cost a sync the whole room state, again and again,
 // although almost none of it had changed.
 func (s *OutputRoomEventConsumer) rewriteAsStateDelta(ctx context.Context, msg *api.OutputNewRoomEvent) error {
+	// If an earlier delivery already committed this rewrite, applying its
+	// snapshot again would remove state changes that committed later. Leave
+	// the stored state alone; the caller still reloads the joined users and
+	// reconciles the notifier from the current state for the redelivery.
+	stored, err := s.db.Events(ctx, []string{msg.Event.EventID()})
+	if err != nil {
+		return fmt.Errorf("s.db.Events: %w", err)
+	}
+	if len(stored) > 0 {
+		msg.AddsStateEventIDs = nil
+		msg.RemovesStateEventIDs = nil
+		msg.RewritesState = false
+		return nil
+	}
 	current, err := s.db.CurrentStateEventIDs(ctx, msg.Event.RoomID().String())
 	if err != nil {
 		return fmt.Errorf("s.db.CurrentStateEventIDs: %w", err)

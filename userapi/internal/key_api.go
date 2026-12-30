@@ -975,18 +975,102 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 	// database entries above in other cases. The keys are already committed, so
 	// don't let a client disconnect suppress the announcement to other servers.
 	if !req.FromRegistration {
-		announceCtx := context.WithoutCancel(ctx)
-		if a.Updater != nil {
-			a.Updater.NoteLocalDeviceChange(announceCtx, req.UserID)
+		if updater := a.Updater; updater != nil {
+			noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitAnnouncementTimeout)
+			noteErr := updater.NoteLocalDeviceChange(noteCtx, req.UserID)
+			cancel()
+			if noteErr != nil {
+				util.GetLogger(ctx).WithError(noteErr).Warn("Failed to note local device change; retrying")
+				a.retryPostCommitAnnouncement(ctx, "note local device change", func(retryCtx context.Context) error {
+					return updater.NoteLocalDeviceChange(retryCtx, req.UserID)
+				})
+			}
 		}
 		for i, index := range indices {
 			announcements[i].StreamID = keysToStore[index].StreamID
 		}
-		err = a.KeyChangeProducer.ProduceSignedKeyChanges(announceCtx, announcements)
+		err = a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
+			a.retryPostCommitAnnouncement(ctx, "announce device key changes", func(retryCtx context.Context) error {
+				return a.announceCurrentDeviceKeys(retryCtx, req.UserID)
+			})
 		}
 	}
+}
+
+// Bounds and backoff for detached post-commit announcements, so a stalled
+// backend releases the upload's device-key lock and the device-list updater's
+// locks within a finite time.
+const (
+	postCommitAnnouncementTimeout = 10 * time.Second
+	postCommitRetryInitialDelay   = 100 * time.Millisecond
+	postCommitRetryMaxDelay       = 5 * time.Second
+	postCommitRetryBackoff        = 2
+	maxPostCommitRetriesNoProcess = 5
+)
+
+// retryPostCommitAnnouncement retries an announcement that failed after the
+// key change committed. The keys are already stored, so an identical client
+// retry is a no-op and cannot recreate the announcement; keep retrying with
+// bounded per-attempt contexts until it succeeds or the process stops.
+func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context, name string, announce func(context.Context) error) {
+	parent := context.WithoutCancel(callerCtx)
+	hasProcess := false
+	if a.Updater != nil && a.Updater.process != nil {
+		parent = a.Updater.process.Context() //nolint:contextcheck // must outlive the request
+		hasProcess = true
+	}
+	logger := util.GetLogger(parent)
+	go func() {
+		delay := postCommitRetryInitialDelay
+		for attempt := 0; ; attempt++ {
+			if !hasProcess && attempt >= maxPostCommitRetriesNoProcess {
+				logger.Errorf("Failed to %s after %d attempts", name, attempt)
+				return
+			}
+			if attempt > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-parent.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				delay = min(delay*postCommitRetryBackoff, postCommitRetryMaxDelay)
+			}
+			if parent.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(parent, postCommitAnnouncementTimeout)
+			err := announce(ctx)
+			cancel()
+			if err == nil {
+				return
+			}
+			logger.WithError(err).Warnf("Failed to %s; retrying", name)
+		}
+	}()
+}
+
+// announceCurrentDeviceKeys announces the user's current device keys, so a
+// retry after a failed post-commit announcement does not publish stale keys
+// when a newer upload for the same user has already committed.
+func (a *UserInternalAPI) announceCurrentDeviceKeys(ctx context.Context, userID string) error {
+	unlock := a.lockLocalDeviceKeys(userID)
+	defer unlock()
+	keys, err := a.KeyDatabase.DeviceKeysForUser(ctx, userID, nil, true)
+	if err != nil {
+		return fmt.Errorf("querying device keys for announcement: %w", err)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	signed, err := a.KeyDatabase.WithDeviceSignatures(ctx, keys)
+	if err != nil {
+		return fmt.Errorf("loading device signatures for announcement: %w", err)
+	}
+	return a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, signed)
 }
 
 func (a *UserInternalAPI) uploadOneTimeAndFallbackKeys(ctx context.Context, req *api.PerformUploadKeysRequest, res *api.PerformUploadKeysResponse) {

@@ -56,6 +56,26 @@ const (
 	mediaFallbackHostLookupTimeout = 5 * time.Second
 )
 
+// The time a fallback peer body may stall without delivering any bytes. A
+// transfer that keeps making progress may run longer than the header budget.
+var mediaFallbackBodyIdleTimeout = 30 * time.Second
+
+var errFallbackBodyIdle = errors.New("fallback media body idle timeout")
+
+// fallbackIdleReader resets the idle deadline whenever the peer sends bytes.
+type fallbackIdleReader struct {
+	reader io.Reader
+	reset  func()
+}
+
+func (r fallbackIdleReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.reset()
+	}
+	return n, err
+}
+
 // Note: unfortunately regex.MustCompile() cannot be assigned to a const.
 var mediaIDRegex = regexp.MustCompile("^[" + mediaIDCharacters + "]+$")
 
@@ -436,11 +456,24 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			// Read one byte past the limit so an overrun is detectable.
 			body = io.LimitReader(resp.Body, maxSize+1)
 		}
+		idleTimeout := mediaFallbackBodyIdleTimeout
+		idleTimer := time.AfterFunc(idleTimeout, func() {
+			peerCancelCause(errFallbackBodyIdle)
+		})
+		body = fallbackIdleReader{reader: body, reset: func() {
+			idleTimer.Reset(idleTimeout)
+		}}
 		n, err := io.Copy(w, body)
+		idleTimer.Stop()
 		_ = resp.Body.Close()
 		peerCancel()
 		if err != nil {
-			r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+			if errors.Is(context.Cause(peerCtx), errFallbackBodyIdle) {
+				r.Logger.WithError(err).WithField("idle_timeout", idleTimeout).
+					Warn("Fallback media body stalled")
+			} else {
+				r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+			}
 			// Headers are already sent, so a mid-transfer failure must not
 			// look like a complete 200 response: abort the connection.
 			panic(http.ErrAbortHandler)

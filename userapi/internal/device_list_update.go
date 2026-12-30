@@ -684,16 +684,21 @@ func (u *DeviceListUpdater) HandleRoomUnPartialStated(ctx context.Context, roomI
 // NoteLocalDeviceChange records that the device list of a local user changed, if
 // that happened while a room had partial state, to announce it again once the
 // servers of the room are all known.
-func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID string) {
+func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID string) error {
 	if u.rsAPI == nil {
-		return
+		return nil
+	}
+	// Ask outside pendingMu: a slow or stalled roomserver lookup must not block
+	// every other local device change and announcement.
+	rooms, err := u.rsAPI.GetPartialStateRoomIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("get partial state room IDs: %w", err)
+	}
+	if len(rooms) == 0 {
+		return nil
 	}
 	u.pendingMu.Lock()
 	defer u.pendingMu.Unlock()
-	rooms, err := u.rsAPI.GetPartialStateRoomIDs(ctx)
-	if err != nil || len(rooms) == 0 {
-		return
-	}
 	u.pendingLocalGeneration++
 	generation := u.pendingLocalGeneration
 	for _, roomID := range rooms {
@@ -702,6 +707,7 @@ func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID st
 		}
 		u.pendingLocalLists[roomID][userID] = generation
 	}
+	return nil
 }
 
 // replayLocalDeviceLists announces the device lists of the local users among the

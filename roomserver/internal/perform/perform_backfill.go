@@ -356,6 +356,12 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 			res.ExcludedEvents = append(res.ExcludedEvents, eventID)
 		}
 	}
+	if len(unvalidated) > 0 {
+		res.RetryableEvents = make([]string, 0, len(unvalidated))
+		for eventID := range unvalidated {
+			res.RetryableEvents = append(res.RetryableEvents, eventID)
+		}
+	}
 	inResponse := make(map[string]struct{}, len(events))
 	for _, ev := range events {
 		inResponse[ev.EventID()] = struct{}{}

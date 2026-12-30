@@ -396,7 +396,10 @@ func (a *UserInternalAPI) announceSignedDevices(
 		return nil
 	}
 	if a.Updater != nil {
-		a.Updater.NoteLocalDeviceChange(ctx, userID)
+		if err := a.Updater.NoteLocalDeviceChange(ctx, userID); err != nil {
+			logrus.WithContext(ctx).WithError(err).WithField("user_id", userID).
+				Warn("Failed to note local device list change in partial-state rooms")
+		}
 	}
 	if err = a.KeyChangeProducer.ProduceKeyChanges(keys); err != nil { //nolint:contextcheck
 		return fmt.Errorf("a.KeyChangeProducer.ProduceKeyChanges: %w", err)

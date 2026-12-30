@@ -121,7 +121,7 @@ func TestBackfillEventsPurgesFilledBackwardExtremities(t *testing.T) {
 		// Backfilling the prev event makes the newer event's marker stale.
 		_, err = backfillEvents(ctx, &backfillOnlyAPI{events: []*rstypes.HeaderedEvent{older}},
 			db, "hs2", "hs2", room.ID,
-			map[string][]string{newer.EventID(): {older.EventID()}}, 10, nil)
+			map[string][]string{newer.EventID(): {older.EventID()}}, 10)
 		require.NoError(t, err)
 
 		snapshot, err = db.NewDatabaseSnapshot(ctx)
@@ -163,7 +163,7 @@ func TestBackfillEventsAddsHistoricalPrevState(t *testing.T) {
 			backfillOnlyAPI: backfillOnlyAPI{events: []*rstypes.HeaderedEvent{backfilled}},
 			previous:        previous,
 		}
-		_, err = backfillEvents(context.Background(), api, db, "hs2", "hs2", room.ID, nil, 10, nil)
+		_, err = backfillEvents(context.Background(), api, db, "hs2", "hs2", room.ID, nil, 10)
 		require.NoError(t, err)
 
 		stored, err := db.Events(context.Background(), []string{backfilled.EventID()})
@@ -380,7 +380,7 @@ func TestBackfilledEventsVisibleFromEarlierStreamToken(t *testing.T) {
 		// Backfill happens after the client obtained its sync token.
 		_, err = backfillEvents(ctx, &backfillOnlyAPI{events: []*rstypes.HeaderedEvent{older}},
 			db, "hs2", "hs2", room.ID,
-			map[string][]string{newer.EventID(): {older.EventID()}}, 10, nil)
+			map[string][]string{newer.EventID(): {older.EventID()}}, 10)
 		require.NoError(t, err)
 
 		// The same event can be written again by the normal sync API path, for
