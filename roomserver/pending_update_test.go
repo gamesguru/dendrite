@@ -70,7 +70,9 @@ func TestMediaReferencesWithIncompleteState(t *testing.T) {
 		ctx := t.Context()
 		rig := newRoomRig(t, dbType, nil)
 		alice, bob := test.NewUser(t), test.NewUser(t)
-		room := test.NewRoom(t, alice)
+		// Incomplete state cannot show that the room uses the default visibility,
+		// but an explicit setting would still be trusted.
+		room := test.NewRoom(t, alice, test.WithoutHistoryVisibility())
 		room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"url": "mxc://remote/before"})
 		join := room.CreateAndInsert(t, bob, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
 		room.CreateAndInsert(t, alice, "m.room.message", map[string]any{"url": "mxc://remote/after"})
