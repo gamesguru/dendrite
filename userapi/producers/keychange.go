@@ -9,6 +9,7 @@ package producers
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
@@ -36,6 +37,9 @@ func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
 	return p.ProduceSignedKeyChanges(context.Background(), keys)
 }
 
+// storeKeyChangeTimeout bounds storing one key change before it is published.
+const storeKeyChangeTimeout = 10 * time.Second
+
 // ProduceSignedKeyChanges publishes keys already prepared by WithDeviceSignatures.
 func (p *KeyChange) ProduceSignedKeyChanges(ctx context.Context, keys []api.DeviceMessage) error {
 	userToDeviceCount := make(map[string]int)
@@ -46,7 +50,11 @@ func (p *KeyChange) ProduceSignedKeyChanges(ctx context.Context, keys []api.Devi
 	streamIDs := make(map[string][]int64)
 	trace := logrus.IsLevelEnabled(logrus.TraceLevel)
 	for _, key := range keys {
-		id, err := p.DB.StoreKeyChange(ctx, key.UserID)
+		// Each committed key change must get its own bounded chance to publish,
+		// independent of a disconnected request and without a batch-wide deadline.
+		announceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeKeyChangeTimeout)
+		id, err := p.DB.StoreKeyChange(announceCtx, key.UserID)
+		cancel()
 		if err != nil {
 			return err
 		}

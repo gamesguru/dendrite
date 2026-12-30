@@ -38,7 +38,15 @@ type DownloadedState struct {
 func (r *Inputer) InstallDownloadedState(
 	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []DownloadedState,
 ) (err error) {
-	// Load the accepted outliers before taking the updater's connection.
+	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+	if err != nil {
+		return err
+	}
+	var succeeded bool
+	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+	// Read, merge and install the downloaded state under the same room
+	// updater ordering, so a newer committed value is never replaced and no
+	// second database connection is needed while the updater holds one.
 	// Keep the order of the queried extremities when combining their state.
 	byAnchor := make(map[string][]types.StateEntry, len(responses))
 	var downloaded []types.StateEntry
@@ -46,7 +54,7 @@ func (r *Inputer) InstallDownloadedState(
 		if len(response.EventIDs) == 0 {
 			continue
 		}
-		entries, loadErr := r.DB.StateEntriesForEventIDs(ctx, response.EventIDs, true)
+		entries, loadErr := updater.StateEntriesForEventIDs(ctx, response.EventIDs, true)
 		if loadErr != nil {
 			return fmt.Errorf("load downloaded state at %s: %w", response.Anchor, loadErr)
 		}
@@ -54,12 +62,6 @@ func (r *Inputer) InstallDownloadedState(
 		downloaded = append(downloaded, missingStateEntries(downloaded, entries)...)
 	}
 
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
-	if err != nil {
-		return err
-	}
-	var succeeded bool
-	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
 	latest := updater.LatestEvents()
 	if len(latest) == 0 {
 		return fmt.Errorf("room %s has no latest events", notification.RoomID())

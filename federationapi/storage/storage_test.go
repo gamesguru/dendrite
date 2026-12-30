@@ -95,6 +95,14 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []types.JoinedHost{join}, hosts)
 
+		// A state rewrite can keep an event removed too, but an event which was
+		// not removed is still added.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join, newJoin}, nil, []string{join.MemberEventID, newJoin.MemberEventID}, true)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+
 		// A purge clears removed markers too.
 		require.NoError(t, db.PurgeRoom(ctx, roomID))
 		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, []string{newJoin.MemberEventID}, false)

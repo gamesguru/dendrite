@@ -20,6 +20,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"codefloe.com/pat-s/zendrite/federationapi"
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
@@ -332,5 +333,39 @@ func TestPerformAdminDownloadStateKeepsConcurrentChanges(t *testing.T) {
 		after := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "after"})
 		rig.send(after)
 		require.Equal(t, topic.EventID(), rig.current(room.ID, spec.MRoomTopic, ""))
+	})
+}
+
+// A copy of an event with a bad signature is skipped, but must not hide a good
+// copy of the same event later in the answer.
+func TestPerformAdminDownloadStateSkipsOnlyBadCopies(t *testing.T) {
+	alice := test.NewUser(t, test.WithSigningServer(remoteServer, "ed25519:remote", test.PrivateKeyA))
+	room := test.NewRoom(t, alice, test.RoomPreset(test.PresetPublicChat))
+	latest := room.Events()[len(room.Events())-1]
+	state := func(evType string, content map[string]any) *types.HeaderedEvent {
+		return room.CreateEvent(t, alice, evType, content, test.WithStateKey(""), test.WithPrevEvents(latest.EventID()))
+	}
+	topic := state(spec.MRoomTopic, map[string]any{"topic": "missing"})
+	name := state(spec.MRoomName, map[string]any{"name": "badly signed"})
+	badCopy := func(ev *types.HeaderedEvent) []byte {
+		// The event ID does not depend on the signatures.
+		bad, err := sjson.SetBytes(ev.JSON(), "signatures", map[string]any{
+			string(remoteServer): map[string]string{"ed25519:remote": spec.Base64Bytes(make([]byte, ed25519.SignatureSize)).Encode()},
+		})
+		require.NoError(t, err)
+		return bad
+	}
+
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		remote := &remoteStateFedAPI{knownEvent: latest.EventID()}
+		for _, ev := range room.CurrentState() {
+			remote.state.StateEvents = append(remote.state.StateEvents, ev.JSON())
+		}
+		remote.state.StateEvents = append(remote.state.StateEvents, badCopy(topic), topic.JSON(), badCopy(name))
+		rig := newRoomRig(t, dbType, remote)
+		rig.send(room.Events()...)
+		require.NoError(t, rig.rsAPI.PerformAdminDownloadState(t.Context(), room.ID, downloadAdmin, remoteServer))
+		require.Equal(t, topic.EventID(), rig.current(room.ID, spec.MRoomTopic, ""))
+		require.Empty(t, rig.current(room.ID, spec.MRoomName, ""), "an event without a good copy must be skipped")
 	})
 }

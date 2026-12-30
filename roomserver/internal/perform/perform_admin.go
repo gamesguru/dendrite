@@ -333,6 +333,8 @@ func (r *Admin) PerformAdminDownloadState(
 	}
 	if senderID != nil {
 		sender = string(*senderID)
+	} else if roomInfo.RoomVersion == gomatrixserverlib.RoomVersionPseudoIDs {
+		return fmt.Errorf("administrator %s has no sender ID in pseudo-ID room %s", *fullUserID, *validRoomID)
 	}
 	proto := &gomatrixserverlib.ProtoEvent{
 		Type:     stateDownloadEventType,
@@ -344,11 +346,11 @@ func (r *Admin) PerformAdminDownloadState(
 	if err != nil {
 		return fmt.Errorf("gomatrixserverlib.StateNeededForProtoEvent: %w", err)
 	}
-	identity, err := r.Cfg.Matrix.SigningIdentityFor(fullUserID.Domain())
+	identity, err := r.RSAPI.SigningIdentityFor(ctx, *validRoomID, *fullUserID)
 	if err != nil {
 		return err
 	}
-	event, err := eventutil.BuildEvent(ctx, proto, identity, time.Now(), &eventsNeeded, roomState)
+	event, err := eventutil.BuildEvent(ctx, proto, &identity, time.Now(), &eventsNeeded, roomState)
 	if err != nil {
 		return fmt.Errorf("eventutil.BuildEvent: %w", err)
 	}
@@ -433,7 +435,6 @@ func (r *Admin) fetchRemoteState(
 			if _, ok := seen[event.EventID()]; ok {
 				continue
 			}
-			seen[event.EventID()] = struct{}{}
 			if verifyErr := gomatrixserverlib.VerifyEventSignatures(ctx, event, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
 				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
 			}); verifyErr != nil {
@@ -444,6 +445,7 @@ func (r *Admin) fetchRemoteState(
 				}).Warn("downloadState: skipping event that failed signature verification")
 				continue
 			}
+			seen[event.EventID()] = struct{}{}
 			valid = append(valid, &types.HeaderedEvent{PDU: event})
 		}
 		return valid

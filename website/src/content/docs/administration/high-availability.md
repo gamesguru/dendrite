@@ -306,9 +306,42 @@ candidates must also support that level.
 Level 39 records pending server-ACL reconciliation for repairs in its own table,
 so ACL reconciliation retries independently of repair-notice delivery. It is
 additive and rolls back to level 38.
-Level 40 removes these state repairs and no longer reads either table. A notice
-that a level-38 or level-39 build had not delivered yet is never delivered; run
-the `downloadState` admin endpoint for its room again after the upgrade.
+Level 40 accepts rolling upgrades from level 1 onward and raises the rollback
+floor to 40. The branch builds that used the repair outbox require an
+[offline upgrade](#offline-upgrades). The presence of `roomserver_repair_output`
+identifies those builds even after a rollback. An empty table can still mean
+that JetStream holds unread `repaired_state` messages. Upstream's level 38
+introduced an index and can roll forward without this procedure.
+
+Before switching from a build with the repair outbox:
+
+1. Pause incoming traffic and repair jobs. Keep the old owner and its consumers
+   running. Record the affected rooms and save the corresponding `output_json`
+   payloads for invite reconciliation.
+
+   ```sql
+   SELECT room_id FROM roomserver_repair_output ORDER BY room_id;
+   ```
+
+2. Let the old owner retry delivery. If delivery stalls, restore broker
+   connectivity and restart the old build to resume retries. Wait for the
+   query to return zero rows and for the sync consumer of `OutputRoomEvent`
+   to report zero pending and zero unacknowledged messages. Check the pending
+   `roomserver_repair_acl` table on level 39 as well. Keep the old consumer running until it has
+   applied the repairs, including the embedded invite transitions.
+3. Stop all old writers and repeat the query and consumer checks. Include any
+   rooms added during handover. If more work appeared, restart the old build
+   and repeat the drain before resetting compatibility. Keep the saved notices
+   until recovery is complete.
+4. Compare the saved `repaired_state.retire_invite_events` and
+   `repaired_state.new_invite_events` with the affected users' sync invite
+   lists and current membership. Check each retired invite by event ID so a
+   later invitation for the same user stays active. If a transition is missing,
+   restore the matching pre-handover database and JetStream backups and repeat
+   the drain with the old build before reopening traffic.
+5. After the offline upgrade, rerun `downloadState` for each recorded room.
+   This repairs room state but cannot replay lost invite retirements. Verify
+   the invite lists again before resuming traffic.
 
 Builds of the same level are always interchangeable, so patch releases and rebuilds roll without restrictions.
 A new level lists how far back it can upgrade from; unless its `upgrade_from` says so, only adjacent levels are supported, and skipping a level needs an intermediate rollout or an offline upgrade.

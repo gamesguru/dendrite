@@ -279,6 +279,22 @@ func TestResyncRepairsAllLatestEvents(t *testing.T) {
 		require.NoError(t, api.SendEvents(ctx, rig.rsAPI, api.KindOutlier, cloneEvents([]*types.HeaderedEvent{bobJoin}), "test", "test", "test", nil, false))
 		require.NoError(t, rig.rsAPI.UpdateCurrentStateAfterResync(ctx, room.ID, stateIDs, nil, []string{one.EventID(), two.EventID()}))
 		require.Equal(t, bobJoin.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
+		for _, extremity := range []string{one.EventID(), two.EventID()} {
+			var before api.QueryStateAfterEventsResponse
+			require.NoError(t, rig.rsAPI.QueryStateAfterEvents(ctx, &api.QueryStateAfterEventsRequest{
+				RoomID: room.ID, PrevEventIDs: []string{extremity},
+			}, &before))
+			require.True(t, before.PrevEventsExist)
+			var bobEventID string
+			for _, stateEvent := range before.StateEvents {
+				if stateEvent.Type() == spec.MRoomMember && stateEvent.StateKeyEquals(bob.ID) {
+					bobEventID = stateEvent.EventID()
+					break
+				}
+			}
+			require.Equal(t, bobJoin.EventID(), bobEventID,
+				"extremity %s must have Bob in its before-state", extremity)
+		}
 
 		rig.send(daveJoin)
 		require.Equal(t, daveJoin.EventID(), rig.current(room.ID, spec.MRoomMember, dave.ID))

@@ -52,33 +52,34 @@ func TestContractNextKeepsTheFloor(t *testing.T) {
 	require.Error(t, Contract{Protocol: 1, Level: 2, UpgradeFrom: 2, RollbackTo: 2}.Admit("deployment", rolledBack))
 }
 
-func TestMembershipHistoryContractUpgradeAndRollbackPaths(t *testing.T) {
+func TestRepairOutboxUpgradeAndRollbackPaths(t *testing.T) {
 	current := Release()
 	require.Equal(t, 1, current.UpgradeFrom)
-	// The rollback floor is the oldest level that keeps stable MSC4140
-	// delayed events owner-managed.
-	require.Equal(t, rollbackToLevel, current.RollbackTo)
+	require.Equal(t, 40, current.RollbackTo)
+	for _, level := range []int{18, 33, 38, 39} {
+		prior := Recorded{Fingerprint: "deployment", Protocol: 1, Level: level, Floor: level}
+		require.NoError(t, current.Admit("deployment", prior))
+		prior.legacyRepairOutbox = true
+		require.ErrorIs(t, current.Admit("deployment", prior), ErrIncompatibleBuild)
+	}
 
-	// A direct upgrade from a build without membership history is admitted:
-	// level 21 reconstructs all retained transitions from output events.
-	preHistory := Recorded{Fingerprint: "deployment", Protocol: 1, Level: 18, Floor: 16}
-	require.NoError(t, current.Admit("deployment", preHistory))
+	// A rollback from 39 to 38 leaves the repair tables and queued output.
+	old := Contract{Protocol: 1, Level: 38, UpgradeFrom: 1, RollbackTo: 38}
+	rolledBack := old.Next("deployment", "v38", Recorded{Level: 39, Floor: 38})
+	rolledBack.legacyRepairOutbox = true
+	require.ErrorIs(t, current.Admit("deployment", rolledBack), ErrIncompatibleBuild)
 
-	// Once this build has run, a build without membership history may not take
-	// over, since it would overwrite transitions nothing can recover.
-	afterCurrent := current.Next("deployment", "v23", preHistory)
-	require.Equal(t, rollbackToLevel, afterCurrent.Floor)
-	level18 := Contract{Protocol: 1, Level: 18, UpgradeFrom: 1, RollbackTo: 16}
-	require.ErrorIs(t, level18.Admit("deployment", afterCurrent), ErrIncompatibleBuild)
+	// An earlier level-40 build could also have left unread output.
+	rolledBack.Level = 40
+	require.ErrorIs(t, current.Admit("deployment", rolledBack), ErrIncompatibleBuild)
 
-	// Level 19 retains membership history but predates topology lifting, so it
-	// cannot take over. The current release can take over and upgrade again.
-	level19 := Contract{Protocol: 1, Level: membershipHistoryLevel, UpgradeFrom: 1, RollbackTo: 16}
-	require.ErrorIs(t, level19.Admit("deployment", afterCurrent), ErrIncompatibleBuild)
-	require.NoError(t, current.Admit("deployment", afterCurrent))
-	afterRollback := current.Next("deployment", "v23", afterCurrent)
-	require.Equal(t, rollbackToLevel, afterRollback.Floor)
-	require.NoError(t, current.Admit("deployment", afterRollback))
+	// After offline reconciliation, the table may remain but the floor prevents
+	// any old writer from adding to it again.
+	active := current.Next("deployment", "v40", Recorded{})
+	active.legacyRepairOutbox = true
+	require.Equal(t, 40, active.Floor)
+	require.ErrorIs(t, old.Admit("deployment", active), ErrIncompatibleBuild)
+	require.NoError(t, current.Admit("deployment", active))
 }
 
 func TestContractValidate(t *testing.T) {

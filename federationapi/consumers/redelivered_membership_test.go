@@ -58,6 +58,9 @@ func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.Jo
 		}
 		clear(s.hosts)
 		for _, host := range add {
+			if s.removed[host.MemberEventID] && slices.Contains(keepRemoved, host.MemberEventID) {
+				continue
+			}
 			delete(s.removed, host.MemberEventID)
 			s.hosts[host.MemberEventID] = host.ServerName
 		}
@@ -77,6 +80,14 @@ func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.Jo
 		}
 	}
 	return old, nil
+}
+
+func (s *joinedHostStore) GetJoinedHosts(_ context.Context, _ string) ([]types.JoinedHost, error) {
+	var hosts []types.JoinedHost
+	for id, name := range s.hosts {
+		hosts = append(hosts, types.JoinedHost{MemberEventID: id, ServerName: name})
+	}
+	return hosts, nil
 }
 
 func (s *joinedHostStore) names() (names []string) {
@@ -116,6 +127,9 @@ func (f *currentStateRoomserverAPI) QueryLatestEventsAndState(_ context.Context,
 	if !req.AfterPendingUpdate {
 		return errors.New("the state can predate output which was already received")
 	}
+	if len(req.StateToFetch) == 0 && len(f.current) == 0 {
+		return errors.New("unexpected full-state lookup without current room state")
+	}
 	res.RoomExists = len(f.current) > 0
 	for _, ev := range f.current {
 		if len(req.StateToFetch) == 0 || slices.Contains(req.StateToFetch, gomatrixserverlib.StateKeyTuple{EventType: ev.Type(), StateKey: *ev.StateKey()}) {
@@ -126,7 +140,13 @@ func (f *currentStateRoomserverAPI) QueryLatestEventsAndState(_ context.Context,
 }
 
 func (f *currentStateRoomserverAPI) QueryRoomInfo(context.Context, spec.RoomID) (*rstypes.RoomInfo, error) {
-	return nil, nil
+	// A non-nil result keeps an unexpected processMessage failure from being
+	// mistaken for a purged-room fallback and silently acknowledged.
+	return &rstypes.RoomInfo{RoomVersion: gomatrixserverlib.RoomVersionV10}, nil
+}
+
+func (f *currentStateRoomserverAPI) IsRoomPartialState(context.Context, rstypes.RoomNID) (bool, error) {
+	return false, nil
 }
 
 // deliverOutput hands output to the consumer as its delivery-th delivery.
@@ -175,13 +195,21 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 		ServerName: "test", KeyID: "ed25519:test", PrivateKey: test.PrivateKeyA,
 	}})
 	db := &joinedHostStore{Database: queueDB}
+	var creatorJoinID string
+	for _, ev := range stateAtLeave {
+		if ev.Type() == spec.MRoomMember && ev.StateKeyEquals(user.ID) {
+			creatorJoinID = ev.EventID()
+			break
+		}
+	}
+	require.NotEmpty(t, creatorJoinID)
 	rsAPI := &currentStateRoomserverAPI{storedEventsRoomserverAPI: storedEventsRoomserverAPI{events: room.Events()}}
 	consumer := &OutputRoomEventConsumer{
 		ctx: t.Context(), rsAPI: rsAPI, db: db, queues: queues, sticky: newStickyTracker(),
 		cfg: &config.FederationAPI{Matrix: &config.Global{ServerName: "test"}},
 	}
 	reset := func() {
-		db.hosts = map[string]spec.ServerName{"$creator": "test", otherJoin.EventID(): "other.example"}
+		db.hosts = map[string]spec.ServerName{creatorJoinID: "test", otherJoin.EventID(): "other.example"}
 		db.removed = nil
 	}
 
@@ -253,6 +281,9 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	// Non-membership state removals do not need redelivery tombstones.
 	topic := room.CreateAndInsert(t, user, spec.MRoomTopic, map[string]any{"topic": "first"}, test.WithStateKey(""))
 	topicUpdate := room.CreateAndInsert(t, user, spec.MRoomTopic, map[string]any{"topic": "second"}, test.WithStateKey(""))
+	// The roomserver mock was initialized before these events existed. Make
+	// both copies visible so removal lookup exercises the actual tombstone path.
+	rsAPI.events = room.Events()
 	reset()
 	require.True(t, deliverOutput(t, consumer, 1, output(topicUpdate, topic.EventID())))
 	require.NotContains(t, db.removed, topic.EventID())

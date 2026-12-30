@@ -683,7 +683,7 @@ func (v *StateResolution) loadStateAfterEventsForNumericTuples(
 		if err != nil {
 			return nil, err
 		}
-		if prevState.IsStateEvent() {
+		if prevState.IsStateEvent() && !prevState.IsRejected {
 			// The result is current the state before the requested event.
 			// We want the state after the requested event.
 			// If the requested event was a state event then we need to

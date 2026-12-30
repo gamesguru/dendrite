@@ -86,6 +86,16 @@ func (d *Database) UpdateRoom(
 				}
 			}
 			for _, add := range addHosts {
+				if slices.Contains(keepRemoved, add.MemberEventID) {
+					removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
+					if err != nil {
+						return err
+					}
+					if removed {
+						// A later applied removal supersedes a redelivered rewrite.
+						continue
+					}
+				}
 				// A rewrite may bring back a state event which was
 				// removed earlier; it is active again in this state.
 				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {

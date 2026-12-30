@@ -285,15 +285,6 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		}
 		addsStateEvents = append(addsStateEvents, eventsRes.Events...)
 	}
-	// A redelivered state rewrite may have been overtaken by other events, so
-	// use the room's current state for its complete replacement.
-	if redelivered && rewritesState {
-		var err error
-		if addsStateEvents, err = s.currentMemberships(ore.Event.RoomID().String(), nil, true); err != nil {
-			return err
-		}
-	}
-
 	evs := make([]gomatrixserverlib.PDU, len(addsStateEvents))
 	for i := range evs {
 		evs[i] = addsStateEvents[i].PDU
@@ -339,6 +330,13 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		if overtakable && !current[host.MemberEventID] {
 			keepRemovedIDs = append(keepRemovedIDs, host.MemberEventID)
 		}
+	}
+	if redelivered && rewritesState {
+		var laterHosts []types.JoinedHost
+		if laterHosts, keepRemovedIDs, err = s.overtakenRewrite(ore.Event.RoomID().String(), addsJoinedHosts); err != nil {
+			return err
+		}
+		addsJoinedHosts = append(addsJoinedHosts, laterHosts...)
 	}
 	// Update our copy of the current state.
 	// We keep a copy of the current state because the state at each event is
@@ -480,6 +478,46 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	return s.queues.SendEvent(
 		ore.Event, spec.ServerName(ore.SendAsServer), joinedHostsAtEvent,
 	)
+}
+
+// overtakenRewrite works out how to apply a redelivered rewrite of a room's
+// state, which adds the hosts in rewritten, without undoing the later events
+// that were already processed. It returns the hosts which those events added,
+// and the joins of rewritten which must stay removed if one of them removed it.
+//
+// The room's current state alone can't replace the hosts. It includes events
+// whose output is still to come, and until then a server which has left since
+// must get the events sent before it left, and one which has joined since must
+// not. A join which was both added and removed since, with only the removal
+// still to come, looks the same as one from before the rewrite and is dropped.
+func (s *OutputRoomEventConsumer) overtakenRewrite(
+	roomID string, rewritten []types.JoinedHost,
+) (laterHosts []types.JoinedHost, keepRemoved []string, err error) {
+	currentEvents, err := s.currentMemberships(roomID, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	current := make(map[string]bool, len(currentEvents))
+	for _, ev := range currentEvents {
+		current[ev.EventID()] = true
+	}
+	inRewrite := make(map[string]bool, len(rewritten))
+	for _, host := range rewritten {
+		inRewrite[host.MemberEventID] = true
+		if !current[host.MemberEventID] {
+			keepRemoved = append(keepRemoved, host.MemberEventID)
+		}
+	}
+	hosts, err := s.db.GetJoinedHosts(s.ctx, roomID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("s.db.GetJoinedHosts: %w", err)
+	}
+	for _, host := range hosts {
+		if current[host.MemberEventID] && !inRewrite[host.MemberEventID] {
+			laterHosts = append(laterHosts, host)
+		}
+	}
+	return laterHosts, keepRemoved, nil
 }
 
 // currentMemberships returns the current membership events of the users whose

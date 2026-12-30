@@ -116,12 +116,13 @@ var release = Contract{
 // builds ignore the table, so it rolls back to level 38. Level 40 removes the
 // state repairs which levels 38 and 39 stored output for. It neither creates nor
 // reads their two tables, nor the level 37 index, and leaves existing ones in
-// place.
+// place. Deployments with the legacy repair outbox need an offline handover
+// because JetStream may still hold repaired_state messages. The floor also
+// prevents older writers from resuming delivery out of order.
 const (
-	releaseLevel           = 40
-	rollbackToLevel        = 38
-	membershipHistoryLevel = 19
-	topologyLiftLevel      = 22
+	repairOutboxRemovalLevel = 40
+	releaseLevel             = repairOutboxRemovalLevel
+	rollbackToLevel          = repairOutboxRemovalLevel
 )
 
 // contractOverride replaces the release contract in qualification builds,
@@ -194,6 +195,8 @@ var ErrIncompatibleBuild = errors.New("HA upgrade contract does not admit this b
 // Recorded is the deployment's compatibility record, written by every
 // activation before it runs a migration.
 type Recorded struct {
+	// The table can outlive its last row and a rollback to an earlier writer.
+	legacyRepairOutbox bool
 	// Fingerprint is the deployment identity. An empty fingerprint means no
 	// activation has written a record yet.
 	Fingerprint string
@@ -233,6 +236,9 @@ func (c Contract) Admit(fingerprint string, recorded Recorded) error {
 	}
 	if c.Level < recorded.Floor {
 		return fmt.Errorf("%w: this build is at level %d, and the deployment's storage no longer supports levels below %d", ErrIncompatibleBuild, c.Level, recorded.Floor)
+	}
+	if c.Level >= repairOutboxRemovalLevel && recorded.legacyRepairOutbox && recorded.Floor < repairOutboxRemovalLevel {
+		return fmt.Errorf("%w: legacy room repair outbox found, drain repair output and reconcile invites before upgrading", ErrIncompatibleBuild)
 	}
 	if c.Level > recorded.Level && c.UpgradeFrom > recorded.Level {
 		return fmt.Errorf("%w: this build upgrades only from level %d or later, and the deployment is at level %d", ErrIncompatibleBuild, c.UpgradeFrom, recorded.Level)
