@@ -1492,6 +1492,40 @@ func (d *KeyDatabase) DeviceKeysForUser(ctx context.Context, userID string, devi
 	return d.DeviceKeysTable.SelectBatchDeviceKeys(ctx, userID, deviceIDs, includeEmpty)
 }
 
+// RefreshLocalDeviceKeys gives the existing keys of the given devices new stream
+// IDs without changing the keys or bringing deleted ones back.
+func (d *KeyDatabase) RefreshLocalDeviceKeys(ctx context.Context, userID string, deviceIDs []string) (keys []api.DeviceMessage, err error) {
+	if len(deviceIDs) == 0 {
+		return nil, nil // asking for no device IDs would select all devices
+	}
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		var err error
+		keys, err = d.DeviceKeysTable.SelectDeviceKeysForUpdate(ctx, txn, userID, deviceIDs)
+		if err != nil {
+			return fmt.Errorf("d.DeviceKeysTable.SelectDeviceKeysForUpdate: %w", err)
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		streamID, err := d.DeviceKeysTable.SelectMaxStreamIDForUser(ctx, txn, userID)
+		if err != nil {
+			return fmt.Errorf("d.DeviceKeysTable.SelectMaxStreamIDForUser: %w", err)
+		}
+		for i := range keys {
+			streamID++
+			if err = d.DeviceKeysTable.UpdateDeviceKeyStreamID(ctx, txn, userID, keys[i].DeviceID, streamID); err != nil {
+				return fmt.Errorf("d.DeviceKeysTable.UpdateDeviceKeyStreamID: %w", err)
+			}
+			keys[i].StreamID = streamID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 func (d *KeyDatabase) ClaimKeys(ctx context.Context, userToDeviceToAlgorithm map[string]map[string]string) ([]api.OneTimeKeys, error) {
 	var result []api.OneTimeKeys
 	err := d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {

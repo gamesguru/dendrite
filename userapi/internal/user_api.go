@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -65,6 +66,9 @@ type UserInternalAPI struct {
 	Updater     *DeviceListUpdater
 
 	keyQueryBackoff remoteKeyBackoff
+
+	// localDeviceKeys has a lock for each local user, see lockLocalDeviceKeys.
+	localDeviceKeys sync.Map
 
 	RegisteredUsersGauge prometheus.Gauge
 }

@@ -6,13 +6,16 @@
 package userapi_test
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/fclient"
@@ -23,6 +26,8 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/routing"
 	"codefloe.com/pat-s/zendrite/test"
 	"codefloe.com/pat-s/zendrite/userapi/api"
+	"codefloe.com/pat-s/zendrite/userapi/internal"
+	"codefloe.com/pat-s/zendrite/userapi/storage"
 )
 
 // keyChangeRecorder keeps the messages published to the key change topic, which
@@ -290,4 +295,74 @@ func TestFederationDeviceListsIncludeSignatures(t *testing.T) {
 		require.Len(t, devices.Devices, 1)
 		require.Contains(t, devices.Devices[0].Keys.Signatures[s.userID], s.selfKeyID)
 	})
+}
+
+// interruptedKeyDB runs a function once, just before device keys are written.
+type interruptedKeyDB struct {
+	storage.KeyDatabase
+	interrupted atomic.Bool
+	interrupt   func()
+}
+
+func (d *interruptedKeyDB) interruptOnce() {
+	if d.interrupted.CompareAndSwap(false, true) {
+		d.interrupt()
+	}
+}
+
+func (d *interruptedKeyDB) StoreLocalDeviceKeys(ctx context.Context, keys []api.DeviceMessage) error {
+	d.interruptOnce()
+	return d.KeyDatabase.StoreLocalDeviceKeys(ctx, keys)
+}
+
+func (d *interruptedKeyDB) RefreshLocalDeviceKeys(ctx context.Context, userID string, deviceIDs []string) ([]api.DeviceMessage, error) {
+	d.interruptOnce()
+	return d.KeyDatabase.RefreshLocalDeviceKeys(ctx, userID, deviceIDs)
+}
+
+// Signing and renaming write the keys of existing devices again. A device deleted
+// meanwhile must stay deleted, here and on other servers.
+func TestDeviceDeletedDuringUpdateStaysDeleted(t *testing.T) {
+	for name, update := range map[string]func(t *testing.T, s *deviceSigner){
+		"signing": func(_ *testing.T, s *deviceSigner) { s.signDevice("FIRST") },
+		"renaming": func(t *testing.T, s *deviceSigner) {
+			name := "renamed"
+			require.NoError(t, s.userAPI.PerformDeviceUpdate(t.Context(), &api.PerformDeviceUpdateRequest{
+				RequestingUserID: s.userID, DeviceID: "FIRST", DisplayName: &name,
+			}, &api.PerformDeviceUpdateResponse{}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
+				changes.takeDeviceUpdates()
+				userAPI, ok := s.userAPI.(*internal.UserInternalAPI)
+				require.True(t, ok)
+				deleted := make(chan error, 1)
+				userAPI.KeyDatabase = &interruptedKeyDB{KeyDatabase: userAPI.KeyDatabase, interrupt: func() {
+					finished := make(chan struct{})
+					go func() {
+						defer close(finished)
+						deleted <- userAPI.PerformDeviceDeletion(context.WithoutCancel(t.Context()), &api.PerformDeviceDeletionRequest{
+							UserID: s.userID, DeviceIDs: []string{"FIRST"},
+						}, &api.PerformDeviceDeletionResponse{})
+					}()
+					// The deletion may have to wait for the update to finish.
+					select {
+					case <-finished:
+					case <-time.After(500 * time.Millisecond):
+					}
+				}}
+
+				update(t, s)
+				require.NoError(t, <-deleted)
+
+				var messages api.QueryDeviceMessagesResponse
+				require.NoError(t, userAPI.QueryDeviceMessages(t.Context(), &api.QueryDeviceMessagesRequest{UserID: s.userID}, &messages))
+				require.Empty(t, messages.Devices, "the deleted device must not come back")
+				updates := changes.takeDeviceUpdates()
+				require.NotEmpty(t, updates)
+				require.Empty(t, updates[len(updates)-1].KeyJSON, "other servers must hear of the deletion last")
+			})
+		})
+	}
 }

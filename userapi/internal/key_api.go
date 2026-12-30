@@ -169,6 +169,7 @@ func (a *UserInternalAPI) claimRemoteKeys(
 }
 
 func (a *UserInternalAPI) PerformDeleteKeys(ctx context.Context, req *api.PerformDeleteKeysRequest, res *api.PerformDeleteKeysResponse) error {
+	defer a.lockLocalDeviceKeys(req.UserID)()
 	if err := a.KeyDatabase.DeleteDeviceKeys(ctx, req.UserID, req.KeyIDs); err != nil {
 		res.Error = &api.KeyError{
 			Err: fmt.Sprintf("Failed to delete device keys: %s", err),
@@ -832,7 +833,23 @@ func (a *UserInternalAPI) populateResponseWithDeviceKeysFromDatabase(
 	return nil
 }
 
+// lockLocalDeviceKeys locks the device keys of a local user until the returned
+// function is called. Hold it from reading keys to announcing them if they are stored
+// again in between: otherwise a device which is deleted meanwhile comes back, and other
+// servers can be told of the changes in the wrong order.
+func (a *UserInternalAPI) lockLocalDeviceKeys(userID string) (unlock func()) {
+	value, _ := a.localDeviceKeys.LoadOrStore(userID, &sync.Mutex{})
+	mu, ok := value.(*sync.Mutex)
+	if !ok {
+		panic(fmt.Sprintf("unexpected type %T", value))
+	}
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.PerformUploadKeysRequest, res *api.PerformUploadKeysResponse) {
+	defer a.lockLocalDeviceKeys(req.UserID)()
+
 	// get a list of devices from the user API that actually exist, as
 	// we won't store keys for devices that don't exist
 	uapidevices := &api.QueryDevicesResponse{}

@@ -384,17 +384,16 @@ func (a *UserInternalAPI) announceSignedDevices(
 	if len(deviceIDs) == 0 {
 		return nil // asking for no device IDs would return all devices
 	}
-	keys, err := a.KeyDatabase.DeviceKeysForUser(ctx, userID, deviceIDs, false)
+	defer a.lockLocalDeviceKeys(userID)()
+	// Give the existing keys new stream IDs, which is how other servers tell whether
+	// they have missed an update. The keys are read and updated atomically so that a
+	// device deleted or changed concurrently is not overwritten by an older snapshot.
+	keys, err := a.KeyDatabase.RefreshLocalDeviceKeys(ctx, userID, deviceIDs)
 	if err != nil {
-		return fmt.Errorf("a.KeyDatabase.DeviceKeysForUser: %w", err)
+		return fmt.Errorf("a.KeyDatabase.RefreshLocalDeviceKeys: %w", err)
 	}
 	if len(keys) == 0 {
 		return nil
-	}
-	// Store the unchanged keys again to give them new stream IDs, which is how other
-	// servers tell whether they have missed an update.
-	if err = a.KeyDatabase.StoreLocalDeviceKeys(ctx, keys); err != nil {
-		return fmt.Errorf("a.KeyDatabase.StoreLocalDeviceKeys: %w", err)
 	}
 	if a.Updater != nil {
 		a.Updater.NoteLocalDeviceChange(ctx, userID)

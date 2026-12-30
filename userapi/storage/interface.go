@@ -286,6 +286,12 @@ type KeyDatabase interface {
 	// Returns an error if there was a problem storing the keys.
 	StoreLocalDeviceKeys(ctx context.Context, keys []api.DeviceMessage) error
 
+	// RefreshLocalDeviceKeys gives the existing device keys for the given device IDs new
+	// stream IDs without changing their keys, and returns them. Deleted or unknown devices
+	// are skipped. The keys are read and updated in one transaction, so a concurrent
+	// deletion or key replacement is not overwritten by an older snapshot.
+	RefreshLocalDeviceKeys(ctx context.Context, userID string, deviceIDs []string) ([]api.DeviceMessage, error)
+
 	// StoreRemoteDeviceKeys persists the given keys. Keys with the same user ID and device ID will be replaced. An empty KeyJSON removes the key
 	// for this (user, device). Does not modify the stream ID for keys. User IDs in `clearUserIDs` will have all their device keys deleted prior
 	// to insertion - use this when you have a complete snapshot of a user's keys in order to track device deletions correctly.
