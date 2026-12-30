@@ -326,5 +326,11 @@ func TestPerformAdminDownloadStateKeepsConcurrentChanges(t *testing.T) {
 		require.Equal(t, topic.EventID(), rig.current(room.ID, spec.MRoomTopic, ""))
 		require.Equal(t, join.EventID(), rig.current(room.ID, spec.MRoomMember, bob.ID))
 		require.Equal(t, newName.EventID(), rig.current(room.ID, spec.MRoomName, ""))
+
+		// The downloaded state must survive later state resolution, not just
+		// be patched into the current snapshot once.
+		after := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "after"})
+		rig.send(after)
+		require.Equal(t, topic.EventID(), rig.current(room.ID, spec.MRoomTopic, ""))
 	})
 }

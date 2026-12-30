@@ -70,11 +70,50 @@ func (r *Inputer) InstallDownloadedState(
 		return err
 	}
 	missing := missingStateEntries(current, downloaded)
-	// Only the response for this exact extremity can fill its before-state.
-	// This lets subsequent messages inherit the state without grafting a
-	// sibling's state onto the branch.
+	// Repair the before-state of the current extremities. Events may have been
+	// added while the state was fetched, so an extremity no longer needs to be
+	// the exact anchor we asked about: it can descend from one. Keep each
+	// branch tied to its own response so sibling state is not grafted onto it.
+	anchorDepth := make(map[string]int64, len(byAnchor))
+	if len(byAnchor) > 0 {
+		anchorIDs := make([]string, 0, len(byAnchor))
+		for anchor := range byAnchor {
+			anchorIDs = append(anchorIDs, anchor)
+		}
+		anchorEvents, loadErr := updater.EventsFromIDs(ctx, roomInfo, anchorIDs)
+		if loadErr != nil {
+			return fmt.Errorf("load downloaded state anchors: %w", loadErr)
+		}
+		for _, event := range anchorEvents {
+			if _, ok := byAnchor[event.EventID()]; ok {
+				anchorDepth[event.EventID()] = event.Depth()
+			}
+		}
+	}
+	var minAnchorDepth int64
+	haveAnchorDepth := false
+	for _, depth := range anchorDepth {
+		if !haveAnchorDepth || depth < minAnchorDepth {
+			minAnchorDepth, haveAnchorDepth = depth, true
+		}
+	}
 	for _, extremity := range latest {
-		entries := byAnchor[extremity.EventID]
+		if !haveAnchorDepth {
+			break
+		}
+		reachable, walkErr := downloadedStateAnchors(
+			ctx, updater, roomInfo, extremity.EventID, anchorDepth, minAnchorDepth,
+		)
+		if walkErr != nil {
+			return walkErr
+		}
+		var entries []types.StateEntry
+		for _, response := range responses {
+			if _, ok := reachable[response.Anchor]; !ok {
+				continue
+			}
+			entries = append(entries, missingStateEntries(entries, byAnchor[response.Anchor])...)
+		}
 		if len(entries) == 0 {
 			continue
 		}
@@ -122,6 +161,50 @@ func (r *Inputer) InstallDownloadedState(
 	}
 	succeeded = true
 	return nil
+}
+
+// downloadedStateAnchors returns the downloaded state anchors among the
+// ancestors of eventID. It stops at anchors and below the shallowest anchor,
+// since no event there can descend from one.
+func downloadedStateAnchors(
+	ctx context.Context,
+	updater *shared.RoomUpdater,
+	roomInfo *types.RoomInfo,
+	eventID string,
+	anchors map[string]int64,
+	minAnchorDepth int64,
+) (map[string]struct{}, error) {
+	seen := map[string]struct{}{eventID: {}}
+	queue := []string{eventID}
+	found := make(map[string]struct{})
+	for len(queue) > 0 {
+		events, err := updater.EventsFromIDs(ctx, roomInfo, queue)
+		if err != nil {
+			return nil, fmt.Errorf("updater.EventsFromIDs: %w", err)
+		}
+		queue = nil
+		for _, event := range events {
+			if _, ok := anchors[event.EventID()]; ok {
+				found[event.EventID()] = struct{}{}
+				continue
+			}
+			if event.Depth() <= minAnchorDepth {
+				continue
+			}
+			for _, prevID := range event.PrevEventIDs() {
+				if _, ok := anchors[prevID]; ok {
+					found[prevID] = struct{}{}
+					continue
+				}
+				if _, ok := seen[prevID]; ok {
+					continue
+				}
+				seen[prevID] = struct{}{}
+				queue = append(queue, prevID)
+			}
+		}
+	}
+	return found, nil
 }
 
 // updateLatestEvents updates the list of latest events for this room in the database and writes the
