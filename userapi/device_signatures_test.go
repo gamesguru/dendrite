@@ -377,7 +377,8 @@ func TestDeviceUploadRetriesSignatureLookup(t *testing.T) {
 	withDeviceSigner(t, []string{"FIRST"}, func(t *testing.T, s *deviceSigner, changes *keyChangeRecorder) {
 		s.signDevice("FIRST")
 		before := changes.takeDeviceUpdates()
-		userAPI := s.userAPI.(*internal.UserInternalAPI)
+		userAPI, ok := s.userAPI.(*internal.UserInternalAPI)
+		require.True(t, ok)
 		db := userAPI.KeyDatabase
 		req := &api.PerformUploadKeysRequest{
 			UserID: s.userID, DeviceID: "FIRST",

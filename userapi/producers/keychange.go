@@ -33,11 +33,11 @@ func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
 	if err != nil {
 		return err
 	}
-	return p.ProduceSignedKeyChanges(keys)
+	return p.ProduceSignedKeyChanges(context.Background(), keys)
 }
 
 // ProduceSignedKeyChanges publishes keys already prepared by WithDeviceSignatures.
-func (p *KeyChange) ProduceSignedKeyChanges(keys []api.DeviceMessage) error {
+func (p *KeyChange) ProduceSignedKeyChanges(ctx context.Context, keys []api.DeviceMessage) error {
 	userToDeviceCount := make(map[string]int)
 	// The change ID and the update's stream ID link this notification to the
 	// device-list update that caused it. /sync logs the key-change range it read,
@@ -46,7 +46,7 @@ func (p *KeyChange) ProduceSignedKeyChanges(keys []api.DeviceMessage) error {
 	streamIDs := make(map[string][]int64)
 	trace := logrus.IsLevelEnabled(logrus.TraceLevel)
 	for _, key := range keys {
-		id, err := p.DB.StoreKeyChange(context.Background(), key.UserID)
+		id, err := p.DB.StoreKeyChange(ctx, key.UserID)
 		if err != nil {
 			return err
 		}

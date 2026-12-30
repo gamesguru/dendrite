@@ -980,7 +980,7 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 		for i, index := range indices {
 			announcements[i].StreamID = keysToStore[index].StreamID
 		}
-		err = a.KeyChangeProducer.ProduceSignedKeyChanges(announcements)
+		err = a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
 		}
