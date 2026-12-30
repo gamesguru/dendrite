@@ -101,21 +101,6 @@ func (u *RoomUpdater) Rollback() error {
 	return u.txn.Rollback()
 }
 
-// Atomically runs f so that the writes it makes through the updater are stored
-// together or not at all. On PostgreSQL the updater's own transaction already
-// does that. SQLite's updater has none, so one is opened for the duration of f.
-// The function f must not write to the database other than through the updater.
-func (u *RoomUpdater) Atomically(f func() error) error {
-	if u.txn != nil {
-		return f()
-	}
-	return u.d.Writer.Do(u.d.DB, nil, func(txn *sql.Tx) error {
-		u.txn = txn
-		defer func() { u.txn = nil }()
-		return f()
-	})
-}
-
 // RoomVersion implements types.RoomRecentEventsUpdater.
 func (u *RoomUpdater) RoomVersion() (version gomatrixserverlib.RoomVersion) {
 	return u.roomInfo.RoomVersion
@@ -211,24 +196,6 @@ func (u *RoomUpdater) SetEventRejected(eventNID types.EventNID, rejected bool) e
 	})
 }
 
-// SetCurrentStateSnapshotNID updates the room's current state pointer without
-// changing its latest events.
-func (u *RoomUpdater) SetCurrentStateSnapshotNID(stateSnapshotNID types.StateSnapshotNID) error {
-	if u.roomInfo == nil {
-		return types.ErrorInvalidRoomInfo
-	}
-	return u.d.Writer.Do(u.d.DB, u.txn, func(txn *sql.Tx) error {
-		if err := u.d.RoomsTable.UpdateStateSnapshotNID(u.ctx, txn, u.roomInfo.RoomNID, stateSnapshotNID); err != nil {
-			return err
-		}
-		if u.roomInfo != nil {
-			u.roomInfo.SetStateSnapshotNID(stateSnapshotNID)
-			u.roomInfo.SetIsStub(false)
-		}
-		return nil
-	})
-}
-
 func (u *RoomUpdater) EventTypeNIDs(
 	ctx context.Context, eventTypes []string,
 ) (map[string]types.EventTypeNID, error) {
@@ -255,36 +222,6 @@ func (u *RoomUpdater) EventIDs(
 	ctx context.Context, eventNIDs []types.EventNID,
 ) (map[types.EventNID]string, error) {
 	return u.d.EventsTable.BulkSelectEventID(ctx, u.txn, eventNIDs)
-}
-
-// StateEntriesForEventIDs looks up state entries through the updater's
-// transaction when it has one, so holding the room lock does not need a second
-// connection from the pool.
-func (u *RoomUpdater) StateEntriesForEventIDs(
-	ctx context.Context, eventIDs []string, excludeRejected bool,
-) ([]types.StateEntry, error) {
-	return u.d.EventsTable.BulkSelectStateEventByID(ctx, u.txn, eventIDs, excludeRejected)
-}
-
-// RepairOutputPending reports whether a committed repair output notice is
-// waiting to be delivered. It uses the updater's transaction when there is one
-// so the check does not need another connection while the room is locked.
-func (u *RoomUpdater) RepairOutputPending(ctx context.Context, roomID string) (bool, error) {
-	var one int
-	var row *sql.Row
-	if u.txn != nil {
-		row = u.txn.QueryRowContext(ctx, `SELECT 1 FROM roomserver_repair_output WHERE room_id = $1 LIMIT 1`, roomID)
-	} else {
-		row = u.d.DB.QueryRowContext(ctx, `SELECT 1 FROM roomserver_repair_output WHERE room_id = $1 LIMIT 1`, roomID)
-	}
-	err := row.Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func (u *RoomUpdater) BulkSelectSnapshotsFromEventIDs(ctx context.Context, eventIDs []string) (map[types.StateSnapshotNID][]string, error) {

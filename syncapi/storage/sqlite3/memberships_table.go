@@ -55,11 +55,12 @@ CREATE TABLE IF NOT EXISTS syncapi_membership_history (
 -- catch-up below needs the global maximum and the rows past it, which only a
 -- stream_pos index answers without scanning either table on every startup.
 DROP INDEX IF EXISTS syncapi_membership_history_pos_idx;
+-- SQLite prefers these for lookups of one room, and then reads the user's rows
+-- of every room. Nothing else needs them.
+DROP INDEX IF EXISTS syncapi_membership_history_user_stream_pos_idx;
+DROP INDEX IF EXISTS syncapi_memberships_user_stream_pos_idx;
 CREATE INDEX IF NOT EXISTS syncapi_membership_history_stream_pos_idx ON syncapi_membership_history (stream_pos);
 CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx ON syncapi_memberships (stream_pos);
--- Incremental sync looks up a user's own membership changes in a stream range.
-CREATE INDEX IF NOT EXISTS syncapi_membership_history_user_stream_pos_idx ON syncapi_membership_history (user_id, stream_pos);
-CREATE INDEX IF NOT EXISTS syncapi_memberships_user_stream_pos_idx ON syncapi_memberships (user_id, stream_pos);
 -- Backfill from the current-state table so lookups before the upgrade don't
 -- fall back to the lossy current table. Catch up rows beyond the history floor
 -- on later startups as well. That recovers only the latest transition per
@@ -82,16 +83,6 @@ const selectMembershipHistoryAtStreamSQL = `
 SELECT membership, event_id, stream_pos FROM syncapi_membership_history
 WHERE room_id = $1 AND user_id = $2 AND stream_pos <= $3
 ORDER BY stream_pos DESC LIMIT 1
-`
-
-// Both tables count: the compact one keeps only the last row of each membership,
-// and SelectMembershipForUserAtStreamPosition can prefer its row to the history's.
-const selectRoomsWithMembershipChangeSQL = `
-SELECT room_id FROM syncapi_membership_history
-WHERE user_id = $1 AND stream_pos > $2 AND stream_pos <= $3
-UNION
-SELECT room_id FROM syncapi_memberships
-WHERE user_id = $1 AND stream_pos > $2 AND stream_pos <= $3
 `
 
 const selectLatestJoinStreamPositionSQL = `
@@ -143,22 +134,15 @@ const selectMembershipBeforeSQL = "" +
 // resync stamps the current member event with topological position 0, so a
 // stale invite with a real topology would win. Stream order plus the
 // current-event tie-break gives the membership the room state actually has.
-//
-// The "+" keeps SQLite from choosing the (user_id, stream_pos) index for the
-// order, which would read the user's rows of every room to find the one.
 const selectMembershipCurrentSQL = "" +
 	"SELECT m.membership, m.topological_pos FROM syncapi_memberships m" +
 	" WHERE m.room_id = $1 AND m.user_id = $2" +
-	" ORDER BY +m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
+	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
-// The "+" is there for the same reason as in selectMembershipCurrentSQL.
 const selectMembershipAtStreamSQL = "" +
 	"SELECT m.membership, m.event_id, m.stream_pos, " + isCurrentMemberEventSQL + " FROM syncapi_memberships m" +
-	" WHERE m.room_id = $1 and m.user_id = $2 AND +m.stream_pos <= $3" +
-	" ORDER BY +m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
-
-const selectMaxMembershipStreamPositionSQL = "" +
-	"SELECT COALESCE(MAX(stream_pos), 0) FROM syncapi_memberships"
+	" WHERE m.room_id = $1 and m.user_id = $2 AND m.stream_pos <= $3" +
+	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
 // Rows written by a partial-state resync carry topological position 0: they
 // are the room's current membership stamped with the resync's stream position,
@@ -204,13 +188,11 @@ type membershipsStatements struct {
 	selectMembershipForUserStmt         *sql.Stmt
 	selectMembershipCurrentStmt         *sql.Stmt
 	selectMembershipAtStreamStmt        *sql.Stmt
-	selectMaxMembershipStreamPosStmt    *sql.Stmt
 	selectMembersStmt                   *sql.Stmt
 	updateMembershipTopologicalPosStmt  *sql.Stmt
 	purgeMembershipsStmt                *sql.Stmt
 	insertMembershipHistoryStmt         *sql.Stmt
 	selectMembershipHistoryAtStreamStmt *sql.Stmt
-	selectRoomsWithMembershipChangeStmt *sql.Stmt
 	selectLatestJoinStreamPositionStmt  *sql.Stmt
 	insertMissingResyncHistoryStmt      *sql.Stmt
 	purgeMembershipHistoryStmt          *sql.Stmt
@@ -232,13 +214,11 @@ func NewSqliteMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.selectMembershipForUserStmt, selectMembershipBeforeSQL},
 		{&s.selectMembershipCurrentStmt, selectMembershipCurrentSQL},
 		{&s.selectMembershipAtStreamStmt, selectMembershipAtStreamSQL},
-		{&s.selectMaxMembershipStreamPosStmt, selectMaxMembershipStreamPositionSQL},
 		{&s.selectMembersStmt, selectMembersSQL},
 		{&s.updateMembershipTopologicalPosStmt, updateMembershipTopologicalPosSQL},
 		{&s.purgeMembershipsStmt, purgeMembershipsSQL},
 		{&s.insertMembershipHistoryStmt, insertMembershipHistorySQL},
 		{&s.selectMembershipHistoryAtStreamStmt, selectMembershipHistoryAtStreamSQL},
-		{&s.selectRoomsWithMembershipChangeStmt, selectRoomsWithMembershipChangeSQL},
 		{&s.selectLatestJoinStreamPositionStmt, selectLatestJoinStreamPositionSQL},
 		{&s.insertMissingResyncHistoryStmt, insertMissingResyncMembershipHistorySQL},
 		{&s.purgeMembershipHistoryStmt, purgeMembershipHistorySQL},
@@ -347,14 +327,6 @@ func (s *membershipsStatements) SelectMembershipForUser(
 	return membership, topologyPos, nil
 }
 
-func (s *membershipsStatements) SelectMaxStreamPosition(
-	ctx context.Context, txn *sql.Tx,
-) (types.StreamPosition, error) {
-	var pos types.StreamPosition
-	err := sqlutil.TxStmt(txn, s.selectMaxMembershipStreamPosStmt).QueryRowContext(ctx).Scan(&pos)
-	return pos, err
-}
-
 // SelectMembershipForUserAtStreamPosition returns the latest membership
 // at or before streamPos, using sync stream order rather than room topology.
 // Membership history retains every transition. No matching
@@ -392,33 +364,6 @@ func (s *membershipsStatements) SelectMembershipForUserAtStreamPosition(
 		return currentMembership, currentEventID, nil
 	}
 	return "leave", "", nil
-}
-
-// SelectRoomsWithMembershipChange picks the rooms out of the result, as SQLite
-// limits the number of variables and has an index on user and stream position.
-func (s *membershipsStatements) SelectRoomsWithMembershipChange(
-	ctx context.Context, txn *sql.Tx, userID string, roomIDs []string, after, upTo types.StreamPosition,
-) ([]string, error) {
-	wanted := make(map[string]struct{}, len(roomIDs))
-	for _, roomID := range roomIDs {
-		wanted[roomID] = struct{}{}
-	}
-	rows, err := sqlutil.TxStmt(txn, s.selectRoomsWithMembershipChangeStmt).QueryContext(ctx, userID, after, upTo)
-	if err != nil {
-		return nil, err
-	}
-	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithMembershipChange: failed to close rows")
-	var changed []string
-	for rows.Next() {
-		var roomID string
-		if err = rows.Scan(&roomID); err != nil {
-			return nil, err
-		}
-		if _, ok := wanted[roomID]; ok {
-			changed = append(changed, roomID)
-		}
-	}
-	return changed, rows.Err()
 }
 
 func (s *membershipsStatements) UpdateMembershipTopologicalPos(

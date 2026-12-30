@@ -87,9 +87,28 @@ func (s *joinedHostStore) names() (names []string) {
 	return names
 }
 
+// storedEventsRoomserverAPI knows the given events.
+type storedEventsRoomserverAPI struct {
+	api.FederationRoomserverAPI
+	events []*rstypes.HeaderedEvent
+}
+
+func (f *storedEventsRoomserverAPI) QueryEventsByID(_ context.Context, req *api.QueryEventsByIDRequest, res *api.QueryEventsByIDResponse) error {
+	for _, ev := range f.events {
+		if slices.Contains(req.EventIDs, ev.EventID()) {
+			res.Events = append(res.Events, ev)
+		}
+	}
+	return nil
+}
+
+func (f *storedEventsRoomserverAPI) QueryUserIDForSender(_ context.Context, _ spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	return spec.NewUserID(string(senderID), true)
+}
+
 // currentStateRoomserverAPI also knows the room's current state.
 type currentStateRoomserverAPI struct {
-	repairedStateRoomserverAPI
+	storedEventsRoomserverAPI
 	current []*rstypes.HeaderedEvent
 }
 
@@ -121,62 +140,6 @@ func deliverOutput(t *testing.T, consumer *OutputRoomEventConsumer, delivery int
 	}
 	msg.Header.Set(jetstream.RoomEventType, string(output.Type))
 	return consumer.onMessage(t.Context(), []*nats.Msg{msg})
-}
-
-// A repair which is redelivered after later events were processed must not undo
-// them, nor hold up the room, even if the server restarted in between.
-func TestRedeliveredRepairKeepsLaterJoinedHosts(t *testing.T) {
-	user := test.NewUser(t)
-	room := test.NewRoom(t, user)
-	var repairedIDs []string
-	for _, ev := range room.CurrentState() {
-		repairedIDs = append(repairedIDs, ev.EventID())
-	}
-	later := test.NewUser(t, test.WithSigningServer("later.example", "ed25519:later", test.PrivateKeyB))
-	join := room.CreateAndInsert(t, later, spec.MRoomMember, map[string]any{"membership": spec.Join}, test.WithStateKey(later.ID))
-
-	db := &joinedHostStore{hosts: map[string]spec.ServerName{"$wrong": "wrong.example"}}
-	newConsumer := func() (*OutputRoomEventConsumer, *currentStateRoomserverAPI) {
-		rsAPI := &currentStateRoomserverAPI{repairedStateRoomserverAPI{state: room.Events()}, room.CurrentState()}
-		return &OutputRoomEventConsumer{
-			ctx: t.Context(), rsAPI: rsAPI, db: db, sticky: newStickyTracker(), cfg: &config.FederationAPI{Matrix: &config.Global{}},
-		}, rsAPI
-	}
-	deliver := func(consumer *OutputRoomEventConsumer, delivery int, output api.OutputEvent) bool {
-		return deliverOutput(t, consumer, delivery, output)
-	}
-	repair := func(ids []string) api.OutputEvent {
-		return api.OutputEvent{Type: api.OutputTypeRepairedState, RepairedState: &api.OutputRepairedState{RoomID: room.ID, StateEventIDs: ids}}
-	}
-	joined := api.OutputEvent{Type: api.OutputTypeNewRoomEvent, NewRoomEvent: &api.OutputNewRoomEvent{
-		Event: join, AddsStateEventIDs: []string{join.EventID()}, SendAsServer: api.DoNotSendToOtherServers,
-	}}
-
-	consumer, rsAPI := newConsumer()
-	rsAPI.err = errors.New("unavailable")
-	require.False(t, deliver(consumer, 1, repair(repairedIDs)))
-	rsAPI.err = nil
-	require.True(t, deliver(consumer, 1, joined), "a failing repair must not hold up the room")
-
-	consumer, rsAPI = newConsumer()
-	require.True(t, deliver(consumer, 2, repair(repairedIDs)))
-	require.Equal(t, []string{"later.example", "test"}, db.names())
-
-	// State which can't be read must not make the repair fail forever.
-	db.hosts["$wrong"] = "wrong.example"
-	missing := repair(append([]string{"$missing"}, repairedIDs...))
-	require.False(t, deliver(consumer, 1, missing))
-	require.True(t, deliver(consumer, 1, repair(repairedIDs)), "a corrected repair must not wait for the failing one")
-	require.True(t, deliver(consumer, 2, missing))
-	require.Equal(t, []string{"later.example", "test"}, db.names())
-
-	// The first delivery is in order, so the join is still to come.
-	require.True(t, deliver(consumer, 1, repair(repairedIDs)))
-	require.Equal(t, []string{"test"}, db.names())
-
-	rsAPI.current = nil
-	require.True(t, deliver(consumer, 2, repair(repairedIDs)), "the room was purged")
-	require.Equal(t, []string{"test"}, db.names())
 }
 
 // A membership event which is redelivered after later ones were processed must
@@ -212,7 +175,7 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 		ServerName: "test", KeyID: "ed25519:test", PrivateKey: test.PrivateKeyA,
 	}})
 	db := &joinedHostStore{Database: queueDB}
-	rsAPI := &currentStateRoomserverAPI{repairedStateRoomserverAPI: repairedStateRoomserverAPI{state: room.Events()}}
+	rsAPI := &currentStateRoomserverAPI{storedEventsRoomserverAPI: storedEventsRoomserverAPI{events: room.Events()}}
 	consumer := &OutputRoomEventConsumer{
 		ctx: t.Context(), rsAPI: rsAPI, db: db, queues: queues, sticky: newStickyTracker(),
 		cfg: &config.FederationAPI{Matrix: &config.Global{ServerName: "test"}},

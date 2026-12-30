@@ -44,9 +44,6 @@ CREATE TABLE IF NOT EXISTS syncapi_memberships (
 	CONSTRAINT syncapi_memberships_unique UNIQUE (room_id, user_id, membership)
 );
 
-CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx
-    ON syncapi_memberships(stream_pos);
-
 CREATE TABLE IF NOT EXISTS syncapi_membership_history (
     room_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -87,17 +84,6 @@ const selectMembershipHistoryAtStreamSQL = `
 SELECT membership, event_id, stream_pos FROM syncapi_membership_history
 WHERE room_id = $1 AND user_id = $2 AND stream_pos <= $3
 ORDER BY stream_pos DESC LIMIT 1
-`
-
-// Both tables count: the compact one keeps only the last row of each membership,
-// and SelectMembershipForUserAtStreamPosition can prefer its row to the history's.
-// Naming the rooms lets the existing indexes, which start with the room, serve this.
-const selectRoomsWithMembershipChangeSQL = `
-SELECT room_id FROM syncapi_membership_history
-WHERE room_id = ANY($1) AND user_id = $2 AND stream_pos > $3 AND stream_pos <= $4
-UNION
-SELECT room_id FROM syncapi_memberships
-WHERE room_id = ANY($1) AND user_id = $2 AND stream_pos > $3 AND stream_pos <= $4
 `
 
 const selectLatestJoinStreamPositionSQL = `
@@ -171,9 +157,6 @@ const selectMembershipAtStreamSQL = "" +
 	" WHERE m.room_id = $1 and m.user_id = $2 AND m.stream_pos <= $3" +
 	" ORDER BY m.stream_pos DESC, " + isCurrentMemberEventSQL + " DESC LIMIT 1"
 
-const selectMaxMembershipStreamPositionSQL = "" +
-	"SELECT COALESCE(MAX(stream_pos), 0) FROM syncapi_memberships"
-
 const updateMembershipTopologicalPosSQL = "" +
 	"UPDATE syncapi_memberships SET topological_pos = $1 WHERE room_id = $2 AND event_id = $3 AND topological_pos < $1"
 
@@ -216,14 +199,12 @@ type membershipsStatements struct {
 	selectMembershipForUserStmt         *sql.Stmt
 	selectMembershipCurrentStmt         *sql.Stmt
 	selectMembershipAtStreamStmt        *sql.Stmt
-	selectMaxMembershipStreamPosStmt    *sql.Stmt
 	updateMembershipTopologicalPosStmt  *sql.Stmt
 	purgeMembershipsStmt                *sql.Stmt
 	selectMembersStmt                   *sql.Stmt
 	insertMembershipHistoryStmt         *sql.Stmt
 	insertMembershipHistoryBatchStmt    *sql.Stmt
 	selectMembershipHistoryAtStreamStmt *sql.Stmt
-	selectRoomsWithMembershipChangeStmt *sql.Stmt
 	selectLatestJoinStreamPositionStmt  *sql.Stmt
 	insertMissingResyncHistoryStmt      *sql.Stmt
 	purgeMembershipHistoryStmt          *sql.Stmt
@@ -244,11 +225,9 @@ func NewPostgresMembershipsTable(db *sql.DB) (tables.Memberships, error) {
 		{&s.selectMembershipForUserStmt, selectMembershipBeforeSQL},
 		{&s.selectMembershipCurrentStmt, selectMembershipCurrentSQL},
 		{&s.selectMembershipAtStreamStmt, selectMembershipAtStreamSQL},
-		{&s.selectMaxMembershipStreamPosStmt, selectMaxMembershipStreamPositionSQL},
 		{&s.insertMembershipHistoryStmt, insertMembershipHistorySQL},
 		{&s.insertMembershipHistoryBatchStmt, insertMembershipHistoryBatchSQL},
 		{&s.selectMembershipHistoryAtStreamStmt, selectMembershipHistoryAtStreamSQL},
-		{&s.selectRoomsWithMembershipChangeStmt, selectRoomsWithMembershipChangeSQL},
 		{&s.selectLatestJoinStreamPositionStmt, selectLatestJoinStreamPositionSQL},
 		{&s.insertMissingResyncHistoryStmt, insertMissingResyncMembershipHistorySQL},
 		{&s.updateMembershipTopologicalPosStmt, updateMembershipTopologicalPosSQL},
@@ -389,14 +368,6 @@ func (s *membershipsStatements) SelectMembershipForUser(
 	return membership, topologyPos, nil
 }
 
-func (s *membershipsStatements) SelectMaxStreamPosition(
-	ctx context.Context, txn *sql.Tx,
-) (types.StreamPosition, error) {
-	var pos types.StreamPosition
-	err := sqlutil.TxStmt(txn, s.selectMaxMembershipStreamPosStmt).QueryRowContext(ctx).Scan(&pos)
-	return pos, err
-}
-
 // SelectMembershipForUserAtStreamPosition returns the latest membership
 // at or before streamPos, using sync stream order rather than room topology.
 // Membership history retains every transition. No matching
@@ -434,25 +405,6 @@ func (s *membershipsStatements) SelectMembershipForUserAtStreamPosition(
 		return currentMembership, currentEventID, nil
 	}
 	return "leave", "", nil
-}
-
-func (s *membershipsStatements) SelectRoomsWithMembershipChange(
-	ctx context.Context, txn *sql.Tx, userID string, roomIDs []string, after, upTo types.StreamPosition,
-) ([]string, error) {
-	rows, err := sqlutil.TxStmt(txn, s.selectRoomsWithMembershipChangeStmt).QueryContext(ctx, roomIDs, userID, after, upTo)
-	if err != nil {
-		return nil, err
-	}
-	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithMembershipChange: failed to close rows")
-	var changed []string
-	for rows.Next() {
-		var roomID string
-		if err = rows.Scan(&roomID); err != nil {
-			return nil, err
-		}
-		changed = append(changed, roomID)
-	}
-	return changed, rows.Err()
 }
 
 func (s *membershipsStatements) UpdateMembershipTopologicalPos(
