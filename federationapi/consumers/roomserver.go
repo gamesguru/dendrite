@@ -331,26 +331,22 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 			keepRemovedIDs = append(keepRemovedIDs, host.MemberEventID)
 		}
 	}
-	if redelivered && rewritesState {
-		var laterHosts []types.JoinedHost
-		if laterHosts, keepRemovedIDs, err = s.overtakenRewrite(ore.Event.RoomID().String(), addsJoinedHosts); err != nil {
-			return err
+	var oldJoinedHosts []types.JoinedHost
+	roomID := ore.Event.RoomID().String()
+	if rewritesState {
+		if redelivered {
+			later, lookupErr := s.overtakenRewrite(roomID, addsJoinedHosts)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			addsJoinedHosts = append(addsJoinedHosts, later...)
 		}
-		addsJoinedHosts = append(addsJoinedHosts, laterHosts...)
+		// The transaction distinguishes a first successful delivery from
+		// a replay. Only the former may restore previously removed joins.
+		oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts)
+	} else {
+		oldJoinedHosts, err = s.db.UpdateRoom(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false)
 	}
-	// Update our copy of the current state.
-	// We keep a copy of the current state because the state at each event is
-	// expressed as a delta against the current state.
-	// TODO(#290): handle EventIDMismatchError and recover the current state by
-	// talking to the roomserver
-	oldJoinedHosts, err := s.db.UpdateRoom(
-		s.ctx,
-		ore.Event.RoomID().String(),
-		addsJoinedHosts,
-		removeJoinedHostIDs,
-		keepRemovedIDs,
-		rewritesState, // if we're re-writing state, nuke all joined hosts before adding
-	)
 	if err != nil {
 		return err
 	}
@@ -480,44 +476,31 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	)
 }
 
-// overtakenRewrite works out how to apply a redelivered rewrite of a room's
-// state, which adds the hosts in rewritten, without undoing the later events
-// that were already processed. It returns the hosts which those events added,
-// and the joins of rewritten which must stay removed if one of them removed it.
-//
-// The room's current state alone can't replace the hosts. It includes events
-// whose output is still to come, and until then a server which has left since
-// must get the events sent before it left, and one which has joined since must
-// not. A join which was both added and removed since, with only the removal
-// still to come, looks the same as one from before the rewrite and is dropped.
-func (s *OutputRoomEventConsumer) overtakenRewrite(
-	roomID string, rewritten []types.JoinedHost,
-) (laterHosts []types.JoinedHost, keepRemoved []string, err error) {
-	currentEvents, err := s.currentMemberships(roomID, nil, true)
+// overtakenRewrite preserves later joins only if their output has already
+// been consumed. Absence from current state alone cannot prove a removal.
+func (s *OutputRoomEventConsumer) overtakenRewrite(roomID string, rewritten []types.JoinedHost) ([]types.JoinedHost, error) {
+	events, err := s.currentMemberships(roomID, nil, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	current := make(map[string]bool, len(currentEvents))
-	for _, ev := range currentEvents {
+	current := make(map[string]bool, len(events))
+	for _, ev := range events {
 		current[ev.EventID()] = true
 	}
-	inRewrite := make(map[string]bool, len(rewritten))
 	for _, host := range rewritten {
-		inRewrite[host.MemberEventID] = true
-		if !current[host.MemberEventID] {
-			keepRemoved = append(keepRemoved, host.MemberEventID)
-		}
+		delete(current, host.MemberEventID)
 	}
 	hosts, err := s.db.GetJoinedHosts(s.ctx, roomID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("s.db.GetJoinedHosts: %w", err)
+		return nil, err
 	}
+	var later []types.JoinedHost
 	for _, host := range hosts {
-		if current[host.MemberEventID] && !inRewrite[host.MemberEventID] {
-			laterHosts = append(laterHosts, host)
+		if current[host.MemberEventID] {
+			later = append(later, host)
 		}
 	}
-	return laterHosts, keepRemoved, nil
+	return later, nil
 }
 
 // currentMemberships returns the current membership events of the users whose

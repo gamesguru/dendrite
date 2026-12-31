@@ -54,21 +54,45 @@ type Database struct {
 	FederationRetryState     tables.FederationRetryState
 }
 
+func (d *Database) RewriteRoom(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID)
+}
+
 // UpdateRoom updates the joined hosts for a room when processing a roomserver
 // event from JetStream.
 // It returns the previous hosts, or the added hosts when purgeRoomFirst is set.
-func (d *Database) UpdateRoom(
+func (d *Database) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "")
+}
+
+func (d *Database) updateRoom(
 	ctx context.Context,
 	roomID string,
 	addHosts []types.JoinedHost,
 	removeHosts, keepRemoved []string,
-	purgeRoomFirst bool,
+	purgeRoomFirst bool, rewriteID string,
 ) (joinedHosts []types.JoinedHost, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if purgeRoomFirst {
 			oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
 			if err != nil {
 				return fmt.Errorf("d.FederationJoinedHosts.SelectJoinedHostsWithTx: %w", err)
+			}
+			if rewriteID != "" {
+				// Record application atomically with the hosts. The prefix
+				// cannot collide with a Matrix event ID (which starts with $).
+				marker := "rewrite:" + rewriteID
+				applied, lookupErr := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, marker)
+				if lookupErr != nil {
+					return lookupErr
+				}
+				if applied {
+					joinedHosts = oldHosts
+					return nil
+				}
+				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, marker); err != nil {
+					return err
+				}
 			}
 			if err = d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
 				return fmt.Errorf("d.FederationJoinedHosts.DeleteJoinedHosts: %w", err)

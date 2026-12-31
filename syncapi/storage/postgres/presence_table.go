@@ -63,6 +63,8 @@ const selectPresenceForUserSQL = "" +
 const selectMaxPresenceSQL = "" +
 	"SELECT COALESCE(MAX(id), 0) FROM syncapi_presence"
 
+const selectActivePresence = "SELECT id, user_id, presence, status_msg, last_active_ts FROM syncapi_presence WHERE last_active_ts >= $1"
+
 const selectPresenceAfter = "" +
 	" SELECT id, user_id, presence, status_msg, last_active_ts" +
 	" FROM syncapi_presence" +
@@ -75,6 +77,7 @@ type presenceStatements struct {
 	selectPresenceForUsersStmt *sql.Stmt
 	selectMaxPresenceStmt      *sql.Stmt
 	selectPresenceAfterStmt    *sql.Stmt
+	selectActivePresenceStmt   *sql.Stmt
 }
 
 func NewPostgresPresenceTable(db *sql.DB) (*presenceStatements, error) {
@@ -89,6 +92,7 @@ func NewPostgresPresenceTable(db *sql.DB) (*presenceStatements, error) {
 		{&s.selectPresenceForUsersStmt, selectPresenceForUserSQL},
 		{&s.selectMaxPresenceStmt, selectMaxPresenceSQL},
 		{&s.selectPresenceAfterStmt, selectPresenceAfter},
+		{&s.selectActivePresenceStmt, selectActivePresence},
 	}.Prepare(db)
 }
 
@@ -149,10 +153,17 @@ func (p *presenceStatements) GetPresenceAfter(
 	after types.StreamPosition,
 	filter synctypes.EventFilter,
 ) (presences map[string]*types.PresenceInternal, err error) {
-	presences = make(map[string]*types.PresenceInternal)
-	stmt := sqlutil.TxStmt(txn, p.selectPresenceAfterStmt)
 	// Last activity can predate a newly received status change.
-	rows, err := stmt.QueryContext(ctx, after, filter.Limit)
+	return readPresences(ctx, sqlutil.TxStmt(txn, p.selectPresenceAfterStmt), after, filter.Limit)
+}
+
+func (p *presenceStatements) GetActivePresence(ctx context.Context, txn *sql.Tx, since spec.Timestamp) (map[string]*types.PresenceInternal, error) {
+	return readPresences(ctx, sqlutil.TxStmt(txn, p.selectActivePresenceStmt), since)
+}
+
+func readPresences(ctx context.Context, stmt *sql.Stmt, args ...any) (map[string]*types.PresenceInternal, error) {
+	presences := make(map[string]*types.PresenceInternal)
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		return nil, err
 	}

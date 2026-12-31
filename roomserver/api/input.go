@@ -68,6 +68,8 @@ const (
 	// considered for forward extremities, and output events will NOT
 	// be generated for them.
 	KindOld
+	// KindDownloadedState queues an output-only state repair in room order.
+	KindDownloadedState
 )
 
 func (k Kind) String() string {
@@ -76,6 +78,8 @@ func (k Kind) String() string {
 		return "KindOutlier"
 	case KindNew:
 		return "KindNew"
+	case KindDownloadedState:
+		return "KindDownloadedState"
 	case KindOld:
 		return "KindOld"
 	default:
@@ -87,12 +91,19 @@ func (k Kind) String() string {
 // servers.
 const DoNotSendToOtherServers = ""
 
+// DownloadedState identifies the state returned for one federation lookup.
+type DownloadedState struct {
+	Anchor   string
+	EventIDs []string
+}
+
 // InputRoomEvent is a matrix room event to add to the room server database.
 // TODO: Implement UnmarshalJSON/MarshalJSON in a way that does something sensible with the event JSON.
 type InputRoomEvent struct {
 	// Whether this event is new, backfilled or an outlier.
 	// This controls how the event is processed.
-	Kind Kind `json:"kind"`
+	Kind            Kind              `json:"kind"`
+	DownloadedState []DownloadedState `json:"downloaded_state,omitempty"`
 	// The event JSON for the event to add.
 	Event *types.HeaderedEvent `json:"event"`
 	// Which server told us about this event.

@@ -27,12 +27,10 @@ import (
 
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
-	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/input"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/query"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -355,23 +353,15 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("eventutil.BuildEvent: %w", err)
 	}
 
-	if err = r.Inputer.InstallDownloadedState(ctx, roomInfo, event, byEvent); err != nil {
-		return err
-	}
-
-	// Apply the ACL from the committed state.
-	aclEvent, err := r.DB.GetStateEvent(ctx, roomID, acls.MRoomServerACL, "")
-	if err != nil {
-		return fmt.Errorf("r.DB.GetStateEvent: %w", err)
-	}
-	if aclEvent != nil {
-		r.Inputer.ACLs.OnServerACLUpdate(tables.StrippedEvent{
-			RoomID:       roomID,
-			EventType:    acls.MRoomServerACL,
-			ContentValue: string(aclEvent.Content()),
-		})
-	}
-	return nil
+	// Keep the installation on the durable room queue until both the
+	// output and the corresponding state transaction have succeeded.
+	var result api.InputRoomEventsResponse
+	r.Inputer.InputRoomEvents(ctx, &api.InputRoomEventsRequest{
+		InputRoomEvents: []api.InputRoomEvent{{
+			Kind: api.KindDownloadedState, Event: event, DownloadedState: byEvent,
+		}},
+	}, &result)
+	return result.Err()
 }
 
 // latestEventsAndState returns the room's current state, and the latest events as
@@ -426,7 +416,7 @@ func (r *Admin) fetchRemoteState(
 	serverName spec.ServerName,
 	roomInfo *types.RoomInfo,
 	latestEvents []string,
-) (authEvents, stateEvents []*types.HeaderedEvent, byEvent []input.DownloadedState, err error) {
+) (authEvents, stateEvents []*types.HeaderedEvent, byEvent []api.DownloadedState, err error) {
 	verify := func(events []gomatrixserverlib.PDU, seen map[string]struct{}) (valid []*types.HeaderedEvent) {
 		for _, event := range events {
 			if event.RoomID().String() != roomID {
@@ -452,7 +442,7 @@ func (r *Admin) fetchRemoteState(
 	}
 
 	seenAuth, seenState := make(map[string]struct{}), make(map[string]struct{})
-	byEvent = make([]input.DownloadedState, 0, len(latestEvents))
+	byEvent = make([]api.DownloadedState, 0, len(latestEvents))
 	for _, latest := range latestEvents {
 		remote, lookupErr := r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, latest, roomInfo.RoomVersion)
 		if lookupErr != nil {
@@ -463,7 +453,7 @@ func (r *Admin) fetchRemoteState(
 			return event.StateKey() == nil
 		})
 		// Keep each verified response tied to the event it describes.
-		response := input.DownloadedState{Anchor: latest}
+		response := api.DownloadedState{Anchor: latest}
 		for _, event := range verify(state, make(map[string]struct{})) {
 			response.EventIDs = append(response.EventIDs, event.EventID())
 			if _, known := seenState[event.EventID()]; !known {

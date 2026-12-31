@@ -117,6 +117,16 @@ func TestRedeliveredRewriteFollowsOutputOrder(t *testing.T) {
 		require.True(t, deliverOutput(t, consumer, 2, rewrite(stateJoined)))
 		requireServers(joined, "a server which the rewrite restored must get events")
 
+		// An earlier removal is stale even if the roomserver already
+		// knows of a later leave whose output has not arrived yet.
+		start(stateLeft)
+		require.True(t, deliverOutput(t, consumer, 1, output(join)))
+		require.True(t, deliverOutput(t, consumer, 1, output(leave, join.EventID())))
+		require.True(t, deliverOutput(t, consumer, 2, rewrite(stateJoined)))
+		requireServers(joined, "the restored join receives events until the next removal")
+		require.True(t, deliverOutput(t, consumer, 1, output(leave, join.EventID())))
+		requireServers(left, "the later removal must apply")
+
 		// The first delivery was stored, and overtaken by a later event.
 		start(stateLeft)
 		require.True(t, deliverOutput(t, consumer, 1, rewrite(stateJoined)))

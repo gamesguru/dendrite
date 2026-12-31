@@ -982,7 +982,12 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 			if noteErr != nil {
 				util.GetLogger(ctx).WithError(noteErr).Warn("Failed to note local device change; retrying")
 				a.retryPostCommitAnnouncement(ctx, "note local device change", func(retryCtx context.Context) error {
-					return updater.NoteLocalDeviceChange(retryCtx, req.UserID)
+					if err := updater.NoteLocalDeviceChange(retryCtx, req.UserID); err != nil {
+						return err
+					}
+					// A room may have finished resync before the retry could
+					// record it. Publish again to its now-known servers.
+					return a.announceCurrentDeviceKeys(retryCtx, req.UserID)
 				})
 			}
 		}

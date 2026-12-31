@@ -26,24 +26,26 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
 
-// DownloadedState identifies the state returned for one federation lookup.
-type DownloadedState struct {
-	Anchor   string
-	EventIDs []string
-}
+var errPublishedState = errors.New("downloaded state output may already have been published")
 
 // InstallDownloadedState fills missing state keys under the room updater.
 // The notification is an output-only carrier. Storing it as a new event would
 // make the next client event depend on a predecessor that peers cannot auth.
 func (r *Inputer) InstallDownloadedState(
-	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []DownloadedState,
+	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []api.DownloadedState,
 ) (err error) {
 	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
 	if err != nil {
 		return err
 	}
 	var succeeded bool
-	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+	var publishing bool
+	defer func() {
+		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+		if publishing && err != nil {
+			err = errors.Join(errPublishedState, err)
+		}
+	}()
 	// Read, merge and install the downloaded state under the same room
 	// updater ordering, so a newer committed value is never replaced and no
 	// second database connection is needed while the updater holds one.
@@ -158,6 +160,7 @@ func (r *Inputer) InstallDownloadedState(
 	if err != nil {
 		return err
 	}
+	publishing = true
 	if err = r.OutputProducer.ProduceRoomEvents(notification.RoomID().String(), append(updates, *output)); err != nil {
 		return err
 	}

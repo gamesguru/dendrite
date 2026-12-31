@@ -62,17 +62,40 @@ var mediaFallbackBodyIdleTimeout = 30 * time.Second
 
 var errFallbackBodyIdle = errors.New("fallback media body idle timeout")
 
-// fallbackIdleReader resets the idle deadline whenever the peer sends bytes.
+// fallbackIdleReader only counts time waiting for the peer, excluding downstream writes.
 type fallbackIdleReader struct {
-	reader io.Reader
-	reset  func()
+	reader  io.Reader
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+
+	mu     sync.Mutex
+	active uint64
 }
 
-func (r fallbackIdleReader) Read(p []byte) (int, error) {
+func (r *fallbackIdleReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.active++
+	gen := r.active
+	timer := time.AfterFunc(r.timeout, func() {
+		r.mu.Lock()
+		if r.active != gen {
+			r.mu.Unlock()
+			return
+		}
+		r.active = 0
+		r.mu.Unlock()
+		r.cancel(errFallbackBodyIdle)
+	})
+	r.mu.Unlock()
+
 	n, err := r.reader.Read(p)
-	if n > 0 {
-		r.reset()
+
+	r.mu.Lock()
+	if r.active == gen {
+		r.active = 0
 	}
+	r.mu.Unlock()
+	timer.Stop()
 	return n, err
 }
 
@@ -457,14 +480,8 @@ func (r *downloadRequest) tryRoomMediaFallback(
 			body = io.LimitReader(resp.Body, maxSize+1)
 		}
 		idleTimeout := mediaFallbackBodyIdleTimeout
-		idleTimer := time.AfterFunc(idleTimeout, func() {
-			peerCancelCause(errFallbackBodyIdle)
-		})
-		body = fallbackIdleReader{reader: body, reset: func() {
-			idleTimer.Reset(idleTimeout)
-		}}
+		body = &fallbackIdleReader{reader: body, timeout: idleTimeout, cancel: peerCancelCause}
 		n, err := io.Copy(w, body)
-		idleTimer.Stop()
 		_ = resp.Body.Close()
 		peerCancel()
 		if err != nil {

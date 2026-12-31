@@ -113,4 +113,14 @@ func TestIncrementalPresencePendingClearBeforeJoinFillsLimit(t *testing.T) {
 	require.Equal(t, types.StreamPosition(50), pos)
 	require.Len(t, req.Response.Presence.Events, 10)
 	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
+	seen := make(map[string]bool)
+	for _, event := range req.Response.Presence.Events {
+		seen[event.Sender] = true
+	}
+	req.Response = types.NewResponse()
+	req.MembershipChanges = nil
+	page.updates = make(map[string]*types.PresenceInternal)
+	provider.IncrementalSync(t.Context(), page, req, pos, 60)
+	require.Len(t, req.Response.Presence.Events, 1)
+	require.False(t, seen[req.Response.Presence.Events[0].Sender])
 }

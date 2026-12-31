@@ -121,11 +121,12 @@ func TestRemoteStateAfterRejectedPrevEventLeavesItOut(t *testing.T) {
 		caches := caching.NewRistrettoCache(8*1024*1024, time.Hour, caching.DisableMetrics)
 		rsAPI := roomserver.NewInternalAPI(processCtx, cfg, cm, &jetstream.NATSInstance{}, caches, caching.DisableMetrics)
 		keyRing := &gomatrixserverlib.KeyRing{KeyDatabase: serverKeys{remoteServer: test.PrivateKeyA}}
-		rsAPI.SetFederationAPI(&hiddenPrevFederation{
+		federation := &hiddenPrevFederation{
 			remoteFederation: remoteFederation{room: room, keyRing: keyRing, missing: []*types.HeaderedEvent{message}},
 			hidden:           map[string]*types.HeaderedEvent{rejoin.EventID(): rejoin, message.EventID(): message},
 			stateIDs:         stateIDs,
-		}, keyRing)
+		}
+		rsAPI.SetFederationAPI(federation, keyRing)
 		internalAPI, ok := rsAPI.(*rsinternal.RoomserverInternalAPI)
 		require.True(t, ok)
 		rejected := func(ev *types.HeaderedEvent) bool {
@@ -149,9 +150,11 @@ func TestRemoteStateAfterRejectedPrevEventLeavesItOut(t *testing.T) {
 		}
 		require.True(t, rejected(rejoin))
 
+		before := federation.stateHits.Load()
 		if err := send(api.KindNew, live); err != nil {
 			require.True(t, api.IsInputRejected(err), "the live event failed: %v", err)
 		}
+		require.Greater(t, federation.stateHits.Load(), before)
 		require.True(t, rejected(message), "a banned user's message must be rejected")
 	})
 }

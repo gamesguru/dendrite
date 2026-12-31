@@ -325,11 +325,14 @@ Before switching from a build with the repair outbox:
 
 2. Let the old owner retry delivery. If delivery stalls, restore broker
    connectivity and restart the old build to resume retries. Wait for the
-   query to return zero rows and for the sync consumer of `OutputRoomEvent`
-   to report zero pending and zero unacknowledged messages. Check the pending
+   query to return zero rows and for both the sync and federation consumers of
+   `OutputRoomEvent` to each report zero pending and zero unacknowledged
+   messages. Check the pending
    `roomserver_repair_acl` table on level 39 as well. Keep the old consumer running until it has
    applied the repairs, including the embedded invite transitions.
-3. Stop all old writers and repeat the query and consumer checks. Include any
+3. Stop all old writers and repeat the query. Before resetting compatibility,
+   verify again that the sync and federation consumers of `OutputRoomEvent`
+   each have zero pending and zero unacknowledged messages. Include any
    rooms added during handover. If more work appeared, restart the old build
    and repeat the drain before resetting compatibility. Keep the saved notices
    until recovery is complete.

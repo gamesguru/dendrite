@@ -65,6 +65,12 @@ func TestPresenceClearAfterInactivity(t *testing.T) {
 		require.Equal(t, pos, updates[userID].StreamPos)
 		require.Equal(t, lastActive, updates[userID].LastActiveTS)
 		require.Equal(t, &clear, updates[userID].ClientFields.StatusMsg)
+		_, err = tab.UpsertPresence(t.Context(), nil, "@active:test", nil, types.PresenceOnline, spec.AsTimestamp(time.Now()), false)
+		require.NoError(t, err)
+		active, err := tab.GetActivePresence(t.Context(), nil, spec.AsTimestamp(time.Now().Add(-5*time.Minute)))
+		require.NoError(t, err)
+		require.Contains(t, active, "@active:test")
+		require.NotContains(t, active, userID)
 	})
 }
 

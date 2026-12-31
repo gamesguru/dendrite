@@ -39,6 +39,10 @@ type joinedHostStore struct {
 	removed map[string]bool
 }
 
+func (s *joinedHostStore) RewriteRoom(ctx context.Context, roomID, _ string, hosts []types.JoinedHost) ([]types.JoinedHost, error) {
+	return s.UpdateRoom(ctx, roomID, hosts, nil, nil, true)
+}
+
 func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove, keepRemoved []string, purge bool) (old []types.JoinedHost, err error) {
 	for id, name := range s.hosts {
 		old = append(old, types.JoinedHost{MemberEventID: id, ServerName: name})

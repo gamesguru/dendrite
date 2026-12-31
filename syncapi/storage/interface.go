@@ -168,6 +168,7 @@ type DatabaseTransaction interface {
 	// A row can be rewritten with identical counts.
 	GetUserNotificationRoomsAfter(ctx context.Context, userID string, after, upTo types.StreamPosition) ([]string, error)
 	GetPresences(ctx context.Context, userID []string) ([]*types.PresenceInternal, error)
+	ActivePresence(ctx context.Context, since spec.Timestamp) (map[string]*types.PresenceInternal, error)
 	PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error)
 	ThreadRelations(ctx context.Context, roomID string, watermark types.StreamPosition, before types.TopologyToken, limit int) ([]types.ThreadRelation, error)
 	// RelationsInTopologicalRange returns a page of a parent's children, following relations

@@ -221,6 +221,9 @@ func TestCommittedRewriteRedeliveryPreservesLaterLeave(t *testing.T) {
 
 				require.NoError(t, consumer.onNewRoomEvent(t.Context(), rewrite),
 					fmt.Sprintf("redelivered rewrite in %s case", name))
+				require.Contains(t, n.JoinedUsers(room.ID), alice.ID)
+				require.NotContains(t, n.JoinedUsers(room.ID), bob.ID)
+				reader = consumer.db.NewDatabaseReader(t.Context())
 				state, err = reader.GetStateEvent(t.Context(), room.ID, spec.MRoomMember, bob.ID)
 				require.NoError(t, err)
 				require.Equal(t, bobLeave.EventID(), state.EventID(), "the redelivered rewrite must not restore the old join")
@@ -297,7 +300,7 @@ func setLegacyStateDeltaRow(t *testing.T, dbType test.DBType, connStr, eventID s
 	}
 	raw, err := sql.Open(driver, connStr)
 	require.NoError(t, err)
-	defer raw.Close()
+	defer func() { require.NoError(t, raw.Close()) }()
 	_, err = raw.ExecContext(t.Context(), query, eventID, excludeFromSync)
 	require.NoError(t, err)
 }

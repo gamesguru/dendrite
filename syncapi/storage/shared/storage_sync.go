@@ -845,6 +845,10 @@ func (d *DatabaseTransaction) GetPresences(ctx context.Context, userIDs []string
 	return d.Presence.GetPresenceForUsers(ctx, d.txn, userIDs)
 }
 
+func (d *DatabaseTransaction) ActivePresence(ctx context.Context, since spec.Timestamp) (map[string]*types.PresenceInternal, error) {
+	return d.Presence.GetActivePresence(ctx, d.txn, since)
+}
+
 func (d *DatabaseTransaction) PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {
 	return d.Presence.GetPresenceAfter(ctx, d.txn, after, filter)
 }

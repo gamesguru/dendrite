@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/tidwall/gjson"
@@ -26,7 +27,10 @@ import (
 type PresenceStreamProvider struct {
 	DefaultStreamProvider
 	// cache contains previously sent presence updates to avoid unneeded updates
-	cache    sync.Map
+	cache sync.Map
+	// Overflow snapshots have no incremental cursor. Retain only user IDs
+	// and recheck both current presence and room sharing on the next sync.
+	pending  sync.Map // [2]string{user, device} -> []string
 	notifier *notifier.Notifier
 }
 
@@ -50,7 +54,14 @@ func (p *PresenceStreamProvider) CompleteSync(
 	snapshot storage.DatabaseTransaction,
 	req *types.SyncRequest,
 ) types.StreamPosition {
-	return p.IncrementalSync(ctx, snapshot, req, 0, p.LatestPosition(ctx))
+	to := p.LatestPosition(ctx)
+	const activeWindow = 5 * time.Minute
+	presences, err := snapshot.ActivePresence(ctx, spec.AsTimestamp(time.Now().Add(-activeWindow)))
+	if err != nil {
+		req.Log.WithError(err).Error("loading active presence failed")
+		return 0
+	}
+	return p.sendPresence(ctx, snapshot, req, presences, 0, to, true)
 }
 
 func (p *PresenceStreamProvider) IncrementalSync(
@@ -77,7 +88,25 @@ func (p *PresenceStreamProvider) IncrementalSync(
 		to = min(to, lastRead)
 	}
 
-	getPresenceForUsers, err := p.getNeededUsersFromRequest(ctx, req, presences)
+	return p.sendPresence(ctx, snapshot, req, presences, from, to, false)
+}
+
+func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal, from, to types.StreamPosition, complete bool) types.StreamPosition {
+	device := [2]string{req.Device.UserID, req.Device.ID}
+	var getPresenceForUsers []string
+	var err error
+	deferred := make(map[string]bool)
+	if !complete {
+		getPresenceForUsers, err = p.getNeededUsersFromRequest(ctx, req, presences)
+		if ids, ok := p.pending.Load(device); ok {
+			for _, id := range ids.([]string) {
+				deferred[id] = true
+				if _, exists := presences[id]; !exists {
+					getPresenceForUsers = append(getPresenceForUsers, id)
+				}
+			}
+		}
+	}
 	if err != nil {
 		req.Log.WithError(err).Error("getNeededUsersFromRequest failed")
 		return from
@@ -85,17 +114,20 @@ func (p *PresenceStreamProvider) IncrementalSync(
 
 	// Got no presence between range and no presence to get from the database
 	if len(getPresenceForUsers) == 0 && len(presences) == 0 {
+		p.pending.Delete(device)
 		return to
 	}
 
-	dbPresences, err := snapshot.GetPresences(ctx, getPresenceForUsers)
-	if err != nil {
-		req.Log.WithError(err).Error("unable to query presence for user")
-		_ = snapshot.Rollback()
-		return from
-	}
-	for _, presence := range dbPresences {
-		presences[presence.UserID] = presence
+	if len(getPresenceForUsers) > 0 {
+		dbPresences, err := snapshot.GetPresences(ctx, getPresenceForUsers)
+		if err != nil {
+			req.Log.WithError(err).Error("unable to query presence for user")
+			_ = snapshot.Rollback()
+			return from
+		}
+		for _, presence := range dbPresences {
+			presences[presence.UserID] = presence
+		}
 	}
 	presenceUsers := make([]string, 0, len(presences))
 	ordered := make([]*types.PresenceInternal, 0, len(presences))
@@ -127,6 +159,7 @@ func (p *PresenceStreamProvider) IncrementalSync(
 	sharedUsers := p.notifier.SharedUsersForCandidates(req.Device.UserID, presenceUsers)
 	partialStateSharedUsers := p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)
 
+	var pending []string
 	lastPos := from
 	for _, presence := range ordered {
 		// Ignore users we don't share a room with
@@ -149,12 +182,18 @@ func (p *PresenceStreamProvider) IncrementalSync(
 			// A complete sync starts the client over, so it gets every presence again.
 			skip := from > 0 && prevPresence.Equals(presence) && currentlyActive && req.Device.UserID != presence.UserID
 			_, membershipChange := req.MembershipChanges[presence.UserID]
-			if skip && !membershipChange {
+			if skip && !membershipChange && !deferred[presence.UserID] {
 				req.Log.Tracef("Skipping presence, no change (%s)", presence.UserID)
 				continue
 			}
 		}
 
+		if limit := req.Filter.Presence.Limit; limit > 0 && len(req.Response.Presence.Events) >= limit {
+			if complete || presence.StreamPos == 0 {
+				pending = append(pending, presence.UserID)
+			}
+			continue
+		}
 		if _, known := types.PresenceFromString(presence.ClientFields.Presence); known {
 			presence.ClientFields.LastActiveAgo = presence.LastActiveAgo()
 			if presence.ClientFields.Presence == "online" {
@@ -178,13 +217,17 @@ func (p *PresenceStreamProvider) IncrementalSync(
 		if presence.StreamPos > lastPos {
 			lastPos = presence.StreamPos
 		}
-		if len(req.Response.Presence.Events) == req.Filter.Presence.Limit {
-			break
-		}
 		p.cache.Store(cacheKey, presence)
 	}
 
-	if len(req.Response.Presence.Events) == 0 {
+	if len(pending) > 0 {
+		p.pending.Store(device, pending)
+	} else {
+		p.pending.Delete(device)
+	}
+	// A complete snapshot covers the entire stream through to, including
+	// inactive rows. Only subsequent changes belong in incremental sync.
+	if complete || lastPos == from {
 		return to
 	}
 

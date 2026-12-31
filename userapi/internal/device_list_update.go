@@ -1184,16 +1184,16 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	if err != nil {
 		return fmt.Errorf("failed to store remote device keys: %w", err)
 	}
-	err = u.db.MarkDeviceListStale(ctx, res.UserID, false)
-	if err != nil {
-		return fmt.Errorf("failed to mark device list as fresh: %w", err)
-	}
 	// A full stale-list refresh is our recovery path after missing updates, so
 	// shared users should be prompted to re-check this user's device list even
 	// if the final snapshot happens to match what was already cached locally.
 	err = u.producer.ProduceKeyChanges(keys)
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
+	}
+	err = u.db.MarkDeviceListStale(ctx, res.UserID, false)
+	if err != nil {
+		return fmt.Errorf("failed to mark device list as fresh: %w", err)
 	}
 	util.GetLogger(ctx).WithFields(logrus.Fields{
 		"user_id":      res.UserID,

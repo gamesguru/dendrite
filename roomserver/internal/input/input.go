@@ -430,8 +430,10 @@ func (w *worker) subscribe(ctx context.Context) error {
 		ackWait = jetstream.HAConsumerAckWait
 	}
 	consumerConfig := &nats.ConsumerConfig{
-		Durable:           consumer,
-		AckPolicy:         nats.AckExplicitPolicy,
+		Durable:   consumer,
+		AckPolicy: nats.AckExplicitPolicy,
+		// A pending installation must be replayed before later room input.
+		MaxAckPending:     1,
 		DeliverPolicy:     nats.DeliverAllPolicy,
 		FilterSubject:     subject,
 		AckWait:           ackWait,
@@ -444,6 +446,8 @@ func (w *worker) subscribe(ctx context.Context) error {
 		// e.g. the consumerName, which is added by NATS later. So this would result
 		// in constantly updating/recreating the consumer.
 		switch {
+		case info.Config.MaxAckPending != consumerConfig.MaxAckPending:
+			fallthrough
 		case info.Config.AckWait.Nanoseconds() != consumerConfig.AckWait.Nanoseconds():
 			// Initially we had a AckWait of 2m 10s, now we have 5m 10s, so we need to update
 			// existing consumers.

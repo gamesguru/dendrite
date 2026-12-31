@@ -80,7 +80,7 @@ const insertEventSQL = "" +
 	"id, room_id, event_id, headered_event_json, type, sender, contains_url, add_state_ids, remove_state_ids, session_id, transaction_id, exclude_from_sync, history_visibility" +
 	") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
 	"ON CONFLICT (event_id) DO UPDATE SET id = excluded.id, add_state_ids = excluded.add_state_ids, remove_state_ids = excluded.remove_state_ids " +
-	"WHERE NOT " + hasStateDeltaSQL + " " +
+	"WHERE NOT COALESCE(" + hasStateDeltaSQL + ", FALSE) " +
 	"AND (excluded.add_state_ids IS NOT NULL OR excluded.remove_state_ids IS NOT NULL)"
 
 const selectEventsSQL = "" +

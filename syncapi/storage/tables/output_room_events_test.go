@@ -210,31 +210,35 @@ func TestInsertEventPromotesBackfilledRow(t *testing.T) {
 
 		// An ordinary live event without state must not look like an applied
 		// rewrite; its first state delta still has to be written.
-		ordinary := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "ordinary"})
-		var ordinaryPos, ordinaryPromotedPos types.StreamPosition
-		require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
-			var written bool
-			var err error
-			ordinaryPos, written, err = tab.InsertEvent(ctx, txn, ordinary, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+		for _, ordinary := range []*rstypes.HeaderedEvent{
+			room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "ordinary"}),
+			room.CreateEvent(t, alice, spec.MRoomTopic, map[string]any{"topic": "visible"}, test.WithStateKey("")),
+		} {
+			var ordinaryPos, ordinaryPromotedPos types.StreamPosition
+			require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
+				var written bool
+				var err error
+				ordinaryPos, written, err = tab.InsertEvent(ctx, txn, ordinary, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+				require.NoError(t, err)
+				require.True(t, written)
+				return nil
+			}))
+			applied, err := tab.HasStateDelta(ctx, ordinary.EventID())
 			require.NoError(t, err)
-			require.True(t, written)
-			return nil
-		}))
-		applied, err := tab.HasStateDelta(ctx, ordinary.EventID())
-		require.NoError(t, err)
-		require.False(t, applied)
-		require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
-			var written bool
-			var err error
-			ordinaryPromotedPos, written, err = tab.InsertEvent(ctx, txn, ordinary, []string{ordinary.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.False(t, applied)
+			require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
+				var written bool
+				var err error
+				ordinaryPromotedPos, written, err = tab.InsertEvent(ctx, txn, ordinary, []string{ordinary.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+				require.NoError(t, err)
+				require.True(t, written)
+				require.Greater(t, ordinaryPromotedPos, ordinaryPos)
+				return nil
+			}))
+			applied, err = tab.HasStateDelta(ctx, ordinary.EventID())
 			require.NoError(t, err)
-			require.True(t, written)
-			require.Greater(t, ordinaryPromotedPos, ordinaryPos)
-			return nil
-		}))
-		applied, err = tab.HasStateDelta(ctx, ordinary.EventID())
-		require.NoError(t, err)
-		require.True(t, applied)
+			require.True(t, applied)
+		}
 	})
 }
 
