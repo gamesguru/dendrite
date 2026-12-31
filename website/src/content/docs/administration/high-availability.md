@@ -314,8 +314,8 @@ that JetStream holds unread `repaired_state` messages. Upstream's level 38
 introduced an index and can roll forward without this procedure.
 Level 41 records the consumed roomserver output sequence of join additions in
 `federationsender_join_progress`, so a redelivered leave only preserves a join
-whose restoring output has already been applied. The table is additive, older
-builds ignore it, and it rolls back to level 40.
+whose restoring output has already been applied. Queued downloaded state uses
+a format older builds cannot read, so rollback stops at level 41.
 
 Before switching from a build with the repair outbox:
 

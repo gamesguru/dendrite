@@ -55,7 +55,7 @@ func TestContractNextKeepsTheFloor(t *testing.T) {
 func TestRepairOutboxUpgradeAndRollbackPaths(t *testing.T) {
 	current := Release()
 	require.Equal(t, 1, current.UpgradeFrom)
-	require.Equal(t, 40, current.RollbackTo)
+	require.Equal(t, 41, current.RollbackTo)
 	for _, level := range []int{18, 33, 38, 39} {
 		prior := Recorded{Fingerprint: "deployment", Protocol: 1, Level: level, Floor: level}
 		require.NoError(t, current.Admit("deployment", prior))

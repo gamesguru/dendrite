@@ -121,13 +121,13 @@ var release = Contract{
 // prevents older writers from resuming delivery out of order. Level 41 records
 // the roomserver output stream sequence which consumed each join addition, so
 // a retried leave preserves only joins restored by an already consumed output.
-// The table is additive and older builds ignore it, so it rolls back to level
-// 40.
+// Queued downloaded state uses a format older builds cannot read, so rollback
+// stops at level 41.
 const (
 	repairOutboxRemovalLevel = 40
 	joinProgressLevel        = 41
 	releaseLevel             = joinProgressLevel
-	rollbackToLevel          = repairOutboxRemovalLevel
+	rollbackToLevel          = joinProgressLevel
 )
 
 // contractOverride replaces the release contract in qualification builds,

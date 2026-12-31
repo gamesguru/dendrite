@@ -283,7 +283,7 @@
     "protocol": 1,
     "level": 41,
     "upgrade_from": 1,
-    "rollback_to": 40,
+    "rollback_to": 41,
     "surface": "12d6c4918777f38d5c4898db8adb8732fbe349f9a14ba32dac399c4b9fd623ee"
   }
 ]
