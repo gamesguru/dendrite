@@ -62,7 +62,7 @@ func TestOutputRoomEventsTable(t *testing.T) {
 		events := room.Events()
 		err := sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
 			for _, ev := range events {
-				_, err := tab.InsertEvent(ctx, txn, ev, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+				_, _, err := tab.InsertEvent(ctx, txn, ev, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 				if err != nil {
 					return fmt.Errorf("failed to InsertEvent: %w", err)
 				}
@@ -88,7 +88,7 @@ func TestOutputRoomEventsTable(t *testing.T) {
 				"body": "test.txt",
 				"url":  "mxc://test.txt",
 			})
-			if _, err = tab.InsertEvent(ctx, txn, urlEv, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared); err != nil {
+			if _, _, err = tab.InsertEvent(ctx, txn, urlEv, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared); err != nil {
 				return fmt.Errorf("failed to InsertEvent: %w", err)
 			}
 			wantEventID := []string{urlEv.EventID()}
@@ -138,7 +138,7 @@ func TestReindex(t *testing.T) {
 		defer close()
 		err := sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
 			for _, ev := range room.Events() {
-				_, err := tab.InsertEvent(ctx, txn, ev, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+				_, _, err := tab.InsertEvent(ctx, txn, ev, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 				if err != nil {
 					return fmt.Errorf("failed to InsertEvent: %w", err)
 				}
@@ -166,6 +166,78 @@ func TestReindex(t *testing.T) {
 	})
 }
 
+func TestInsertEventPromotesBackfilledRow(t *testing.T) {
+	ctx := context.Background()
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		withDelta := room.CreateEvent(t, alice, spec.MRoomTopic, map[string]any{"topic": "with delta"}, test.WithStateKey(""))
+		emptyDelta := room.CreateEvent(t, alice, spec.MRoomTopic, map[string]any{"topic": "empty delta"}, test.WithStateKey(""))
+		tab, db, closeDB := newOutputRoomEventsTable(ctx, t, dbType)
+		defer closeDB()
+
+		var firstPos, promotedPos, emptyFirstPos, emptyPromotedPos types.StreamPosition
+		require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
+			var written bool
+			var err error
+			firstPos, written, err = tab.InsertEvent(ctx, txn, withDelta, nil, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			promotedPos, written, err = tab.InsertEvent(ctx, txn, withDelta, []string{withDelta.EventID()}, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			require.Greater(t, promotedPos, firstPos)
+			pos, written, err := tab.InsertEvent(ctx, txn, withDelta, []string{withDelta.EventID()}, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.False(t, written, "a redelivered state delta must keep the existing row")
+			require.Equal(t, promotedPos, pos)
+
+			emptyFirstPos, written, err = tab.InsertEvent(ctx, txn, emptyDelta, nil, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			emptyPromotedPos, written, err = tab.InsertEvent(ctx, txn, emptyDelta, []string{}, nil, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			require.Greater(t, emptyPromotedPos, emptyFirstPos)
+			return nil
+		}))
+
+		for _, eventID := range []string{withDelta.EventID(), emptyDelta.EventID()} {
+			applied, err := tab.HasStateDelta(ctx, eventID)
+			require.NoError(t, err)
+			require.True(t, applied)
+		}
+
+		// An ordinary live event without state must not look like an applied
+		// rewrite; its first state delta still has to be written.
+		ordinary := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "ordinary"})
+		var ordinaryPos, ordinaryPromotedPos types.StreamPosition
+		require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
+			var written bool
+			var err error
+			ordinaryPos, written, err = tab.InsertEvent(ctx, txn, ordinary, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			return nil
+		}))
+		applied, err := tab.HasStateDelta(ctx, ordinary.EventID())
+		require.NoError(t, err)
+		require.False(t, applied)
+		require.NoError(t, sqlutil.WithTransaction(db, func(txn *sql.Tx) error {
+			var written bool
+			var err error
+			ordinaryPromotedPos, written, err = tab.InsertEvent(ctx, txn, ordinary, []string{ordinary.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			require.True(t, written)
+			require.Greater(t, ordinaryPromotedPos, ordinaryPos)
+			return nil
+		}))
+		applied, err = tab.HasStateDelta(ctx, ordinary.EventID())
+		require.NoError(t, err)
+		require.True(t, applied)
+	})
+}
+
 // SelectRecentEvents takes a list of rooms and a flag choosing whether events
 // excluded from sync are returned. Both queries must accept the room list, which
 // the PostgreSQL query used when the flag is false once did not.
@@ -189,7 +261,7 @@ func TestSelectRecentEventsExcludedFromSync(t *testing.T) {
 				ev      *rstypes.HeaderedEvent
 				exclude bool
 			}{{visible, false}, {hidden, true}, {other, false}} {
-				pos, err := tab.InsertEvent(ctx, txn, tc.ev, nil, nil, nil, tc.exclude, gomatrixserverlib.HistoryVisibilityShared)
+				pos, _, err := tab.InsertEvent(ctx, txn, tc.ev, nil, nil, nil, tc.exclude, gomatrixserverlib.HistoryVisibilityShared)
 				if err != nil {
 					return err
 				}

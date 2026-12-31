@@ -58,7 +58,16 @@ CREATE INDEX IF NOT EXISTS syncapi_output_room_events_add_state_ids_idx ON synca
 CREATE INDEX IF NOT EXISTS syncapi_output_room_events_remove_state_ids_idx ON syncapi_output_room_events ((remove_state_ids IS NOT NULL));
 `
 
-const hasStateDeltaSQL = "(COALESCE(add_state_ids, '') != '' OR COALESCE(remove_state_ids, '') != '')"
+// Older backfills stored two empty strings. A rewrite with no changes stores
+// an empty JSON array, which is non-empty text, while absent lists are now
+// stored as NULL. Rewrites written before that marker existed also used two
+// empty strings, but live ones were state events and state downloads use the
+// local download event type. Do not mistake an old backfill or an ordinary
+// live event for an applied rewrite.
+const hasStateDeltaSQL = "(COALESCE(add_state_ids, '') != '' OR COALESCE(remove_state_ids, '') != '' " +
+	"OR (add_state_ids = '' AND remove_state_ids = '' " +
+	"AND (exclude_from_sync = FALSE OR type = 'org.matrix.zendrite.state_download') " +
+	"AND (type = 'org.matrix.zendrite.state_download' OR json_type(headered_event_json, '$.state_key') IS NOT NULL)))"
 
 // The exclusion marker is decided by the first write of an event and is kept
 // on conflict. A backfill write replaying an event that is already live must
@@ -72,7 +81,7 @@ const insertEventSQL = "" +
 	") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
 	"ON CONFLICT (event_id) DO UPDATE SET id = excluded.id, add_state_ids = excluded.add_state_ids, remove_state_ids = excluded.remove_state_ids " +
 	"WHERE NOT " + hasStateDeltaSQL + " " +
-	"AND (excluded.add_state_ids != '' OR excluded.remove_state_ids != '')"
+	"AND (excluded.add_state_ids IS NOT NULL OR excluded.remove_state_ids IS NOT NULL)"
 
 const selectEventsSQL = "" +
 	"SELECT event_id, id, headered_event_json, session_id, exclude_from_sync, transaction_id, history_visibility FROM syncapi_output_room_events WHERE event_id IN ($1)"
@@ -329,15 +338,15 @@ func (s *outputRoomEventsStatements) SelectStateInRange(
 			streamPos         types.StreamPosition
 			eventBytes        []byte
 			excludeFromSync   bool
-			addIDsJSON        string
-			delIDsJSON        string
+			addIDsJSON        sql.NullString
+			delIDsJSON        sql.NullString
 			historyVisibility gomatrixserverlib.HistoryVisibility
 		)
 		if err := rows.Scan(&eventID, &streamPos, &eventBytes, &excludeFromSync, &addIDsJSON, &delIDsJSON, &historyVisibility); err != nil {
 			return nil, nil, err
 		}
 
-		addIDs, delIDs, err := unmarshalStateIDs(addIDsJSON, delIDsJSON)
+		addIDs, delIDs, err := unmarshalStateIDs(addIDsJSON.String, delIDsJSON.String)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -393,11 +402,16 @@ func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID 
 	return applied, err
 }
 
+// InsertEvent inserts an event into output_room_events and returns its stream
+// position. When the event already exists without an applied state delta, a
+// write carrying state replaces that delta and moves the event to a new stream
+// position. written reports whether the row was inserted or moved; false means
+// the existing row already had its state delta applied.
 func (s *outputRoomEventsStatements) InsertEvent(
 	ctx context.Context, txn *sql.Tx,
 	event *rstypes.HeaderedEvent, addState, removeState []string,
 	transactionID *api.TransactionID, excludeFromSync bool, historyVisibility gomatrixserverlib.HistoryVisibility,
-) (types.StreamPosition, error) {
+) (types.StreamPosition, bool, error) {
 	var txnID *string
 	var sessionID *int64
 	if transactionID != nil {
@@ -416,7 +430,7 @@ func (s *outputRoomEventsStatements) InsertEvent(
 	var headeredJSON []byte
 	headeredJSON, err := json.Marshal(event)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	var addStateJSON, removeStateJSON []byte
@@ -424,18 +438,25 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		addStateJSON, err = json.Marshal(addState)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("json.Marshal(addState): %w", err)
+		return 0, false, fmt.Errorf("json.Marshal(addState): %w", err)
 	}
 	if len(removeState) > 0 {
 		removeStateJSON, err = json.Marshal(removeState)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("json.Marshal(removeState): %w", err)
+		return 0, false, fmt.Errorf("json.Marshal(removeState): %w", err)
+	}
+	var addStateValue, removeStateValue any
+	if len(addStateJSON) > 0 {
+		addStateValue = string(addStateJSON)
+	}
+	if len(removeStateJSON) > 0 {
+		removeStateValue = string(removeStateJSON)
 	}
 
 	streamPos, err := s.streamIDStatements.nextPDUID(ctx, txn)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	insertStmt := sqlutil.TxStmt(txn, s.insertEventStmt)
 	result, err := insertStmt.ExecContext(
@@ -447,19 +468,22 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		event.Type(),
 		event.UserID.String(),
 		containsURL,
-		string(addStateJSON),
-		string(removeStateJSON),
+		addStateValue,
+		removeStateValue,
 		sessionID,
 		txnID,
 		excludeFromSync,
 		historyVisibility,
 	)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	affected, err := result.RowsAffected()
-	if err != nil || affected != 0 {
-		return streamPos, err
+	if err != nil {
+		return 0, false, err
+	}
+	if affected != 0 {
+		return streamPos, true, nil
 	}
 	// The conflict did not add any state. Return the original position.
 	const query = "SELECT id FROM syncapi_output_room_events WHERE event_id = $1"
@@ -468,7 +492,10 @@ func (s *outputRoomEventsStatements) InsertEvent(
 	} else {
 		err = s.db.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
 	}
-	return streamPos, err
+	if err != nil {
+		return 0, false, err
+	}
+	return streamPos, false, nil
 }
 
 func (s *outputRoomEventsStatements) SelectRecentEvents(

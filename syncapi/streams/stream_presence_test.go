@@ -25,14 +25,21 @@ import (
 type presenceSnapshot struct {
 	storage.DatabaseTransaction
 	updates map[string]*types.PresenceInternal
+	current map[string]*types.PresenceInternal
 }
 
 func (s presenceSnapshot) PresenceAfter(context.Context, types.StreamPosition, synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {
 	return s.updates, nil
 }
 
-func (s presenceSnapshot) GetPresences(context.Context, []string) ([]*types.PresenceInternal, error) {
-	return nil, nil
+func (s presenceSnapshot) GetPresences(_ context.Context, userIDs []string) ([]*types.PresenceInternal, error) {
+	presences := make([]*types.PresenceInternal, 0, len(userIDs))
+	for _, userID := range userIDs {
+		if presence := s.current[userID]; presence != nil {
+			presences = append(presences, presence)
+		}
+	}
+	return presences, nil
 }
 
 func TestIncrementalPresenceClearAcrossPages(t *testing.T) {
@@ -66,4 +73,44 @@ func TestIncrementalPresenceClearAcrossPages(t *testing.T) {
 	var content types.PresenceClientResponse
 	require.NoError(t, json.Unmarshal(event.Content, &content))
 	require.Equal(t, &clear, content.StatusMsg)
+}
+
+func TestIncrementalPresencePendingClearBeforeJoinFillsLimit(t *testing.T) {
+	const local, remote = "@local:test", "@remote:example.org"
+	const roomID = "!room:test"
+	n := notifier.NewNotifier(nil)
+	members := []string{local, remote}
+	current := make(map[string]*types.PresenceInternal, 10)
+	req := &types.SyncRequest{
+		Device:            &userapi.Device{UserID: local, ID: "DEVICE"},
+		Response:          types.NewResponse(),
+		MembershipChanges: make(map[string]struct{}),
+	}
+	req.Filter.Presence.Limit = 10
+	for i := 0; i < 10; i++ {
+		userID := fmt.Sprintf("@joined%d:test", i)
+		members = append(members, userID)
+		req.MembershipChanges[userID] = struct{}{}
+		current[userID] = &types.PresenceInternal{
+			UserID:       userID,
+			ClientFields: types.PresenceClientResponse{Presence: "online"},
+		}
+	}
+	n.OnStateRewrite(roomID, members, types.StreamingToken{})
+	provider := &PresenceStreamProvider{notifier: n}
+	clear := ""
+	page := presenceSnapshot{
+		updates: map[string]*types.PresenceInternal{
+			remote: {
+				UserID: remote, StreamPos: 50, LastActiveTS: spec.AsTimestamp(time.Now().Add(-time.Hour)),
+				ClientFields: types.PresenceClientResponse{Presence: "offline", StatusMsg: &clear},
+			},
+		},
+		current: current,
+	}
+
+	pos := provider.IncrementalSync(t.Context(), page, req, 40, 60)
+	require.Equal(t, types.StreamPosition(50), pos)
+	require.Len(t, req.Response.Presence.Events, 10)
+	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
 }

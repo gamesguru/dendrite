@@ -636,7 +636,24 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	if rewritesState {
 		s.notifier.OnStateRewrite(roomID, joinedUsers, pos)
 	} else {
-		s.notifier.OnNewEvent(ctx, ev, roomID, nil, pos)
+		notifyEvent := ev
+		if ev.Type() == spec.MRoomMember && ev.StateKey() != nil {
+			stateKey := *ev.StateKey()
+			if ev.StateKeyResolved != nil {
+				stateKey = *ev.StateKeyResolved
+			}
+			current, lookupErr := s.db.NewDatabaseReader(ctx).GetStateEvent(ctx, roomID, ev.Type(), stateKey)
+			if lookupErr != nil {
+				return fmt.Errorf("check current membership for %s: %w", ev.EventID(), lookupErr)
+			}
+			if current == nil || current.EventID() != ev.EventID() {
+				// A retried membership event can arrive after a later
+				// membership change. Do not let the old membership overwrite
+				// the notifier's joined-user cache.
+				notifyEvent = nil
+			}
+		}
+		s.notifier.OnNewEvent(ctx, notifyEvent, roomID, nil, pos)
 	}
 	notifyRegion.EndRegion()
 

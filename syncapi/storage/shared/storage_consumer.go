@@ -491,7 +491,7 @@ func (d *Database) writeEvent(
 				return err
 			}
 		}
-		pos, err := d.OutputEvents.InsertEvent(
+		pos, written, err := d.OutputEvents.InsertEvent(
 			ctx, txn, ev, addStateEventIDs, removeStateEventIDs, transactionID, excludeFromSync, historyVisibility,
 		)
 		if err != nil {
@@ -551,6 +551,12 @@ func (d *Database) writeEvent(
 
 		if len(addStateEvents) == 0 && len(removeStateEventIDs) == 0 {
 			// Nothing to do, the event may have just been a message event.
+			return nil
+		}
+		if !written {
+			// The event already had its state delta applied when it was first
+			// written. Reapplying this delivery would overwrite later changes
+			// such as a membership event that arrived after it.
 			return nil
 		}
 		for i := range addStateEvents {

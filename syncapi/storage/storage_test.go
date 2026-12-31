@@ -73,6 +73,85 @@ func TestWriteEvents(t *testing.T) {
 	})
 }
 
+func TestWriteEventRedeliveryDoesNotOverwriteLaterState(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		bob := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		bobJoin := room.CreateAndInsert(t, bob, spec.MRoomMember,
+			map[string]any{"membership": spec.Join}, test.WithStateKey(bob.ID))
+		bobLeave := room.CreateAndInsert(t, bob, spec.MRoomMember,
+			map[string]any{"membership": spec.Leave}, test.WithStateKey(bob.ID))
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+
+		write := func(ev *rstypes.HeaderedEvent, remove []string) types.StreamPosition {
+			pos, err := db.WriteEvent(ctx, ev, []*rstypes.HeaderedEvent{ev},
+				[]string{ev.EventID()}, remove, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			require.NoError(t, err)
+			return pos
+		}
+		joinPos := write(bobJoin, nil)
+		leavePos := write(bobLeave, []string{bobJoin.EventID()})
+		require.Greater(t, leavePos, joinPos)
+		redeliveredPos := write(bobJoin, nil)
+		require.Equal(t, joinPos, redeliveredPos)
+
+		reader := db.NewDatabaseReader(ctx)
+		state, err := reader.GetStateEvent(ctx, room.ID, spec.MRoomMember, bob.ID)
+		require.NoError(t, err)
+		require.NotNil(t, state)
+		require.Equal(t, bobLeave.EventID(), state.EventID(), "redelivering the join must not undo the leave")
+	})
+}
+
+func TestWriteEventPromotesBackfilledStateEventAndCleansTopology(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		alice := test.NewUser(t)
+		room := test.NewRoom(t, alice)
+		oldTopic := room.CreateAndInsert(t, alice, spec.MRoomTopic,
+			map[string]any{"topic": "old"}, test.WithStateKey(""))
+		newTopic := room.CreateAndInsert(t, alice, spec.MRoomTopic,
+			map[string]any{"topic": "new"}, test.WithStateKey(""))
+		db, closeDB := MustCreateDatabase(t, dbType)
+		defer closeDB()
+
+		_, err := db.WriteEvent(ctx, oldTopic, []*rstypes.HeaderedEvent{oldTopic},
+			[]string{oldTopic.EventID()}, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+		require.NoError(t, err)
+		backfillPos, err := db.WriteEvent(ctx, newTopic, nil, []string{}, []string{}, nil, true, gomatrixserverlib.HistoryVisibilityShared)
+		require.NoError(t, err)
+		before, err := db.NewDatabaseReader(ctx).EventPositionInTopology(ctx, newTopic.EventID())
+		require.NoError(t, err)
+		require.Equal(t, backfillPos, before.PDUPosition)
+
+		pos, err := db.WriteEvent(ctx, newTopic, []*rstypes.HeaderedEvent{newTopic},
+			[]string{newTopic.EventID()}, []string{oldTopic.EventID()}, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+		require.NoError(t, err)
+		require.Greater(t, pos, backfillPos)
+		after, err := db.NewDatabaseReader(ctx).EventPositionInTopology(ctx, newTopic.EventID())
+		require.NoError(t, err)
+		require.Equal(t, pos, after.PDUPosition)
+		state, err := db.NewDatabaseReader(ctx).GetStateEvent(ctx, room.ID, spec.MRoomTopic, "")
+		require.NoError(t, err)
+		require.NotNil(t, state)
+		require.Equal(t, newTopic.EventID(), state.EventID())
+
+		tx, err := db.NewDatabaseTransaction(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tx.Rollback()) }()
+		var count int
+		var maxStreamPosition types.StreamPosition
+		err = tx.DB.QueryRowContext(ctx,
+			"SELECT count(*), MAX(stream_position) FROM syncapi_output_room_events_topology WHERE event_id = $1",
+			newTopic.EventID(),
+		).Scan(&count, &maxStreamPosition)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.Equal(t, pos, maxStreamPosition)
+	})
+}
+
 func TestContextUsesTopologyOrder(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		alice := test.NewUser(t)

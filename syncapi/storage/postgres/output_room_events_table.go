@@ -81,8 +81,13 @@ CREATE INDEX IF NOT EXISTS syncapi_output_room_events_recent_events_idx ON synca
 
 // Older backfills stored two empty arrays. A rewrite with no changes stores
 // an empty additions array and NULL removals so it can be recognized on replay.
+// Rewrites written before that marker existed also used two empty arrays, but
+// live ones were not excluded from sync and state downloads use the local
+// download event type. Do not mistake an old backfill for an applied rewrite.
 const hasStateDeltaSQL = `(cardinality(syncapi_output_room_events.add_state_ids) > 0 OR cardinality(syncapi_output_room_events.remove_state_ids) > 0
-	OR (syncapi_output_room_events.add_state_ids IS NOT NULL AND syncapi_output_room_events.remove_state_ids IS NULL))`
+	OR (syncapi_output_room_events.add_state_ids IS NOT NULL AND syncapi_output_room_events.remove_state_ids IS NULL)
+	OR (syncapi_output_room_events.add_state_ids IS NOT NULL AND syncapi_output_room_events.remove_state_ids IS NOT NULL
+		AND (syncapi_output_room_events.exclude_from_sync = FALSE OR syncapi_output_room_events.type = 'org.matrix.zendrite.state_download')))`
 
 // The exclusion marker is decided by the first write of an event and is kept
 // on conflict. A backfill write replaying an event that is already live must
@@ -540,11 +545,16 @@ func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID 
 	return applied, err
 }
 
+// InsertEvent inserts an event into output_room_events and returns its stream
+// position. When the event already exists without an applied state delta, a
+// write carrying state replaces that delta and moves the event to a new stream
+// position. written reports whether the row was inserted or moved; false means
+// the existing row already had its state delta applied.
 func (s *outputRoomEventsStatements) InsertEvent(
 	ctx context.Context, txn *sql.Tx,
 	event *rstypes.HeaderedEvent, addState, removeState []string,
 	transactionID *api.TransactionID, excludeFromSync bool, historyVisibility gomatrixserverlib.HistoryVisibility,
-) (streamPos types.StreamPosition, err error) {
+) (streamPos types.StreamPosition, written bool, err error) {
 	var txnID *string
 	var sessionID *int64
 	if transactionID != nil {
@@ -586,16 +596,23 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		historyVisibility,
 		event.OriginServerTS(),
 	).Scan(&streamPos)
-	if errors.Is(err, sql.ErrNoRows) {
-		// The conflict did not add any state. Return the original position.
-		const query = "SELECT id FROM syncapi_output_room_events WHERE event_id = $1"
-		if txn != nil {
-			err = txn.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
-		} else {
-			err = s.db.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
-		}
+	if err == nil {
+		return streamPos, true, nil
 	}
-	return
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, err
+	}
+	// The conflict did not add any state. Return the original position.
+	const query = "SELECT id FROM syncapi_output_room_events WHERE event_id = $1"
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return streamPos, false, nil
 }
 
 // selectRecentEvents returns the most recent events in the given room, up to a maximum of 'limit'.

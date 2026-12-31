@@ -56,6 +56,11 @@ type Events interface {
 	SelectEventsByTimestamp(ctx context.Context, txn *sql.Tx, roomID string, timestamp int64, afterID types.StreamPosition, backwards bool, limit int) ([]types.StreamEvent, error)
 	SelectStateInRange(ctx context.Context, txn *sql.Tx, r types.Range, stateFilter *synctypes.StateFilter, roomIDs []string) (map[string]map[string]bool, map[string]types.StreamEvent, error)
 	SelectMaxEventID(ctx context.Context, txn *sql.Tx) (id int64, err error)
+	// InsertEvent inserts an event into output_room_events and returns its
+	// stream position. When the event already exists without an applied state
+	// delta, a write carrying state replaces that delta and moves the event to
+	// a new stream position. written reports whether the row was inserted or
+	// moved; false means the existing row already had its state delta applied.
 	InsertEvent(
 		ctx context.Context, txn *sql.Tx,
 		event *rstypes.HeaderedEvent,
@@ -63,7 +68,7 @@ type Events interface {
 		transactionID *api.TransactionID,
 		excludeFromSync bool,
 		historyVisibility gomatrixserverlib.HistoryVisibility,
-	) (streamPos types.StreamPosition, err error)
+	) (streamPos types.StreamPosition, written bool, err error)
 	// SelectRecentEvents returns events between the two stream positions: exclusive of low and inclusive of high.
 	// If onlySyncEvents has a value of true, only returns the events that aren't marked as to exclude from sync.
 	// Returns up to `limit` events. Returns `limited=true` if there are more events in this range but we hit the `limit`.

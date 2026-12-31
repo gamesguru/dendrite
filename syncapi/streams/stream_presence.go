@@ -109,9 +109,20 @@ func (p *PresenceStreamProvider) IncrementalSync(
 		}
 	}
 	// Apply the client limit in stream order so a later update cannot
-	// advance the token past a clear that has yet to be sent.
+	// advance the token past a clear that has yet to be sent. Membership
+	// snapshots have no stream position; keep them after real updates so a
+	// room join cannot fill the limit before a pending clear is delivered.
 	slices.SortFunc(ordered, func(a, b *types.PresenceInternal) int {
-		return cmp.Compare(a.StreamPos, b.StreamPos)
+		switch {
+		case a.StreamPos == 0 && b.StreamPos == 0:
+			return cmp.Compare(a.UserID, b.UserID)
+		case a.StreamPos == 0:
+			return 1
+		case b.StreamPos == 0:
+			return -1
+		default:
+			return cmp.Compare(a.StreamPos, b.StreamPos)
+		}
 	})
 	sharedUsers := p.notifier.SharedUsersForCandidates(req.Device.UserID, presenceUsers)
 	partialStateSharedUsers := p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)

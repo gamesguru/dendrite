@@ -54,7 +54,7 @@ func TestTopologyLiveStartPosition(t *testing.T) {
 		evs := room.Events()
 		require.GreaterOrEqual(t, len(evs), 4)
 		insert := func(txn *sql.Tx, i int, exclude bool) {
-			pos, err := events.InsertEvent(ctx, txn, evs[i], nil, nil, nil, exclude, gomatrixserverlib.HistoryVisibilityShared)
+			pos, _, err := events.InsertEvent(ctx, txn, evs[i], nil, nil, nil, exclude, gomatrixserverlib.HistoryVisibilityShared)
 			require.NoError(t, err)
 			_, err = topology.InsertEventInTopology(ctx, txn, evs[i], pos)
 			require.NoError(t, err)
@@ -77,7 +77,7 @@ func TestTopologyLiveStartPosition(t *testing.T) {
 			// A backfilled message can have a very low topological position but
 			// must not drag the state boundary below a later live state event.
 			message := room.CreateEvent(t, alice, "m.room.message", map[string]any{"body": "old"}, test.WithDepth(1), test.WithPrevEvents(evs[0].EventID()))
-			pos, err := events.InsertEvent(ctx, txn, message, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			pos, _, err := events.InsertEvent(ctx, txn, message, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 			require.NoError(t, err)
 			_, err = topology.InsertEventInTopology(ctx, txn, message, pos)
 			require.NoError(t, err)
@@ -100,7 +100,7 @@ func TestTopologyLiveStartPosition(t *testing.T) {
 			// accepts. A delivered state event carrying one must still establish
 			// the live start instead of failing the whole query.
 			escaped := room.CreateEvent(t, alice, "m.test.state", map[string]any{"body": "before\x00after"}, test.WithStateKey(""), test.WithDepth(1))
-			pos, err = events.InsertEvent(ctx, txn, escaped, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			pos, _, err = events.InsertEvent(ctx, txn, escaped, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 			require.NoError(t, err)
 			_, err = topology.InsertEventInTopology(ctx, txn, escaped, pos)
 			require.NoError(t, err)
