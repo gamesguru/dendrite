@@ -38,6 +38,8 @@ var (
 	inputRetryBudget = 2 * time.Minute
 )
 
+var errPostCommitACL = errors.New("committed state reloaded but ACL cache update failed")
+
 // processInput processes an input from the room's queue, retrying it while it
 // fails because this server's own database, broker or HA ownership is
 // unavailable, as during a PostgreSQL failover.
@@ -135,16 +137,37 @@ func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, inpu
 	}
 
 	// Still on the room worker, after commit and before the next room input.
-	acl, err := w.r.DB.GetStateEvent(ctx, w.roomID, acls.MRoomServerACL, "")
-	if err != nil {
-		return fmt.Errorf("reload committed ACL: %w", err)
+	// A failed reload must not be acknowledged: the committed ACL would stay
+	// missing from the cache until another event happened to refresh it.
+	giveUp := time.Now().Add(inputRetryBudget)
+	delay = inputRetryBaseDelay
+	for {
+		if err := jetstream.AwaitOwnership(ctx, jetstream.OwnershipOf(w.r.JetStream)); err != nil {
+			return fmt.Errorf("%w: %w", errPostCommitACL, err)
+		}
+		acl, err := w.r.DB.GetStateEvent(ctx, w.roomID, acls.MRoomServerACL, "")
+		if err == nil {
+			if acl != nil {
+				w.r.ACLs.OnServerACLUpdate(tables.StrippedEvent{
+					RoomID: w.roomID, EventType: acls.MRoomServerACL, ContentValue: string(acl.Content()),
+				})
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().Add(delay).After(giveUp) {
+			return fmt.Errorf("%w: %w", errPostCommitACL, err)
+		}
+		logrus.WithError(err).WithField("room_id", w.roomID).
+			Warn("Failed to reload committed ACL, retrying before acknowledging state installation")
+		if !process.Sleep(ctx, delay) {
+			return ctx.Err()
+		}
+		_ = msg.InProgress()
+		delay = min(2*delay, inputRetryMaxDelay) //nolint:mnd // Exponential backoff.
 	}
-	if acl != nil {
-		w.r.ACLs.OnServerACLUpdate(tables.StrippedEvent{
-			RoomID: w.roomID, EventType: acls.MRoomServerACL, ContentValue: string(acl.Content()),
-		})
-	}
-	return nil
 }
 
 // retryWhileUnavailable calls attempt until it succeeds, fails for a reason

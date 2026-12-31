@@ -267,6 +267,14 @@ func (n *Notifier) OnNewNotificationData(
 	n._wakeupUsers([]string{userID}, nil, n.currPos)
 }
 
+// OnPendingPresence wakes a device that still has presence snapshots waiting
+// from an earlier response, without advancing the sync position.
+func (n *Notifier) OnPendingPresence(userID, deviceID string) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n._wakeupUserDevice(userID, []string{deviceID}, n.currPos)
+}
+
 func (n *Notifier) OnNewPresence(
 	ctx context.Context, posUpdate types.StreamingToken, userID string,
 ) {

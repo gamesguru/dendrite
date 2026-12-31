@@ -1187,7 +1187,16 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	// A full stale-list refresh is our recovery path after missing updates, so
 	// shared users should be prompted to re-check this user's device list even
 	// if the final snapshot happens to match what was already cached locally.
-	err = u.producer.ProduceKeyChanges(keys)
+	// An empty list still has to announce that the user's devices are gone.
+	announcements := keys
+	if len(announcements) == 0 {
+		announcements = []api.DeviceMessage{{
+			Type:       api.TypeDeviceKeyUpdate,
+			StreamID:   res.StreamID,
+			DeviceKeys: &api.DeviceKeys{UserID: res.UserID},
+		}}
+	}
+	err = u.producer.ProduceKeyChanges(announcements)
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
 	}

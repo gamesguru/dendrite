@@ -49,6 +49,13 @@ func (p *PresenceStreamProvider) Setup(
 	p.latest = id
 }
 
+// HasPending reports whether this device still has presence snapshots that
+// did not fit in an earlier response and are waiting to be sent.
+func (p *PresenceStreamProvider) HasPending(userID, deviceID string) bool {
+	_, ok := p.pending.Load([2]string{userID, deviceID})
+	return ok
+}
+
 func (p *PresenceStreamProvider) CompleteSync(
 	ctx context.Context,
 	snapshot storage.DatabaseTransaction,
@@ -222,6 +229,9 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 
 	if len(pending) > 0 {
 		p.pending.Store(device, pending)
+		if p.notifier != nil {
+			p.notifier.OnPendingPresence(device[0], device[1])
+		}
 	} else {
 		p.pending.Delete(device)
 	}

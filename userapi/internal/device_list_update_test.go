@@ -1182,3 +1182,20 @@ func TestDeviceListUpdater_UnPartialStatedDropsListsOfThoseNoLongerJoined(t *tes
 	assert.False(t, dropped, "a user who turned out not to be in the room is fetched again")
 	assert.False(t, db.staleUsers[stayer], "a later joiner who is still joined stays current")
 }
+
+func TestDeviceListUpdaterEmptyRemoteListAnnouncesDeletion(t *testing.T) {
+	const userID = "@derek:remote.test"
+	db := &mockDeviceListUpdaterDatabase{staleUsers: map[string]bool{userID: true}}
+	producer := &mockKeyChangeProducer{}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, producer, nil, 1, nil, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+
+	require.NoError(t, updater.updateDeviceList(&fclient.RespUserDevices{UserID: userID, StreamID: 3}))
+	require.Len(t, producer.events, 1, "an empty remote device list must still announce the change")
+	event := producer.events[0]
+	require.Equal(t, userID, event.UserID)
+	require.NotNil(t, event.DeviceKeys)
+	require.Equal(t, userID, event.UserID)
+	require.Empty(t, event.KeyJSON)
+	require.EqualValues(t, 3, event.StreamID)
+	require.False(t, db.isStale(userID))
+}

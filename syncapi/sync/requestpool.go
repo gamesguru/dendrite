@@ -917,6 +917,13 @@ func (rp *RequestPool) shouldReturnImmediately(syncReq *types.SyncRequest, curre
 	if currentPos.IsAfter(syncReq.Since) || syncReq.Timeout == 0 || syncReq.WantFullState {
 		return true
 	}
+	if rp.streams != nil && syncReq.Device != nil {
+		if pending, ok := rp.streams.PresenceStreamProvider.(interface {
+			HasPending(userID, deviceID string) bool
+		}); ok && pending.HasPending(syncReq.Device.UserID, syncReq.Device.ID) {
+			return true
+		}
+	}
 	return false
 }
 
