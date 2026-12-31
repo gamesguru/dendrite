@@ -93,29 +93,43 @@ func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, ro
 	).Scan(&previous, &previousSeq)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		// Old join-progress rows predate stream incarnations and cannot be
-		// compared with this stream. The offline upgrade drains them first.
-		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
+		result, insertErr := txn.ExecContext(ctx,
+			`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3) ON CONFLICT (room_id) DO NOTHING`,
+			roomID, incarnation, sequence)
+		if insertErr != nil {
+			return 0, insertErr
+		}
+		inserted, insertErr := result.RowsAffected()
+		if insertErr != nil {
+			return 0, insertErr
+		}
+		if inserted != 0 {
+			// Old join-progress rows cannot be compared with this stream.
+			_, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID)
+			return sequence, err
+		}
+		// A concurrent writer inserted the row. Compare its committed progress.
+		if err = txn.QueryRowContext(ctx,
+			`SELECT stream_incarnation,stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`, roomID,
+		).Scan(&previous, &previousSeq); err != nil {
 			return 0, err
 		}
-		_, err = txn.ExecContext(ctx,
-			`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3)`,
-			roomID, incarnation, sequence)
-		return sequence, err
 	case err != nil:
 		return 0, err
+	}
+	switch {
 	case previous != incarnation:
 		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
 			return 0, err
 		}
 		_, err = txn.ExecContext(ctx,
-			`UPDATE federationsender_room_stream_progress SET stream_incarnation=$2,stream_seq=$3 WHERE room_id=$1`,
-			roomID, incarnation, sequence)
+			`UPDATE federationsender_room_stream_progress SET stream_incarnation=$1,stream_seq=$2 WHERE room_id=$3`,
+			incarnation, sequence, roomID)
 		return sequence, err
 	case sequence > previousSeq:
 		_, err = txn.ExecContext(ctx,
-			`UPDATE federationsender_room_stream_progress SET stream_seq=$2 WHERE room_id=$1`,
-			roomID, sequence)
+			`UPDATE federationsender_room_stream_progress SET stream_seq=$1 WHERE room_id=$2`,
+			sequence, roomID)
 		return sequence, err
 	default:
 		return previousSeq, nil

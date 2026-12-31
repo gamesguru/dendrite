@@ -504,11 +504,22 @@ func (s *OutputRoomEventConsumer) outputStreamIncarnation(ctx context.Context) (
 	if s.jetstream == nil || s.topic == "" {
 		return "", nil
 	}
-	info, err := s.jetstream.StreamInfo(s.topic, nats.Context(ctx))
-	if err != nil {
-		return "", err
+	for {
+		info, err := s.jetstream.StreamInfo(s.topic, nats.Context(ctx))
+		if err == nil {
+			return info.Created.UTC().Format(time.RFC3339Nano), nil
+		}
+		if !errors.Is(err, nats.ErrNoResponders) && !errors.Is(err, nats.ErrConnectionClosed) {
+			return "", err
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return info.Created.UTC().Format(time.RFC3339Nano), nil
 }
 
 // overtakenRewrite preserves later joins only if their output has already

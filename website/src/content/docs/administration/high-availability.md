@@ -319,9 +319,12 @@ a format older builds cannot read, so rollback stops at level 41.
 Level 42 records the `OutputRoomEvent` stream incarnation with each room's
 consumed sequence, so progress from an earlier stream cannot suppress a removal
 after stream recreation. Upgrading from level 41 or earlier requires an offline
-upgrade: before stopping the old build, drain `OutputRoomEvent` so the
-federation consumer has no pending or unacknowledged messages, then reset
-compatibility as described under [offline upgrades](#offline-upgrades). Those
+upgrade: pause incoming traffic, then drain `OutputRoomEvent` while the old
+build is running until both the sync and federation consumers report zero
+pending and zero unacknowledged messages. Stop all old writers and check both
+consumers again. Reset compatibility as described under [offline upgrades](#offline-upgrades)
+only if both still report zero pending and zero unacknowledged messages. If work
+remains, restart the old build and repeat the drain and checks. Those
 builds may have restored joins before join progress existed. A level-41 writer
 does not update the incarnation record, so rollback stops at level 42 as well.
 
