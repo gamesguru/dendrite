@@ -548,7 +548,7 @@ func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID 
 // InsertEvent inserts an event into output_room_events and returns its stream
 // position. When the event already exists without an applied state delta, a
 // write carrying state replaces that delta and moves the event to a new stream
-// position. written reports whether the row was inserted or moved; false means
+// position. Written reports whether the row was inserted or moved; false means
 // the existing row already had its state delta applied.
 func (s *outputRoomEventsStatements) InsertEvent(
 	ctx context.Context, txn *sql.Tx,

@@ -120,10 +120,12 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 	if !complete {
 		getPresenceForUsers, err = p.getNeededUsersFromRequest(ctx, req, presences)
 		if ids, ok := p.pending.Load(device); ok {
-			for _, id := range ids.([]string) {
-				deferred[id] = true
-				if _, exists := presences[id]; !exists {
-					getPresenceForUsers = append(getPresenceForUsers, id)
+			if pendingIDs, ok := ids.([]string); ok {
+				for _, id := range pendingIDs {
+					deferred[id] = true
+					if _, exists := presences[id]; !exists {
+						getPresenceForUsers = append(getPresenceForUsers, id)
+					}
 				}
 			}
 		}

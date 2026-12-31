@@ -49,8 +49,10 @@ func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.Jo
 		old = append(old, types.JoinedHost{MemberEventID: id, ServerName: name})
 	}
 	if s.removed == nil {
-		s.progress = make(map[string]uint64)
 		s.removed = make(map[string]bool)
+	}
+	if s.progress == nil {
+		s.progress = make(map[string]uint64)
 	}
 	remove = slices.DeleteFunc(remove, func(id string) bool { return s.progress[id] > sequence })
 	for _, host := range add {
@@ -226,6 +228,7 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 	reset := func() {
 		db.hosts = map[string]spec.ServerName{creatorJoinID: "test", otherJoin.EventID(): "other.example"}
 		db.removed = nil
+		db.progress = nil
 	}
 
 	// The user joined, changed their name and left before the join is retried.
