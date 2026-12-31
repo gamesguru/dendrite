@@ -102,9 +102,11 @@ type DownloadedState struct {
 // SetDownloadedState interns event IDs across anchors. Adjacent references
 // coalesce so identical responses need just one range per anchor.
 func (e *InputRoomEvent) SetDownloadedState(responses []DownloadedState) {
+	const minResponsesToIntern = 2
+
 	e.DownloadedEventIDs = nil
 	e.DownloadedState = responses
-	if len(responses) < 2 {
+	if len(responses) < minResponsesToIntern {
 		return
 	}
 	indices := make(map[string]int)

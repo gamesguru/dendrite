@@ -70,8 +70,15 @@ func (r *Inputer) InstallDownloadedState(
 	return err
 }
 
-func (r *Inputer) applyDownloadedState(ctx context.Context, updater *shared.RoomUpdater, roomInfo *types.RoomInfo,
-	notification *types.HeaderedEvent, responses []api.DownloadedState, limit int64, publishing *bool) error {
+func (r *Inputer) applyDownloadedState(
+	ctx context.Context,
+	updater *shared.RoomUpdater,
+	roomInfo *types.RoomInfo,
+	notification *types.HeaderedEvent,
+	responses []api.DownloadedState,
+	limit int64,
+	publishing *bool,
+) error {
 	// Read, merge and install the downloaded state under the same room
 	// updater ordering, so a newer committed value is never replaced and no
 	// second database connection is needed while the updater holds one.
