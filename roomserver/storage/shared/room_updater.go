@@ -8,6 +8,7 @@ import (
 
 	"github.com/gamesguru/gomatrixserverlib"
 
+	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
 
@@ -81,6 +82,30 @@ func (u *RoomUpdater) finish() {
 		u.release()
 		u.release = nil
 	}
+}
+
+// WithRepairTransaction stages invite transitions and state changes together.
+// PostgreSQL already holds a transaction. SQLite normally commits each write
+// separately, which would lose invite outputs on rollback or redelivery.
+func (u *RoomUpdater) WithRepairTransaction(apply func(*RoomUpdater) error) error {
+	if u.txn != nil {
+		return apply(u)
+	}
+	d := u.d
+	return d.Writer.Do(d.DB, nil, func(tx *sql.Tx) error {
+		// The outer writer already serializes SQLite. Nested writes must use
+		// its transaction without taking the same writer lock again.
+		scoped := *u
+		scoped.txn = tx
+		scoped.d = &Database{
+			DB: d.DB, EventDatabase: d.EventDatabase, Cache: d.Cache, Writer: sqlutil.NewDummyWriter(),
+			RoomsTable: d.RoomsTable, StateSnapshotTable: d.StateSnapshotTable,
+			StateBlockTable: d.StateBlockTable, StateHAMTTable: d.StateHAMTTable,
+			MembershipTable: d.MembershipTable, InvitesTable: d.InvitesTable,
+		}
+		scoped.d.EventDatabase.Writer = scoped.d.Writer
+		return apply(&scoped)
+	})
 }
 
 // Implements sqlutil.Transaction.

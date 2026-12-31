@@ -504,22 +504,25 @@ func (rp *RequestPool) OnIncomingSyncRequest(req *http.Request, device *userapi.
 				}
 			}
 
-			select {
-			case <-syncReq.Context.Done(): // Caller gave up
-				return giveup()
+			notify := userStreamListener.GetNotifyChannel(syncReq.Since)
+			if !rp.shouldReturnImmediately(syncReq, currentPos) {
+				select {
+				case <-syncReq.Context.Done(): // Caller gave up
+					return giveup()
 
-			case <-timer.C: // Timeout reached
-				return giveup()
+				case <-timer.C: // Timeout reached
+					return giveup()
 
-			// A planned handover answers now, as if the timeout had been
-			// reached, so the client's next sync reaches the successor
-			// instead of being cut when this owner stops.
-			case <-process.Quiescing(syncReq.Context):
-				return giveup()
+				// A planned handover answers now, as if the timeout had been
+				// reached, so the client's next sync reaches the successor
+				// instead of being cut when this owner stops.
+				case <-process.Quiescing(syncReq.Context):
+					return giveup()
 
-			case <-userStreamListener.GetNotifyChannel(syncReq.Since):
-				currentPos.ApplyUpdates(userStreamListener.GetSyncPosition())
-				syncReq.Log.WithField("currentPos", currentPos).Debugln("Responding to sync after wake-up")
+				case <-notify:
+					currentPos.ApplyUpdates(userStreamListener.GetSyncPosition())
+					syncReq.Log.WithField("currentPos", currentPos).Debugln("Responding to sync after wake-up")
+				}
 			}
 		} else {
 			syncReq.Log.WithField("currentPos", currentPos).Debugln("Responding to sync immediately")

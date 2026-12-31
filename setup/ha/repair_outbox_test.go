@@ -73,7 +73,7 @@ func TestLegacyRepairOutboxRefusesRollingUpgrade(t *testing.T) {
 			require.NoError(t, activateErr)
 			release()
 			require.NoError(t, conn.QueryRow(t.Context(), "SELECT level, floor FROM zendrite_ha_compatibility").Scan(&level, &floor))
-			require.Equal(t, []int{40, 40}, []int{level, floor})
+			require.Equal(t, []int{Release().Level, Release().RollbackTo}, []int{level, floor})
 		})
 	}
 }

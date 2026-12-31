@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"sync"
 	"time"
@@ -30,8 +31,9 @@ type PresenceStreamProvider struct {
 	cache sync.Map
 	// Overflow snapshots have no incremental cursor. Retain only user IDs
 	// and recheck both current presence and room sharing on the next sync.
-	pending  sync.Map // [2]string{user, device} -> []string
-	notifier *notifier.Notifier
+	pendingLocks [128]sync.Mutex
+	pending      sync.Map // [2]string{user, device} -> []string
+	notifier     *notifier.Notifier
 }
 
 func (p *PresenceStreamProvider) Setup(
@@ -56,11 +58,22 @@ func (p *PresenceStreamProvider) HasPending(userID, deviceID string) bool {
 	return ok
 }
 
+var presenceSeed = maphash.MakeSeed()
+
+// Serialize the snapshot read and queue replacement for each device.
+func (p *PresenceStreamProvider) lockDevice(req *types.SyncRequest) func() {
+	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % uint64(len(p.pendingLocks))
+	lock := &p.pendingLocks[index]
+	lock.Lock()
+	return lock.Unlock
+}
+
 func (p *PresenceStreamProvider) CompleteSync(
 	ctx context.Context,
 	snapshot storage.DatabaseTransaction,
 	req *types.SyncRequest,
 ) types.StreamPosition {
+	defer p.lockDevice(req)()
 	to := p.LatestPosition(ctx)
 	const activeWindow = 5 * time.Minute
 	presences, err := snapshot.ActivePresence(ctx, spec.AsTimestamp(time.Now().Add(-activeWindow)))
@@ -77,6 +90,7 @@ func (p *PresenceStreamProvider) IncrementalSync(
 	req *types.SyncRequest,
 	from, to types.StreamPosition,
 ) types.StreamPosition {
+	defer p.lockDevice(req)()
 	// We pull out a larger number than the filter asks for, since we're filtering out events later
 	const pageSize = 1000
 	presences, err := snapshot.PresenceAfter(ctx, from, synctypes.EventFilter{Limit: pageSize})
@@ -187,7 +201,7 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 			}
 			currentlyActive := prevPresence.CurrentlyActive()
 			// A complete sync starts the client over, so it gets every presence again.
-			skip := from > 0 && prevPresence.Equals(presence) && currentlyActive && req.Device.UserID != presence.UserID
+			skip := from > 0 && prevPresence.StreamPos <= from && prevPresence.Equals(presence) && currentlyActive && req.Device.UserID != presence.UserID
 			_, membershipChange := req.MembershipChanges[presence.UserID]
 			if skip && !membershipChange && !deferred[presence.UserID] {
 				req.Log.Tracef("Skipping presence, no change (%s)", presence.UserID)
@@ -196,8 +210,11 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 		}
 
 		if limit := req.Filter.Presence.Limit; limit > 0 && len(req.Response.Presence.Events) >= limit {
-			if complete || presence.StreamPos == 0 {
+			if presence.StreamPos == 0 {
 				pending = append(pending, presence.UserID)
+			} else if complete {
+				// Leave unsent stream rows after the token, even across restarts.
+				to = min(to, presence.StreamPos-1)
 			}
 			continue
 		}
@@ -235,8 +252,7 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 	} else {
 		p.pending.Delete(device)
 	}
-	// A complete snapshot covers the entire stream through to, including
-	// inactive rows. Only subsequent changes belong in incremental sync.
+	// Complete sync can advance through inactive rows up to the first overflow.
 	if complete || lastPos == from {
 		return to
 	}

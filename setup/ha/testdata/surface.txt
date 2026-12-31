@@ -9,6 +9,9 @@ column federationsender_inbound_peeks | renewal_interval | bigint | NO |
 column federationsender_inbound_peeks | renewed_ts | bigint | NO |
 column federationsender_inbound_peeks | room_id | text | NO |
 column federationsender_inbound_peeks | server_name | text | NO |
+column federationsender_join_progress | event_id | text | NO |
+column federationsender_join_progress | room_id | text | NO |
+column federationsender_join_progress | stream_seq | bigint | NO |
 column federationsender_joined_hosts | event_id | text | NO |
 column federationsender_joined_hosts | room_id | text | NO |
 column federationsender_joined_hosts | server_name | text | NO |
@@ -573,6 +576,7 @@ index db_migrations | db_migrations_pkey | CREATE UNIQUE INDEX db_migrations_pke
 index federationsender_assumed_offline | federationsender_assumed_offline_pkey | CREATE UNIQUE INDEX federationsender_assumed_offline_pkey ON public.federationsender_assumed_offline USING btree (server_name)
 index federationsender_blacklist | federationsender_blacklist_server_name_key | CREATE UNIQUE INDEX federationsender_blacklist_server_name_key ON public.federationsender_blacklist USING btree (server_name)
 index federationsender_inbound_peeks | federationsender_inbound_peeks_room_id_server_name_peek_id_key | CREATE UNIQUE INDEX federationsender_inbound_peeks_room_id_server_name_peek_id_key ON public.federationsender_inbound_peeks USING btree (room_id, server_name, peek_id)
+index federationsender_join_progress | federationsender_join_progress_pkey | CREATE UNIQUE INDEX federationsender_join_progress_pkey ON public.federationsender_join_progress USING btree (room_id, event_id)
 index federationsender_joined_hosts | federatonsender_joined_hosts_event_id_idx | CREATE UNIQUE INDEX federatonsender_joined_hosts_event_id_idx ON public.federationsender_joined_hosts USING btree (event_id)
 index federationsender_joined_hosts | federatonsender_joined_hosts_room_id_idx | CREATE INDEX federatonsender_joined_hosts_room_id_idx ON public.federationsender_joined_hosts USING btree (room_id)
 index federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_pkey1 | CREATE UNIQUE INDEX federationsender_notary_server_keys_json_pkey1 ON public.federationsender_notary_server_keys_json USING btree (notary_id)
@@ -790,6 +794,7 @@ constraint db_migrations | db_migrations_pkey | PRIMARY KEY (version)
 constraint federationsender_assumed_offline | federationsender_assumed_offline_pkey | PRIMARY KEY (server_name)
 constraint federationsender_blacklist | federationsender_blacklist_server_name_key | UNIQUE (server_name)
 constraint federationsender_inbound_peeks | federationsender_inbound_peeks_room_id_server_name_peek_id_key | UNIQUE (room_id, server_name, peek_id)
+constraint federationsender_join_progress | federationsender_join_progress_pkey | PRIMARY KEY (room_id, event_id)
 constraint federationsender_notary_server_keys_json | federationsender_notary_server_keys_json_pkey1 | PRIMARY KEY (notary_id)
 constraint federationsender_notary_server_keys_metadata | federationsender_notary_server_keys_meta_server_name_key_id_key | UNIQUE (server_name, key_id)
 constraint federationsender_notary_server_keys_retention | federationsender_notary_server_keys_rete_server_name_key_id_key | UNIQUE (server_name, key_id)

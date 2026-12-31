@@ -16,6 +16,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/getsentry/sentry-go"
 	"github.com/matrix-org/util"
+	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 
 	"codefloe.com/pat-s/zendrite/internal"
@@ -34,18 +35,43 @@ var errPublishedState = errors.New("downloaded state output may already have bee
 func (r *Inputer) InstallDownloadedState(
 	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []api.DownloadedState,
 ) (err error) {
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+	producer := r.OutputProducer
+	stream, err := producer.JetStream.StreamInfo(producer.Topic, nats.Context(ctx))
+	if err != nil {
+		return fmt.Errorf("read repair output limits: %w", err)
+	}
+	limit := r.NATSClient.MaxPayload()
+	if stream.Config.MaxMsgSize > 0 {
+		limit = min(limit, int64(stream.Config.MaxMsgSize))
+	}
+
+	// SetLatestEvents updates its RoomInfo immediately. Keep that update
+	// private until the transaction has actually committed.
+	info := &types.RoomInfo{RoomNID: roomInfo.RoomNID, RoomVersion: roomInfo.RoomVersion}
+	info.SetStateSnapshotNID(roomInfo.StateSnapshotNID())
+	updater, err := r.DB.GetRoomUpdater(ctx, info)
 	if err != nil {
 		return err
 	}
-	var succeeded bool
-	var publishing bool
+	var publishing, succeeded bool
 	defer func() {
 		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
-		if publishing && err != nil {
+		if succeeded && err == nil {
+			roomInfo.SetStateSnapshotNID(info.StateSnapshotNID())
+			roomInfo.SetIsStub(false)
+		} else if publishing && err != nil {
 			err = errors.Join(errPublishedState, err)
 		}
 	}()
+	err = updater.WithRepairTransaction(func(tx *shared.RoomUpdater) error {
+		return r.applyDownloadedState(ctx, tx, info, notification, responses, limit, &publishing)
+	})
+	succeeded = err == nil
+	return err
+}
+
+func (r *Inputer) applyDownloadedState(ctx context.Context, updater *shared.RoomUpdater, roomInfo *types.RoomInfo,
+	notification *types.HeaderedEvent, responses []api.DownloadedState, limit int64, publishing *bool) error {
 	// Read, merge and install the downloaded state under the same room
 	// updater ordering, so a newer committed value is never replaced and no
 	// second database connection is needed while the updater holds one.
@@ -74,6 +100,32 @@ func (r *Inputer) InstallDownloadedState(
 		return err
 	}
 	missing := missingStateEntries(current, downloaded)
+	if len(missing) > 0 {
+		current = types.DeduplicateStateEntries(append(current, missing...))
+	}
+	// Membership changes are staged in the transaction to obtain the exact
+	// invite outputs. A rejected batch rolls them all back.
+	updates, _, err := r.updateMemberships(ctx, updater, nil, current)
+	if err != nil {
+		return err
+	}
+	// Send the full state even when this download filled no keys: a
+	// downstream component may have lost its copy of the room.
+	u := latestEventsUpdater{
+		ctx: ctx, updater: updater, latest: latest, added: current,
+		event: notification.PDU, lastEventIDSent: updater.LastEventIDSent(),
+		rewritesState: true, sendAsServer: api.DoNotSendToOtherServers,
+		historyVisibility: gomatrixserverlib.HistoryVisibilityJoined,
+	}
+	output, err := u.makeOutputNewRoomEvent()
+	if err != nil {
+		return err
+	}
+	messages, err := r.OutputProducer.PrepareRepair(notification.RoomID().String(), append(updates, *output), limit)
+	if err != nil {
+		return err
+	}
+
 	// Repair the before-state of the current extremities. Events may have been
 	// added while the state was fetched, so an extremity no longer needs to be
 	// the exact anchor we asked about: it can descend from one. Keep each
@@ -128,15 +180,10 @@ func (r *Inputer) InstallDownloadedState(
 	}
 	snapshot := updater.CurrentStateSnapshotNID()
 	if len(missing) > 0 {
-		current = types.DeduplicateStateEntries(append(current, missing...))
 		snapshot, err = updater.AddState(ctx, roomInfo.RoomNID, current)
 		if err != nil {
 			return err
 		}
-	}
-	updates, _, err := r.updateMemberships(ctx, updater, nil, current)
-	if err != nil {
-		return err
 	}
 	last, err := updater.StateAtEventIDs(ctx, []string{updater.LastEventIDSent()})
 	if err != nil {
@@ -148,23 +195,19 @@ func (r *Inputer) InstallDownloadedState(
 	if err = updater.SetLatestEvents(roomInfo.RoomNID, latest, last[0].EventNID, snapshot); err != nil {
 		return err
 	}
-	// Send the full state even when this download filled no keys: a
-	// downstream component may have lost its copy of the room.
-	u := latestEventsUpdater{
-		ctx: ctx, updater: updater, latest: latest, added: current,
-		event: notification.PDU, lastEventIDSent: updater.LastEventIDSent(),
-		rewritesState: true, sendAsServer: api.DoNotSendToOtherServers,
-		historyVisibility: gomatrixserverlib.HistoryVisibilityJoined,
+	for i, msg := range messages {
+		*publishing = true
+		if _, err = r.OutputProducer.JetStream.PublishMsg(msg); err != nil {
+			// JetStream 10054 is a definite message-size rejection. Only a
+			// rejection of the first message rules out partial publication.
+			var apiErr *nats.APIError
+			if errors.Is(err, nats.ErrMaxPayload) || (errors.As(err, &apiErr) && apiErr.ErrorCode == 10054) {
+				*publishing = i > 0
+				return errors.Join(nats.ErrMaxPayload, err)
+			}
+			return err
+		}
 	}
-	output, err := u.makeOutputNewRoomEvent()
-	if err != nil {
-		return err
-	}
-	publishing = true
-	if err = r.OutputProducer.ProduceRoomEvents(notification.RoomID().String(), append(updates, *output)); err != nil {
-		return err
-	}
-	succeeded = true
 	return nil
 }
 

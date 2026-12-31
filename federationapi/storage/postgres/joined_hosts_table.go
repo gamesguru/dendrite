@@ -37,6 +37,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS federatonsender_joined_hosts_event_id_idx
 CREATE INDEX IF NOT EXISTS federatonsender_joined_hosts_room_id_idx
     ON federationsender_joined_hosts (room_id);
 
+CREATE TABLE IF NOT EXISTS federationsender_join_progress (
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    stream_seq BIGINT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
+
 -- Removed state event IDs must not be re-added by a redelivered event after
 -- the event which removed them has already been processed.
 CREATE TABLE IF NOT EXISTS federationsender_removed_state_events (

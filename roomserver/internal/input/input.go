@@ -831,9 +831,8 @@ func (w *worker) _next() {
 		// fence refusing the write, and acknowledging would discard an event
 		// the successor still has to process.
 		if w.r.ProcessContext.Context().Err() == nil && w.ownedForAck() {
-			if errors.Is(err, errPostCommitACL) {
-				// The state committed but its cache update did not. Leave the
-				// input for redelivery instead of acknowledging a stale cache.
+			if errors.Is(err, errPostCommitACL) || errors.Is(err, errPublishedState) {
+				// A repair may still have outstanding publication or ACL work.
 				_ = msg.NakWithDelay(inputRetryBaseDelay)
 			} else {
 				_ = msg.AckSync()

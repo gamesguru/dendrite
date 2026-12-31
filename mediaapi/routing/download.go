@@ -68,31 +68,33 @@ type fallbackIdleReader struct {
 	timeout time.Duration
 	cancel  context.CancelCauseFunc
 
-	mu     sync.Mutex
-	active uint64
+	mu         sync.Mutex
+	generation uint64
+	active     bool
 }
 
 func (r *fallbackIdleReader) Read(p []byte) (int, error) {
 	r.mu.Lock()
-	r.active++
-	gen := r.active
+	r.generation++
+	gen := r.generation
+	r.active = true
 	timer := time.AfterFunc(r.timeout, func() {
 		r.mu.Lock()
-		if r.active != gen {
+		if !r.active || r.generation != gen {
 			r.mu.Unlock()
 			return
 		}
-		r.active = 0
-		r.mu.Unlock()
+		r.active = false
 		r.cancel(errFallbackBodyIdle)
+		r.mu.Unlock()
 	})
 	r.mu.Unlock()
 
 	n, err := r.reader.Read(p)
 
 	r.mu.Lock()
-	if r.active == gen {
-		r.active = 0
+	if r.generation == gen {
+		r.active = false
 	}
 	r.mu.Unlock()
 	timer.Stop()

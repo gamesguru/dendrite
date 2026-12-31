@@ -312,6 +312,10 @@ floor to 40. The branch builds that used the repair outbox require an
 identifies those builds even after a rollback. An empty table can still mean
 that JetStream holds unread `repaired_state` messages. Upstream's level 38
 introduced an index and can roll forward without this procedure.
+Level 41 records the consumed roomserver output sequence of join additions in
+`federationsender_join_progress`, so a redelivered leave only preserves a join
+whose restoring output has already been applied. The table is additive, older
+builds ignore it, and it rolls back to level 40.
 
 Before switching from a build with the repair outbox:
 
@@ -320,8 +324,13 @@ Before switching from a build with the repair outbox:
    payloads for invite reconciliation.
 
    ```sql
-   SELECT room_id FROM roomserver_repair_output ORDER BY room_id;
+   SELECT room_id, output_json FROM roomserver_repair_output ORDER BY room_id;
    ```
+
+   Before draining, also save the room ID and full payload of every
+   `repaired_state` message in `OutputRoomEvent` still awaiting delivery or
+   acknowledgement by either the sync or federation consumer. Published
+   messages may already have left the outbox.
 
 2. Let the old owner retry delivery. If delivery stalls, restore broker
    connectivity and restart the old build to resume retries. Wait for the
@@ -336,13 +345,15 @@ Before switching from a build with the repair outbox:
    rooms added during handover. If more work appeared, restart the old build
    and repeat the drain before resetting compatibility. Keep the saved notices
    until recovery is complete.
-4. Compare the saved `repaired_state.retire_invite_events` and
+4. Using both saved outbox rows and stream messages, compare the
+   `repaired_state.retire_invite_events` and
    `repaired_state.new_invite_events` with the affected users' sync invite
    lists and current membership. Check each retired invite by event ID so a
    later invitation for the same user stays active. If a transition is missing,
    restore the matching pre-handover database and JetStream backups and repeat
    the drain with the old build before reopening traffic.
-5. After the offline upgrade, rerun `downloadState` for each recorded room.
+5. After the offline upgrade, rerun `downloadState` for every room recorded in
+   either the outbox rows or the stream messages.
    This repairs room state but cannot replay lost invite retirements. Verify
    the invite lists again before resuming traffic.
 

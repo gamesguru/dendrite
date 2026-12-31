@@ -75,7 +75,7 @@ func TestRedeliveredRewriteFollowsOutputOrder(t *testing.T) {
 		start := func(current []*rstypes.HeaderedEvent) {
 			t.Helper()
 			require.NoError(t, db.PurgeRoom(t.Context(), room.ID))
-			_, serr := db.UpdateRoom(t.Context(), room.ID, []types.JoinedHost{{MemberEventID: "$stale", ServerName: "stale.example"}}, nil, nil, false)
+			_, serr := db.UpdateRoom(t.Context(), room.ID, []types.JoinedHost{{MemberEventID: "$stale", ServerName: "stale.example"}}, nil, nil, false, 0)
 			require.NoError(t, serr)
 			rsAPI.current = current
 		}

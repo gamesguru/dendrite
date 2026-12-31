@@ -94,7 +94,53 @@ const DoNotSendToOtherServers = ""
 // DownloadedState identifies the state returned for one federation lookup.
 type DownloadedState struct {
 	Anchor   string
-	EventIDs []string
+	EventIDs []string `json:"EventIDs,omitempty"`
+	// Half-open runs in DownloadedEventIDs, in the order returned by the peer.
+	Ranges [][2]int `json:"ranges,omitempty"`
+}
+
+// SetDownloadedState interns event IDs across anchors. Adjacent references
+// coalesce so identical responses need just one range per anchor.
+func (e *InputRoomEvent) SetDownloadedState(responses []DownloadedState) {
+	e.DownloadedEventIDs = nil
+	e.DownloadedState = responses
+	if len(responses) < 2 {
+		return
+	}
+	indices := make(map[string]int)
+	e.DownloadedState = make([]DownloadedState, len(responses))
+	for i, response := range responses {
+		out := &e.DownloadedState[i]
+		out.Anchor = response.Anchor
+		for _, id := range response.EventIDs {
+			index, ok := indices[id]
+			if !ok {
+				index = len(e.DownloadedEventIDs)
+				indices[id] = index
+				e.DownloadedEventIDs = append(e.DownloadedEventIDs, id)
+			}
+			if n := len(out.Ranges); n > 0 && out.Ranges[n-1][1] == index {
+				out.Ranges[n-1][1]++
+			} else {
+				out.Ranges = append(out.Ranges, [2]int{index, index + 1})
+			}
+		}
+	}
+}
+
+// ExpandDownloadedState also accepts queued inputs with inline event IDs.
+func (e *InputRoomEvent) ExpandDownloadedState() error {
+	for i := range e.DownloadedState {
+		response := &e.DownloadedState[i]
+		for _, span := range response.Ranges {
+			if span[0] < 0 || span[1] <= span[0] || span[1] > len(e.DownloadedEventIDs) {
+				return fmt.Errorf("invalid downloaded state range for %s", response.Anchor)
+			}
+			response.EventIDs = append(response.EventIDs, e.DownloadedEventIDs[span[0]:span[1]]...)
+		}
+		response.Ranges = nil
+	}
+	return nil
 }
 
 // InputRoomEvent is a matrix room event to add to the room server database.
@@ -102,8 +148,9 @@ type DownloadedState struct {
 type InputRoomEvent struct {
 	// Whether this event is new, backfilled or an outlier.
 	// This controls how the event is processed.
-	Kind            Kind              `json:"kind"`
-	DownloadedState []DownloadedState `json:"downloaded_state,omitempty"`
+	Kind               Kind              `json:"kind"`
+	DownloadedState    []DownloadedState `json:"downloaded_state,omitempty"`
+	DownloadedEventIDs []string          `json:"downloaded_event_ids,omitempty"`
 	// The event JSON for the event to add.
 	Event *types.HeaderedEvent `json:"event"`
 	// Which server told us about this event.

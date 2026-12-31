@@ -106,6 +106,9 @@ func (w *worker) processInput(msg *nats.Msg, input *api.InputRoomEvent) error {
 // Keep the durable input outstanding through a failed commit. Rebuilding
 // against the current snapshot is idempotent and reuses the same output ID.
 func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, input *api.InputRoomEvent) error {
+	if err := input.ExpandDownloadedState(); err != nil {
+		return err
+	}
 	delay := inputRetryBaseDelay
 	// After a restart even a failure before publication could follow an
 	// earlier successful publication of this input.
@@ -116,13 +119,22 @@ func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, inpu
 		}
 		info, err := w.r.DB.RoomInfo(ctx, w.roomID)
 		if err == nil && info == nil {
-			return fmt.Errorf("unknown room %s", w.roomID)
+			err = fmt.Errorf("unknown room %s", w.roomID)
+			if recovering {
+				return errors.Join(errPublishedState, err)
+			}
+			return err
 		}
 		if err == nil {
 			err = w.r.InstallDownloadedState(ctx, info, input.Event, input.DownloadedState)
 		}
 		if err == nil {
 			break
+		}
+		// A smaller broker limit can block recovery of an earlier partial
+		// publication. Report the failure but keep the durable input outstanding.
+		if errors.Is(err, nats.ErrMaxPayload) {
+			return errors.Join(errPublishedState, err)
 		}
 		if !recovering && !errors.Is(err, errPublishedState) {
 			return err
@@ -133,7 +145,7 @@ func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, inpu
 			return ctx.Err()
 		}
 		_ = msg.InProgress()
-		delay = min(delay*2, inputRetryMaxDelay)
+		delay = min(delay*2, inputRetryMaxDelay) //nolint:mnd // Exponential backoff.
 	}
 
 	// Still on the room worker, after commit and before the next room input.

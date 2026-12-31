@@ -35,20 +35,26 @@ import (
 // joinedHostStore keeps the joined hosts of one room, as the database does.
 type joinedHostStore struct {
 	storage.Database
-	hosts   map[string]spec.ServerName
-	removed map[string]bool
+	hosts    map[string]spec.ServerName
+	removed  map[string]bool
+	progress map[string]uint64
 }
 
-func (s *joinedHostStore) RewriteRoom(ctx context.Context, roomID, _ string, hosts []types.JoinedHost) ([]types.JoinedHost, error) {
-	return s.UpdateRoom(ctx, roomID, hosts, nil, nil, true)
+func (s *joinedHostStore) RewriteRoom(ctx context.Context, roomID, _ string, hosts []types.JoinedHost, sequence uint64) ([]types.JoinedHost, error) {
+	return s.UpdateRoom(ctx, roomID, hosts, nil, nil, true, sequence)
 }
 
-func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove, keepRemoved []string, purge bool) (old []types.JoinedHost, err error) {
+func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove, keepRemoved []string, purge bool, sequence uint64) (old []types.JoinedHost, err error) {
 	for id, name := range s.hosts {
 		old = append(old, types.JoinedHost{MemberEventID: id, ServerName: name})
 	}
 	if s.removed == nil {
+		s.progress = make(map[string]uint64)
 		s.removed = make(map[string]bool)
+	}
+	remove = slices.DeleteFunc(remove, func(id string) bool { return s.progress[id] > sequence })
+	for _, host := range add {
+		s.progress[host.MemberEventID] = max(sequence, s.progress[host.MemberEventID])
 	}
 	if purge {
 		newIDs := make(map[string]bool, len(add))
@@ -156,11 +162,16 @@ func (f *currentStateRoomserverAPI) IsRoomPartialState(context.Context, rstypes.
 // deliverOutput hands output to the consumer as its delivery-th delivery.
 func deliverOutput(t *testing.T, consumer *OutputRoomEventConsumer, delivery int, output api.OutputEvent) bool {
 	t.Helper()
+	return deliverSequencedOutput(t, consumer, delivery, 1, output)
+}
+
+func deliverSequencedOutput(t *testing.T, consumer *OutputRoomEventConsumer, delivery int, sequence uint64, output api.OutputEvent) bool {
+	t.Helper()
 	data, err := json.Marshal(output)
 	require.NoError(t, err)
 	msg := &nats.Msg{
 		Data: data, Header: nats.Header{}, Sub: &nats.Subscription{},
-		Reply: fmt.Sprintf("$JS.ACK.stream.consumer.%d.1.1.1.0", delivery),
+		Reply: fmt.Sprintf("$JS.ACK.stream.consumer.%d.%d.1.1.0", delivery, sequence),
 	}
 	msg.Header.Set(jetstream.RoomEventType, string(output.Type))
 	return consumer.onMessage(t.Context(), []*nats.Msg{msg})
@@ -272,13 +283,13 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 		reset()
 		rsAPI.current = stateAtJoin
 		require.True(t, deliverOutput(t, consumer, 1, output(join)))
-		require.True(t, deliverOutput(t, consumer, 1, output(leave, join.EventID())))
+		require.True(t, deliverSequencedOutput(t, consumer, delivery, 2, output(leave, join.EventID())))
 		require.Equal(t, []string{"other.example", "test"}, db.names())
-		require.True(t, deliverOutput(t, consumer, delivery, restored()))
+		require.True(t, deliverSequencedOutput(t, consumer, delivery, 3, restored()))
 		require.Equal(t, []string{"later.example", "other.example", "test"}, db.names(), "delivery %d", delivery)
 
 		// Retrying the leave must not remove the join again.
-		require.True(t, deliverOutput(t, consumer, 2, output(leave, join.EventID())))
+		require.True(t, deliverSequencedOutput(t, consumer, 2, 2, output(leave, join.EventID())))
 		require.Equal(t, []string{"later.example", "other.example", "test"}, db.names(), "delivery %d", delivery)
 	}
 

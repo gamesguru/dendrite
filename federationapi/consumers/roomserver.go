@@ -148,10 +148,16 @@ func (s *OutputRoomEventConsumer) onMessage(ctx context.Context, msgs []*nats.Ms
 	switch output.Type {
 	case api.OutputTypeNewRoomEvent:
 		ev := output.NewRoomEvent.Event
+		var sequence uint64
+		var redelivered bool
+		if meta, err := msg.Metadata(); err == nil {
+			sequence = meta.Sequence.Stream
+			redelivered = meta.NumDelivered > 1
+		}
 		// A database that is only unreachable, as during a PostgreSQL
 		// failover, is waited out rather than reaching the panic below.
 		err := sqlutil.RetryTransient(s.ctx, "federation API update for "+ev.EventID(), func() error { //nolint:contextcheck
-			return s.processMessage(*output.NewRoomEvent, output.NewRoomEvent.RewritesState, jetstream.Redelivered(msg))
+			return s.processMessage(*output.NewRoomEvent, output.NewRoomEvent.RewritesState, redelivered, sequence)
 		})
 		if err != nil {
 			// The process context is canceled at shutdown while this consumer
@@ -266,7 +272,7 @@ func (s *OutputRoomEventConsumer) processInboundPeek(orp api.OutputNewInboundPee
 //
 // If the event was redelivered, later events may already have been processed. It
 // is still sent, but must not add hosts which have left since.
-func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rewritesState, redelivered bool) error {
+func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rewritesState, redelivered bool, sequence uint64) error {
 	addsStateEvents, missingEventIDs := ore.NeededStateEventIDs()
 
 	// Ask the roomserver and add in the rest of the results into the set.
@@ -306,13 +312,13 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		return err
 	}
 	// Later events may already have undone the changes of a redelivered event.
-	// A join in the room's current state must stay, or be added even if it was
-	// removed before. Any other join is only added if it was not removed: the
-	// event which removes it may still be to come, and is sent to its server.
-	overtakable := redelivered && !rewritesState && len(addsJoinedHosts)+len(removedJoinedHosts) > 0
+	// An addition in the room's current state can restore a removed join.
+	// Other joins are added only if their removal has yet to be processed,
+	// so the server can still receive the event that removes it.
+	overtakable := redelivered && !rewritesState && len(addsJoinedHosts) > 0
 	current := make(map[string]bool)
 	if overtakable {
-		currentEvents, currentErr := s.currentMemberships(ore.Event.RoomID().String(), slices.Concat(evs, removedEvents), false)
+		currentEvents, currentErr := s.currentMemberships(ore.Event.RoomID().String(), evs, false)
 		if currentErr != nil {
 			return currentErr
 		}
@@ -322,9 +328,9 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	}
 	var removeJoinedHostIDs, keepRemovedIDs []string
 	for _, host := range removedJoinedHosts {
-		if !current[host.MemberEventID] {
-			removeJoinedHostIDs = append(removeJoinedHostIDs, host.MemberEventID)
-		}
+		// Only a consumed later addition supersedes this removal. The
+		// roomserver snapshot can already include outputs still in the queue.
+		removeJoinedHostIDs = append(removeJoinedHostIDs, host.MemberEventID)
 	}
 	for _, host := range addsJoinedHosts {
 		if overtakable && !current[host.MemberEventID] {
@@ -343,9 +349,9 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		}
 		// The transaction distinguishes a first successful delivery from
 		// a replay. Only the former may restore previously removed joins.
-		oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts)
+		oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts, sequence)
 	} else {
-		oldJoinedHosts, err = s.db.UpdateRoom(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false)
+		oldJoinedHosts, err = s.db.UpdateRoom(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false, sequence)
 	}
 	if err != nil {
 		return err

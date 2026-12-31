@@ -8,6 +8,8 @@ package producers
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
 
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
@@ -31,13 +33,38 @@ type RoomEventProducer struct {
 	JetStream nats.JetStreamContext
 }
 
-func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.OutputEvent) error {
+func (r *RoomEventProducer) roomMessage(roomID string, update api.OutputEvent) (*nats.Msg, error) {
+	msg := nats.NewMsg(r.Topic)
+	msg.Header.Set(jetstream.RoomEventType, string(update.Type))
+	msg.Header.Set(jetstream.RoomID, roomID)
 	var err error
+	msg.Data, err = json.Marshal(update)
+	return msg, err
+}
+
+// PrepareRepair checks the exact encoded batch before any message is sent.
+func (r *RoomEventProducer) PrepareRepair(roomID string, updates []api.OutputEvent, limit int64) ([]*nats.Msg, error) {
+	messages := make([]*nats.Msg, 0, len(updates))
 	for _, update := range updates {
-		msg := nats.NewMsg(r.Topic)
-		msg.Header.Set(jetstream.RoomEventType, string(update.Type))
-		msg.Header.Set(jetstream.RoomID, roomID)
-		msg.Data, err = json.Marshal(update)
+		msg, err := r.roomMessage(roomID, update)
+		if err != nil {
+			return nil, err
+		}
+		if owner := jetstream.OwnershipOf(r.JetStream); owner != nil {
+			msg.Header.Set(jetstream.GenerationHeader, strconv.FormatInt(owner.Generation(), 10))
+		}
+		// The NATS client applies MaxPayload to the complete encoded message.
+		if size := int64(msg.Size()); size > limit {
+			return nil, fmt.Errorf("%w: %s needs %d bytes, limit %d", nats.ErrMaxPayload, update.Type, size, limit)
+		}
+		messages = append(messages, msg)
+	}
+	return messages, nil
+}
+
+func (r *RoomEventProducer) ProduceRoomEvents(roomID string, updates []api.OutputEvent) error {
+	for _, update := range updates {
+		msg, err := r.roomMessage(roomID, update)
 		if err != nil {
 			return err
 		}

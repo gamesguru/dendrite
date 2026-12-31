@@ -54,15 +54,15 @@ type Database struct {
 	FederationRetryState     tables.FederationRetryState
 }
 
-func (d *Database) RewriteRoom(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost) ([]types.JoinedHost, error) {
-	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID)
+func (d *Database) RewriteRoom(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost, sequence uint64) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID, sequence)
 }
 
 // UpdateRoom updates the joined hosts for a room when processing a roomserver
 // event from JetStream.
 // It returns the previous hosts, or the added hosts when purgeRoomFirst is set.
-func (d *Database) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool) ([]types.JoinedHost, error) {
-	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "")
+func (d *Database) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool, sequence uint64) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "", sequence)
 }
 
 func (d *Database) updateRoom(
@@ -70,9 +70,20 @@ func (d *Database) updateRoom(
 	roomID string,
 	addHosts []types.JoinedHost,
 	removeHosts, keepRemoved []string,
-	purgeRoomFirst bool, rewriteID string,
+	purgeRoomFirst bool, rewriteID string, sequence uint64,
 ) (joinedHosts []types.JoinedHost, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		// Record the output that installed each join in the same transaction.
+		// A later restoration can overtake a retried leave, even across restarts.
+		recordJoin := func(id string) error {
+			if sequence == 0 {
+				return nil
+			}
+			_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
+				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
+				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, sequence)
+			return err
+		}
 		if purgeRoomFirst {
 			oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
 			if err != nil {
@@ -125,6 +136,9 @@ func (d *Database) updateRoom(
 				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
 					return err
 				}
+				if err = recordJoin(add.MemberEventID); err != nil {
+					return err
+				}
 				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
 					return err
 				}
@@ -134,7 +148,20 @@ func (d *Database) updateRoom(
 			if joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID); err != nil {
 				return err
 			}
+			removals := make([]string, 0, len(removeHosts))
 			for _, eventID := range removeHosts {
+				if sequence != 0 {
+					var restored bool
+					err = txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
+						WHERE room_id=$1 AND event_id=$2 AND stream_seq > $3)`, roomID, eventID, sequence).Scan(&restored)
+					if err != nil {
+						return err
+					}
+					if restored {
+						continue
+					}
+				}
+				removals = append(removals, eventID)
 				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, eventID); err != nil {
 					return err
 				}
@@ -154,11 +181,14 @@ func (d *Database) updateRoom(
 				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
 					return err
 				}
+				if err = recordJoin(add.MemberEventID); err != nil {
+					return err
+				}
 				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
 					return err
 				}
 			}
-			if err = d.FederationJoinedHosts.DeleteJoinedHosts(ctx, txn, removeHosts); err != nil {
+			if err = d.FederationJoinedHosts.DeleteJoinedHosts(ctx, txn, removals); err != nil {
 				return err
 			}
 		}
@@ -751,6 +781,9 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		if err := d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
 			return fmt.Errorf("failed to purge joined hosts: %w", err)
+		}
+		if _, err := txn.ExecContext(ctx, "DELETE FROM federationsender_join_progress WHERE room_id=$1", roomID); err != nil {
+			return err
 		}
 		if err := d.FederationJoinedHosts.DeleteRemovedStateEventsForRoom(ctx, txn, roomID); err != nil {
 			return fmt.Errorf("failed to purge removed state events: %w", err)

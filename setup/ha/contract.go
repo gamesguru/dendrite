@@ -118,10 +118,15 @@ var release = Contract{
 // reads their two tables, nor the level 37 index, and leaves existing ones in
 // place. Deployments with the legacy repair outbox need an offline handover
 // because JetStream may still hold repaired_state messages. The floor also
-// prevents older writers from resuming delivery out of order.
+// prevents older writers from resuming delivery out of order. Level 41 records
+// the roomserver output stream sequence which consumed each join addition, so
+// a retried leave preserves only joins restored by an already consumed output.
+// The table is additive and older builds ignore it, so it rolls back to level
+// 40.
 const (
 	repairOutboxRemovalLevel = 40
-	releaseLevel             = repairOutboxRemovalLevel
+	joinProgressLevel        = 41
+	releaseLevel             = joinProgressLevel
 	rollbackToLevel          = repairOutboxRemovalLevel
 )
 

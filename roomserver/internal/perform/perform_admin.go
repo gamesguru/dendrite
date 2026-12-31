@@ -355,11 +355,11 @@ func (r *Admin) PerformAdminDownloadState(
 
 	// Keep the installation on the durable room queue until both the
 	// output and the corresponding state transaction have succeeded.
+	repair := api.InputRoomEvent{Kind: api.KindDownloadedState, Event: event}
+	repair.SetDownloadedState(byEvent)
 	var result api.InputRoomEventsResponse
 	r.Inputer.InputRoomEvents(ctx, &api.InputRoomEventsRequest{
-		InputRoomEvents: []api.InputRoomEvent{{
-			Kind: api.KindDownloadedState, Event: event, DownloadedState: byEvent,
-		}},
+		InputRoomEvents: []api.InputRoomEvent{repair},
 	}, &result)
 	return result.Err()
 }
