@@ -37,6 +37,7 @@ const (
 
 type Database struct {
 	DB                       *sql.DB
+	SQLite                   bool
 	IsLocalServerName        func(spec.ServerName) bool
 	Cache                    caching.FederationCache
 	Writer                   sqlutil.Writer
@@ -86,35 +87,32 @@ func (d *Database) RestoreJoinedHosts(ctx context.Context, roomID string, hosts 
 }
 
 func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, roomID, incarnation string, sequence uint64) (uint64, error) {
+	// Insert first so SQLite takes its write lock before reading, instead of
+	// starting a read transaction that must be upgraded later.
+	result, err := txn.ExecContext(ctx,
+		`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3) ON CONFLICT (room_id) DO NOTHING`,
+		roomID, incarnation, sequence)
+	if err != nil {
+		return 0, err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if inserted != 0 {
+		// Old join-progress rows cannot be compared with this stream.
+		_, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID)
+		return sequence, err
+	}
+	// Lock the existing row before comparing and updating it. PostgreSQL needs
+	// FOR UPDATE to serialize concurrent writers; SQLite does not support it.
+	query := `SELECT stream_incarnation,stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`
+	if !d.SQLite {
+		query += ` FOR UPDATE`
+	}
 	var previous string
 	var previousSeq uint64
-	err := txn.QueryRowContext(ctx,
-		`SELECT stream_incarnation,stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`, roomID,
-	).Scan(&previous, &previousSeq)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		result, insertErr := txn.ExecContext(ctx,
-			`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3) ON CONFLICT (room_id) DO NOTHING`,
-			roomID, incarnation, sequence)
-		if insertErr != nil {
-			return 0, insertErr
-		}
-		inserted, insertErr := result.RowsAffected()
-		if insertErr != nil {
-			return 0, insertErr
-		}
-		if inserted != 0 {
-			// Old join-progress rows cannot be compared with this stream.
-			_, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID)
-			return sequence, err
-		}
-		// A concurrent writer inserted the row. Compare its committed progress.
-		if err = txn.QueryRowContext(ctx,
-			`SELECT stream_incarnation,stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`, roomID,
-		).Scan(&previous, &previousSeq); err != nil {
-			return 0, err
-		}
-	case err != nil:
+	if err = txn.QueryRowContext(ctx, query, roomID).Scan(&previous, &previousSeq); err != nil {
 		return 0, err
 	}
 	switch {
@@ -158,151 +156,154 @@ func (d *Database) updateRoom(
 	removeHosts, keepRemoved []string,
 	purgeRoomFirst bool, rewriteID string, sequence uint64, incarnation string, restore bool,
 ) (joinedHosts []types.JoinedHost, err error) {
-	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
-		var joinSequence uint64
-		recordJoinProgress := false
-		switch {
-		case restore:
-			effective, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
-			if err != nil {
-				return fmt.Errorf("record restored room stream progress: %w", err)
-			}
-			joinSequence = effective + 1
-			recordJoinProgress = true
-		case sequence > 0:
-			if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
-				return fmt.Errorf("record room stream progress: %w", err)
-			}
-			joinSequence = sequence
-			recordJoinProgress = true
-		default:
-			restoreSequence, restored, err := d.restoredJoinPosition(ctx, txn, roomID)
-			if err != nil {
-				return fmt.Errorf("read restored join position: %w", err)
-			}
-			joinSequence = restoreSequence
-			recordJoinProgress = restored
-		}
-		// Record the output that installed each join in the same transaction.
-		// A later restoration can overtake a retried leave, even across restarts.
-		recordJoin := func(id string) error {
-			if !recordJoinProgress {
-				return nil
-			}
-			_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
-				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
-				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, joinSequence)
-			return err
-		}
-		if purgeRoomFirst {
-			oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
-			if err != nil {
-				return fmt.Errorf("d.FederationJoinedHosts.SelectJoinedHostsWithTx: %w", err)
-			}
-			if rewriteID != "" {
-				// Record application atomically with the hosts. The prefix
-				// cannot collide with a Matrix event ID (which starts with $).
-				marker := "rewrite:" + rewriteID
-				applied, lookupErr := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, marker)
-				if lookupErr != nil {
-					return lookupErr
+	err = sqlutil.RetrySQLiteBusy(ctx, sqlutil.SQLiteLockRetryPolicy, func() error {
+		joinedHosts = nil
+		return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+			var joinSequence uint64
+			recordJoinProgress := false
+			switch {
+			case restore:
+				effective, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
+				if err != nil {
+					return fmt.Errorf("record restored room stream progress: %w", err)
 				}
-				if applied {
-					joinedHosts = oldHosts
+				joinSequence = effective + 1
+				recordJoinProgress = true
+			case sequence > 0:
+				if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
+					return fmt.Errorf("record room stream progress: %w", err)
+				}
+				joinSequence = sequence
+				recordJoinProgress = true
+			default:
+				restoreSequence, restored, err := d.restoredJoinPosition(ctx, txn, roomID)
+				if err != nil {
+					return fmt.Errorf("read restored join position: %w", err)
+				}
+				joinSequence = restoreSequence
+				recordJoinProgress = restored
+			}
+			// Record the output that installed each join in the same transaction.
+			// A later restoration can overtake a retried leave, even across restarts.
+			recordJoin := func(id string) error {
+				if !recordJoinProgress {
 					return nil
 				}
-				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, marker); err != nil {
-					return err
-				}
-			}
-			if err = d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
-				return fmt.Errorf("d.FederationJoinedHosts.DeleteJoinedHosts: %w", err)
-			}
-			newHosts := make(map[string]struct{}, len(addHosts))
-			for _, add := range addHosts {
-				newHosts[add.MemberEventID] = struct{}{}
-			}
-			for _, oldHost := range oldHosts {
-				if _, ok := newHosts[oldHost.MemberEventID]; ok {
-					continue
-				}
-				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, oldHost.MemberEventID); err != nil {
-					return err
-				}
-			}
-			for _, add := range addHosts {
-				if slices.Contains(keepRemoved, add.MemberEventID) {
-					removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
-					if err != nil {
-						return err
-					}
-					if removed {
-						// A later applied removal supersedes a redelivered rewrite.
-						continue
-					}
-				}
-				// A rewrite may bring back a state event which was
-				// removed earlier; it is active again in this state.
-				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
-					return err
-				}
-				if err = recordJoin(add.MemberEventID); err != nil {
-					return err
-				}
-				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
-					return err
-				}
-				joinedHosts = append(joinedHosts, add)
-			}
-		} else {
-			if joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID); err != nil {
+				_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
+				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
+				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, joinSequence)
 				return err
 			}
-			removals := make([]string, 0, len(removeHosts))
-			for _, eventID := range removeHosts {
-				if sequence != 0 {
-					var restored bool
-					err = txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
+			if purgeRoomFirst {
+				oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
+				if err != nil {
+					return fmt.Errorf("d.FederationJoinedHosts.SelectJoinedHostsWithTx: %w", err)
+				}
+				if rewriteID != "" {
+					// Record application atomically with the hosts. The prefix
+					// cannot collide with a Matrix event ID (which starts with $).
+					marker := "rewrite:" + rewriteID
+					applied, lookupErr := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, marker)
+					if lookupErr != nil {
+						return lookupErr
+					}
+					if applied {
+						joinedHosts = oldHosts
+						return nil
+					}
+					if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, marker); err != nil {
+						return err
+					}
+				}
+				if err = d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
+					return fmt.Errorf("d.FederationJoinedHosts.DeleteJoinedHosts: %w", err)
+				}
+				newHosts := make(map[string]struct{}, len(addHosts))
+				for _, add := range addHosts {
+					newHosts[add.MemberEventID] = struct{}{}
+				}
+				for _, oldHost := range oldHosts {
+					if _, ok := newHosts[oldHost.MemberEventID]; ok {
+						continue
+					}
+					if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, oldHost.MemberEventID); err != nil {
+						return err
+					}
+				}
+				for _, add := range addHosts {
+					if slices.Contains(keepRemoved, add.MemberEventID) {
+						removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
+						if err != nil {
+							return err
+						}
+						if removed {
+							// A later applied removal supersedes a redelivered rewrite.
+							continue
+						}
+					}
+					// A rewrite may bring back a state event which was
+					// removed earlier; it is active again in this state.
+					if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
+						return err
+					}
+					if err = recordJoin(add.MemberEventID); err != nil {
+						return err
+					}
+					if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
+						return err
+					}
+					joinedHosts = append(joinedHosts, add)
+				}
+			} else {
+				if joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID); err != nil {
+					return err
+				}
+				removals := make([]string, 0, len(removeHosts))
+				for _, eventID := range removeHosts {
+					if sequence != 0 {
+						var restored bool
+						err = txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
 						WHERE room_id=$1 AND event_id=$2 AND stream_seq > $3)`, roomID, eventID, sequence).Scan(&restored)
-					if err != nil {
+						if err != nil {
+							return err
+						}
+						if restored {
+							continue
+						}
+					}
+					removals = append(removals, eventID)
+					if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, eventID); err != nil {
 						return err
 					}
-					if restored {
-						continue
+				}
+				for _, add := range addHosts {
+					if slices.Contains(keepRemoved, add.MemberEventID) {
+						removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
+						if err != nil {
+							return err
+						}
+						if removed {
+							continue
+						}
 					}
-				}
-				removals = append(removals, eventID)
-				if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, eventID); err != nil {
-					return err
-				}
-			}
-			for _, add := range addHosts {
-				if slices.Contains(keepRemoved, add.MemberEventID) {
-					removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
-					if err != nil {
+					// State resolution can bring back a state event which was
+					// removed earlier; it is active again in this state.
+					if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
 						return err
 					}
-					if removed {
-						continue
+					if err = recordJoin(add.MemberEventID); err != nil {
+						return err
+					}
+					if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
+						return err
 					}
 				}
-				// State resolution can bring back a state event which was
-				// removed earlier; it is active again in this state.
-				if err = d.FederationJoinedHosts.DeleteRemovedStateEvent(ctx, txn, roomID, add.MemberEventID); err != nil {
-					return err
-				}
-				if err = recordJoin(add.MemberEventID); err != nil {
-					return err
-				}
-				if err = d.FederationJoinedHosts.InsertJoinedHosts(ctx, txn, roomID, add.MemberEventID, add.ServerName); err != nil {
+				if err = d.FederationJoinedHosts.DeleteJoinedHosts(ctx, txn, removals); err != nil {
 					return err
 				}
 			}
-			if err = d.FederationJoinedHosts.DeleteJoinedHosts(ctx, txn, removals); err != nil {
-				return err
-			}
-		}
-		return nil
+			return nil
+		})
 	})
 	return
 }

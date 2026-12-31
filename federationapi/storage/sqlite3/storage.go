@@ -99,6 +99,7 @@ func NewDatabase(ctx context.Context, conMan *sqlutil.Connections, dbProperties 
 	}
 	d.Database = shared.Database{
 		DB:                       d.db,
+		SQLite:                   true,
 		IsLocalServerName:        isLocalServerName,
 		Cache:                    cache,
 		Writer:                   d.writer,
