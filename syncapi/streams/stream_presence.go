@@ -31,7 +31,7 @@ type PresenceStreamProvider struct {
 	cache sync.Map
 	// Overflow snapshots have no incremental cursor. Retain only user IDs
 	// and recheck both current presence and room sharing on the next sync.
-	pendingLocks [128]sync.Mutex
+	pendingLocks sync.Map // stripe -> chan struct{}
 	pending      sync.Map // [2]string{user, device} -> []string
 	notifier     *notifier.Notifier
 }
@@ -61,11 +61,19 @@ func (p *PresenceStreamProvider) HasPending(userID, deviceID string) bool {
 var presenceSeed = maphash.MakeSeed()
 
 // Serialize the snapshot read and queue replacement for each device.
-func (p *PresenceStreamProvider) lockDevice(req *types.SyncRequest) func() {
-	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % uint64(len(p.pendingLocks))
-	lock := &p.pendingLocks[index]
-	lock.Lock()
-	return lock.Unlock
+func (p *PresenceStreamProvider) lockDevice(ctx context.Context, req *types.SyncRequest) (func(), bool) {
+	if req.Context != nil {
+		ctx = req.Context
+	}
+	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % 128
+	value, _ := p.pendingLocks.LoadOrStore(index, make(chan struct{}, 1))
+	lock := value.(chan struct{})
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (p *PresenceStreamProvider) CompleteSync(
@@ -73,7 +81,11 @@ func (p *PresenceStreamProvider) CompleteSync(
 	snapshot storage.DatabaseTransaction,
 	req *types.SyncRequest,
 ) types.StreamPosition {
-	defer p.lockDevice(req)()
+	unlock, ok := p.lockDevice(ctx, req)
+	if !ok {
+		return 0
+	}
+	defer unlock()
 	to := p.LatestPosition(ctx)
 	const activeWindow = 5 * time.Minute
 	presences, err := snapshot.ActivePresence(ctx, spec.AsTimestamp(time.Now().Add(-activeWindow)))
@@ -90,7 +102,11 @@ func (p *PresenceStreamProvider) IncrementalSync(
 	req *types.SyncRequest,
 	from, to types.StreamPosition,
 ) types.StreamPosition {
-	defer p.lockDevice(req)()
+	unlock, ok := p.lockDevice(ctx, req)
+	if !ok {
+		return from
+	}
+	defer unlock()
 	// We pull out a larger number than the filter asks for, since we're filtering out events later
 	const pageSize = 1000
 	presences, err := snapshot.PresenceAfter(ctx, from, synctypes.EventFilter{Limit: pageSize})
@@ -118,7 +134,7 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 	var err error
 	deferred := make(map[string]bool)
 	if !complete {
-		getPresenceForUsers, err = p.getNeededUsersFromRequest(ctx, req, presences)
+		getPresenceForUsers, err = p.getNeededUsersFromRequest(ctx, snapshot, req, presences)
 		if ids, ok := p.pending.Load(device); ok {
 			if pendingIDs, ok := ids.([]string); ok {
 				for _, id := range pendingIDs {
@@ -262,7 +278,7 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 	return lastPos
 }
 
-func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, req *types.SyncRequest, presences map[string]*types.PresenceInternal) ([]string, error) {
+func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal) ([]string, error) {
 	getPresenceForUsers := []string{}
 	// Add presence for users which newly joined a room
 	for userID := range req.MembershipChanges {
@@ -278,18 +294,18 @@ func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, 
 		return getPresenceForUsers, nil
 	}
 
-	// TODO: Check if this is working better than before.
-	if err := p.notifier.LoadRooms(ctx, p.DB, newlyJoined); err != nil {
-		return getPresenceForUsers, fmt.Errorf("unable to refresh notifier lists: %w", err)
+	roomUsers, err := snapshot.AllJoinedUsersInRoom(ctx, newlyJoined)
+	if err != nil {
+		return getPresenceForUsers, fmt.Errorf("unable to load joined users: %w", err)
 	}
 	for _, roomID := range newlyJoined {
-		roomUsers := p.notifier.JoinedUsers(roomID)
-		for i := range roomUsers {
+		users := roomUsers[roomID]
+		for i := range users {
 			// we already got a presence from this user
-			if _, ok := presences[roomUsers[i]]; ok {
+			if _, ok := presences[users[i]]; ok {
 				continue
 			}
-			getPresenceForUsers = append(getPresenceForUsers, roomUsers[i])
+			getPresenceForUsers = append(getPresenceForUsers, users[i])
 		}
 	}
 	return getPresenceForUsers, nil
