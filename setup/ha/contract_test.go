@@ -54,12 +54,11 @@ func TestContractNextKeepsTheFloor(t *testing.T) {
 
 func TestRepairOutboxUpgradeAndRollbackPaths(t *testing.T) {
 	current := Release()
-	require.Equal(t, 1, current.UpgradeFrom)
-	require.Equal(t, 41, current.RollbackTo)
-	for _, level := range []int{18, 33, 38, 39} {
+	require.Equal(t, 42, current.UpgradeFrom)
+	require.Equal(t, 42, current.RollbackTo)
+	require.Equal(t, 42, current.Level)
+	for _, level := range []int{18, 33, 38, 39, 41} {
 		prior := Recorded{Fingerprint: "deployment", Protocol: 1, Level: level, Floor: level}
-		require.NoError(t, current.Admit("deployment", prior))
-		prior.legacyRepairOutbox = true
 		require.ErrorIs(t, current.Admit("deployment", prior), ErrIncompatibleBuild)
 	}
 
@@ -75,9 +74,9 @@ func TestRepairOutboxUpgradeAndRollbackPaths(t *testing.T) {
 
 	// After offline reconciliation, the table may remain but the floor prevents
 	// any old writer from adding to it again.
-	active := current.Next("deployment", "v40", Recorded{})
+	active := current.Next("deployment", "v42", Recorded{})
 	active.legacyRepairOutbox = true
-	require.Equal(t, 40, active.Floor)
+	require.Equal(t, 42, active.Floor)
 	require.ErrorIs(t, old.Admit("deployment", active), ErrIncompatibleBuild)
 	require.NoError(t, current.Admit("deployment", active))
 }

@@ -7,10 +7,12 @@
 package federationapi
 
 import (
+	"context"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/fclient"
+	natsclient "github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 
 	federationAPI "codefloe.com/pat-s/zendrite/federationapi/api"
@@ -149,6 +151,13 @@ func NewUnstartedInternalAPI(
 	}
 
 	fedAPI := internal.NewFederationInternalAPI(federationDB, cfg, rsAPI, federation, &stats, caches, queues, keyRing)
+	fedAPI.SetOutputStreamSnapshot(func(ctx context.Context) (string, uint64, error) {
+		info, err := js.StreamInfo(cfg.Matrix.JetStream.Prefixed(jetstream.OutputRoomEvent), natsclient.Context(ctx))
+		if err != nil {
+			return "", 0, err
+		}
+		return info.Created.UTC().Format(time.RFC3339Nano), info.State.LastSeq, nil
+	})
 
 	// The partial state worker handles MSC3706 faster joins.
 	partialStateWorker := internal.NewPartialStateWorker(processContext, rsAPI, fedAPI)

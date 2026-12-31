@@ -1616,6 +1616,10 @@ func (w *PartialStateWorker) applyState(
 // refreshJoinedHosts replaces the joined hosts of a room with the servers of its
 // joined members, as known from the room's current state.
 func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID string) error {
+	incarnation, streamSeq, err := w.fedAPI.outputStreamState(ctx)
+	if err != nil {
+		return fmt.Errorf("read OutputRoomEvent stream state: %w", err)
+	}
 	var res roomserverAPI.QueryMembershipsForRoomResponse
 	if err := w.rsAPI.QueryMembershipsForRoom(ctx, &roomserverAPI.QueryMembershipsForRoomRequest{
 		RoomID: roomID, JoinedOnly: true,
@@ -1632,6 +1636,14 @@ func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID stri
 			continue
 		}
 		hosts = append(hosts, federationTypes.JoinedHost{MemberEventID: ev.EventID, ServerName: domain})
+	}
+	if restorer, ok := w.fedAPI.db.(interface {
+		RestoreJoinedHosts(ctx context.Context, roomID string, hosts []federationTypes.JoinedHost, incarnation string, sequence uint64) error
+	}); ok && incarnation != "" {
+		if err := restorer.RestoreJoinedHosts(ctx, roomID, hosts, incarnation, streamSeq); err != nil {
+			return fmt.Errorf("RestoreJoinedHosts: %w", err)
+		}
+		return nil
 	}
 	if _, err := w.fedAPI.db.UpdateRoom(ctx, roomID, hosts, nil, nil, true, 0); err != nil {
 		return fmt.Errorf("UpdateRoom: %w", err)

@@ -326,6 +326,12 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 			current[ev.EventID()] = true
 		}
 	}
+	roomID := ore.Event.RoomID().String()
+	type streamJoinedHostsStore interface {
+		RewriteRoomFromStream(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost, sequence uint64, incarnation string) ([]types.JoinedHost, error)
+		UpdateRoomFromStream(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool, sequence uint64, incarnation string) ([]types.JoinedHost, error)
+	}
+	streamDB, streamScoped := s.db.(streamJoinedHostsStore)
 	var removeJoinedHostIDs, keepRemovedIDs []string
 	for _, host := range removedJoinedHosts {
 		// Only a consumed later addition supersedes this removal. The
@@ -338,7 +344,13 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		}
 	}
 	var oldJoinedHosts []types.JoinedHost
-	roomID := ore.Event.RoomID().String()
+	var incarnation string
+	if streamScoped {
+		incarnation, err = s.outputStreamIncarnation(s.ctx)
+		if err != nil {
+			return fmt.Errorf("read OutputRoomEvent stream incarnation: %w", err)
+		}
+	}
 	if rewritesState {
 		if redelivered {
 			later, lookupErr := s.overtakenRewrite(roomID, addsJoinedHosts)
@@ -349,7 +361,13 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		}
 		// The transaction distinguishes a first successful delivery from
 		// a replay. Only the former may restore previously removed joins.
-		oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts, sequence)
+		if streamScoped {
+			oldJoinedHosts, err = streamDB.RewriteRoomFromStream(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts, sequence, incarnation)
+		} else {
+			oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts, sequence)
+		}
+	} else if streamScoped {
+		oldJoinedHosts, err = streamDB.UpdateRoomFromStream(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false, sequence, incarnation)
 	} else {
 		oldJoinedHosts, err = s.db.UpdateRoom(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false, sequence)
 	}
@@ -480,6 +498,17 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 	return s.queues.SendEvent(
 		ore.Event, spec.ServerName(ore.SendAsServer), joinedHostsAtEvent,
 	)
+}
+
+func (s *OutputRoomEventConsumer) outputStreamIncarnation(ctx context.Context) (string, error) {
+	if s.jetstream == nil || s.topic == "" {
+		return "", nil
+	}
+	info, err := s.jetstream.StreamInfo(s.topic, nats.Context(ctx))
+	if err != nil {
+		return "", err
+	}
+	return info.Created.UTC().Format(time.RFC3339Nano), nil
 }
 
 // overtakenRewrite preserves later joins only if their output has already

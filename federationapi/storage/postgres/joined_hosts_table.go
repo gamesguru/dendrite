@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS federationsender_join_progress (
     PRIMARY KEY (room_id, event_id)
 );
 
+CREATE TABLE IF NOT EXISTS federationsender_room_stream_progress (
+    room_id TEXT NOT NULL PRIMARY KEY,
+    stream_incarnation TEXT NOT NULL,
+    stream_seq BIGINT NOT NULL
+);
+
 -- Removed state event IDs must not be re-added by a redelivered event after
 -- the event which removed them has already been processed.
 CREATE TABLE IF NOT EXISTS federationsender_removed_state_events (

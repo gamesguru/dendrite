@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -55,14 +56,85 @@ type Database struct {
 }
 
 func (d *Database) RewriteRoom(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost, sequence uint64) ([]types.JoinedHost, error) {
-	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID, sequence)
+	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID, sequence, "", false)
+}
+
+// RewriteRoomFromStream applies a rewrite tagged with the OutputRoomEvent
+// stream incarnation, so sequence comparisons survive stream recreation.
+func (d *Database) RewriteRoomFromStream(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost, sequence uint64, incarnation string) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, hosts, nil, nil, true, eventID, sequence, incarnation, false)
 }
 
 // UpdateRoom updates the joined hosts for a room when processing a roomserver
 // event from JetStream.
 // It returns the previous hosts, or the added hosts when purgeRoomFirst is set.
 func (d *Database) UpdateRoom(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool, sequence uint64) ([]types.JoinedHost, error) {
-	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "", sequence)
+	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "", sequence, "", false)
+}
+
+// UpdateRoomFromStream updates joined hosts using an OutputRoomEvent stream
+// incarnation alongside the sequence.
+func (d *Database) UpdateRoomFromStream(ctx context.Context, roomID string, addHosts []types.JoinedHost, removeHosts, keepRemoved []string, purgeRoomFirst bool, sequence uint64, incarnation string) ([]types.JoinedHost, error) {
+	return d.updateRoom(ctx, roomID, addHosts, removeHosts, keepRemoved, purgeRoomFirst, "", sequence, incarnation, false)
+}
+
+// RestoreJoinedHosts replaces a room's joined hosts from its current state and
+// records the restored joins after the stream's last published sequence.
+func (d *Database) RestoreJoinedHosts(ctx context.Context, roomID string, hosts []types.JoinedHost, incarnation string, sequence uint64) error {
+	_, err := d.updateRoom(ctx, roomID, hosts, nil, nil, true, "", sequence, incarnation, true)
+	return err
+}
+
+func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, roomID, incarnation string, sequence uint64) (uint64, error) {
+	var previous string
+	var previousSeq uint64
+	err := txn.QueryRowContext(ctx,
+		`SELECT stream_incarnation,stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`, roomID,
+	).Scan(&previous, &previousSeq)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Old join-progress rows predate stream incarnations and cannot be
+		// compared with this stream. The offline upgrade drains them first.
+		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
+			return 0, err
+		}
+		_, err = txn.ExecContext(ctx,
+			`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3)`,
+			roomID, incarnation, sequence)
+		return sequence, err
+	case err != nil:
+		return 0, err
+	case previous != incarnation:
+		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
+			return 0, err
+		}
+		_, err = txn.ExecContext(ctx,
+			`UPDATE federationsender_room_stream_progress SET stream_incarnation=$2,stream_seq=$3 WHERE room_id=$1`,
+			roomID, incarnation, sequence)
+		return sequence, err
+	case sequence > previousSeq:
+		_, err = txn.ExecContext(ctx,
+			`UPDATE federationsender_room_stream_progress SET stream_seq=$2 WHERE room_id=$1`,
+			roomID, sequence)
+		return sequence, err
+	default:
+		return previousSeq, nil
+	}
+}
+
+func (d *Database) restoredJoinPosition(ctx context.Context, txn *sql.Tx, roomID string) (uint64, bool, error) {
+	var sequence uint64
+	err := txn.QueryRowContext(ctx,
+		`SELECT stream_seq FROM federationsender_room_stream_progress WHERE room_id=$1`,
+		roomID,
+	).Scan(&sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return sequence + 1, true, nil
 }
 
 func (d *Database) updateRoom(
@@ -70,18 +142,42 @@ func (d *Database) updateRoom(
 	roomID string,
 	addHosts []types.JoinedHost,
 	removeHosts, keepRemoved []string,
-	purgeRoomFirst bool, rewriteID string, sequence uint64,
+	purgeRoomFirst bool, rewriteID string, sequence uint64, incarnation string, restore bool,
 ) (joinedHosts []types.JoinedHost, err error) {
 	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		var joinSequence uint64
+		recordJoinProgress := false
+		switch {
+		case restore:
+			effective, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
+			if err != nil {
+				return fmt.Errorf("record restored room stream progress: %w", err)
+			}
+			joinSequence = effective + 1
+			recordJoinProgress = true
+		case sequence > 0:
+			if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
+				return fmt.Errorf("record room stream progress: %w", err)
+			}
+			joinSequence = sequence
+			recordJoinProgress = true
+		default:
+			restoreSequence, restored, err := d.restoredJoinPosition(ctx, txn, roomID)
+			if err != nil {
+				return fmt.Errorf("read restored join position: %w", err)
+			}
+			joinSequence = restoreSequence
+			recordJoinProgress = restored
+		}
 		// Record the output that installed each join in the same transaction.
 		// A later restoration can overtake a retried leave, even across restarts.
 		recordJoin := func(id string) error {
-			if sequence == 0 {
+			if !recordJoinProgress {
 				return nil
 			}
 			_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
 				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
-				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, sequence)
+				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, joinSequence)
 			return err
 		}
 		if purgeRoomFirst {
@@ -783,6 +879,9 @@ func (d *Database) PurgeRoom(ctx context.Context, roomID string) error {
 			return fmt.Errorf("failed to purge joined hosts: %w", err)
 		}
 		if _, err := txn.ExecContext(ctx, "DELETE FROM federationsender_join_progress WHERE room_id=$1", roomID); err != nil {
+			return err
+		}
+		if _, err := txn.ExecContext(ctx, "DELETE FROM federationsender_room_stream_progress WHERE room_id=$1", roomID); err != nil {
 			return err
 		}
 		if err := d.FederationJoinedHosts.DeleteRemovedStateEventsForRoom(ctx, txn, roomID); err != nil {

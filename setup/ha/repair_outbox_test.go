@@ -27,12 +27,13 @@ func TestLegacyRepairOutboxRefusesRollingUpgrade(t *testing.T) {
 		outbox       bool
 		refused      bool
 	}{
-		{name: "main", level: 33, floor: 27},
-		{name: "upstream level 38", level: 38, floor: 1},
+		{name: "main", level: 33, floor: 27, refused: true},
+		{name: "upstream level 38", level: 38, floor: 1, refused: true},
 		{name: "repair build", level: 39, floor: 38, outbox: true, refused: true},
 		{name: "rolled back below the repair builds", level: 33, floor: 27, outbox: true, refused: true},
 		{name: "earlier level 40 build", level: 40, floor: 38, outbox: true, refused: true},
-		{name: "already reconciled", level: 40, floor: 40, outbox: true},
+		{name: "already reconciled", level: 40, floor: 40, outbox: true, refused: true},
+		{name: "earlier level 41 build", level: 41, floor: 41, refused: true},
 		{name: "record reset by the offline procedure", outbox: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

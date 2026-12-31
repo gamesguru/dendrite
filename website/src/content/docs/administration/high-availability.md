@@ -316,6 +316,14 @@ Level 41 records the consumed roomserver output sequence of join additions in
 `federationsender_join_progress`, so a redelivered leave only preserves a join
 whose restoring output has already been applied. Queued downloaded state uses
 a format older builds cannot read, so rollback stops at level 41.
+Level 42 records the `OutputRoomEvent` stream incarnation with each room's
+consumed sequence, so progress from an earlier stream cannot suppress a removal
+after stream recreation. Upgrading from level 41 or earlier requires an offline
+upgrade: before stopping the old build, drain `OutputRoomEvent` so the
+federation consumer has no pending or unacknowledged messages, then reset
+compatibility as described under [offline upgrades](#offline-upgrades). Those
+builds may have restored joins before join progress existed. A level-41 writer
+does not update the incarnation record, so rollback stops at level 42 as well.
 
 Before switching from a build with the repair outbox:
 

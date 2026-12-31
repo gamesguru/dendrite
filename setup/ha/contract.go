@@ -57,7 +57,7 @@ type Contract struct {
 var release = Contract{
 	Protocol:    1,
 	Level:       releaseLevel,
-	UpgradeFrom: 1,
+	UpgradeFrom: upgradeFromLevel,
 	RollbackTo:  rollbackToLevel,
 }
 
@@ -122,12 +122,20 @@ var release = Contract{
 // the roomserver output stream sequence which consumed each join addition, so
 // a retried leave preserves only joins restored by an already consumed output.
 // Queued downloaded state uses a format older builds cannot read, so rollback
-// stops at level 41.
+// stops at level 41. Level 42 records the OutputRoomEvent stream incarnation
+// with each room's consumed sequence, so progress from an earlier incarnation
+// cannot suppress removals after stream recreation. Upgrading from level 41 or
+// earlier requires an offline upgrade after draining OutputRoomEvent, because
+// those builds may have restored joins before progress existed. A level-41
+// writer does not update the incarnation record, so rollback stops at level
+// 42 as well.
 const (
 	repairOutboxRemovalLevel = 40
 	joinProgressLevel        = 41
-	releaseLevel             = joinProgressLevel
-	rollbackToLevel          = joinProgressLevel
+	joinIncarnationLevel     = 42
+	releaseLevel             = joinIncarnationLevel
+	upgradeFromLevel         = joinIncarnationLevel
+	rollbackToLevel          = joinIncarnationLevel
 )
 
 // contractOverride replaces the release contract in qualification builds,
