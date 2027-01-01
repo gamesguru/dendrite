@@ -343,6 +343,13 @@ func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, 
 	}
 	for _, roomID := range newlyJoined {
 		users := roomUsers[roomID]
+		// Room events and presence are read through separate snapshots. A room
+		// may have been left after its join event was selected for this response.
+		// Do not disclose the room's member presence unless the current snapshot
+		// still shows the requester as joined.
+		if !slices.Contains(users, req.Device.UserID) {
+			continue
+		}
 		for i := range users {
 			joinedUsers[users[i]] = struct{}{}
 			// we already got a presence from this user

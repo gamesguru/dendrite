@@ -74,6 +74,28 @@ func TestCompletePresenceTrustsSnapshotQuery(t *testing.T) {
 	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
 }
 
+func TestIncrementalPresenceSkipsMembersAfterLeave(t *testing.T) {
+	const local, remote, room = "@local:test", "@remote:example.org", "!room:test"
+	provider := &PresenceStreamProvider{notifier: notifier.NewNotifier(nil)}
+	req := &types.SyncRequest{Device: &userapi.Device{UserID: local}, Response: types.NewResponse()}
+	joined := types.NewJoinResponse()
+	stateKey := local
+	joined.State.Events = append(joined.State.Events, synctypes.ClientEvent{
+		Type: spec.MRoomMember, StateKey: &stateKey, Content: spec.RawJSON(`{"membership":"join"}`),
+	})
+	req.Response.Rooms.Join[room] = joined
+	page := presenceSnapshot{
+		updates: map[string]*types.PresenceInternal{},
+		current: map[string]*types.PresenceInternal{
+			remote: {UserID: remote, ClientFields: types.PresenceClientResponse{Presence: "online"}},
+		},
+		// The presence snapshot was taken after the requester left.
+		joined: map[string][]string{room: {remote}},
+	}
+	provider.IncrementalSync(t.Context(), page, req, 1, 2)
+	require.Empty(t, req.Response.Presence.Events)
+}
+
 func (s presenceSnapshot) PresenceAfter(context.Context, types.StreamPosition, synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {
 	return s.updates, nil
 }
