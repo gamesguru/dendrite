@@ -162,7 +162,13 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 		return from
 	}
 	deferred := make(map[string]bool)
-	if !complete {
+	if complete {
+		// The complete-sync query checked room sharing in this same snapshot,
+		// which the notifier may lag behind.
+		for userID := range presences {
+			snapshotShared[userID] = struct{}{}
+		}
+	} else {
 		var pendingIDs []string
 		if ids, ok := p.pending.Load(device); ok {
 			pendingIDs, _ = ids.([]string)

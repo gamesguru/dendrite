@@ -58,6 +58,22 @@ func TestCompletePresenceUsesSnapshotMembership(t *testing.T) {
 	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
 }
 
+// The query for a complete sync already checks sharing in the snapshot, so a
+// stale notifier must not drop its results, even if the response does not show
+// our own join as new.
+func TestCompletePresenceTrustsSnapshotQuery(t *testing.T) {
+	const local, remote = "@local:test", "@remote:example.org"
+	provider := &PresenceStreamProvider{notifier: notifier.NewNotifier(nil)}
+	req := &types.SyncRequest{Device: &userapi.Device{UserID: local}, Response: types.NewResponse()}
+	req.Filter.Presence.Limit = 10
+	page := presenceSnapshot{
+		updates: map[string]*types.PresenceInternal{remote: {UserID: remote, StreamPos: 1, ClientFields: types.PresenceClientResponse{Presence: "online"}}},
+	}
+	provider.CompleteSync(t.Context(), page, req)
+	require.Len(t, req.Response.Presence.Events, 1)
+	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
+}
+
 func (s presenceSnapshot) PresenceAfter(context.Context, types.StreamPosition, synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {
 	return s.updates, nil
 }
