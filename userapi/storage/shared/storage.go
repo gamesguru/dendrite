@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/fclient"
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
 
 	clientapi "codefloe.com/pat-s/zendrite/clientapi/api"
@@ -1490,6 +1492,40 @@ func (d *KeyDatabase) DeviceKeysForUser(ctx context.Context, userID string, devi
 	return d.DeviceKeysTable.SelectBatchDeviceKeys(ctx, userID, deviceIDs, includeEmpty)
 }
 
+// RefreshLocalDeviceKeys gives the existing keys of the given devices new stream
+// IDs without changing the keys or bringing deleted ones back.
+func (d *KeyDatabase) RefreshLocalDeviceKeys(ctx context.Context, userID string, deviceIDs []string) (keys []api.DeviceMessage, err error) {
+	if len(deviceIDs) == 0 {
+		return nil, nil // asking for no device IDs would select all devices
+	}
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		var err error
+		keys, err = d.DeviceKeysTable.SelectDeviceKeysForUpdate(ctx, txn, userID, deviceIDs)
+		if err != nil {
+			return fmt.Errorf("d.DeviceKeysTable.SelectDeviceKeysForUpdate: %w", err)
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		streamID, err := d.DeviceKeysTable.SelectMaxStreamIDForUser(ctx, txn, userID)
+		if err != nil {
+			return fmt.Errorf("d.DeviceKeysTable.SelectMaxStreamIDForUser: %w", err)
+		}
+		for i := range keys {
+			streamID++
+			if err = d.DeviceKeysTable.UpdateDeviceKeyStreamID(ctx, txn, userID, keys[i].DeviceID, streamID); err != nil {
+				return fmt.Errorf("d.DeviceKeysTable.UpdateDeviceKeyStreamID: %w", err)
+			}
+			keys[i].StreamID = streamID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 func (d *KeyDatabase) ClaimKeys(ctx context.Context, userToDeviceToAlgorithm map[string]map[string]string) ([]api.OneTimeKeys, error) {
 	var result []api.OneTimeKeys
 	err := d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
@@ -1520,10 +1556,17 @@ func (d *KeyDatabase) ClaimKeys(ctx context.Context, userToDeviceToAlgorithm map
 }
 
 func (d *KeyDatabase) StoreKeyChange(ctx context.Context, userID string) (id int64, err error) {
-	err = d.Writer.Do(nil, nil, func(_ *sql.Tx) error {
+	write := func(_ *sql.Tx) error {
 		id, err = d.KeyChangesTable.InsertKeyChange(ctx, userID)
 		return err
-	})
+	}
+	if writer, ok := d.Writer.(interface {
+		DoContext(context.Context, *sql.DB, *sql.Tx, func(*sql.Tx) error) error
+	}); ok {
+		err = writer.DoContext(ctx, nil, nil, write)
+	} else {
+		err = d.Writer.Do(nil, nil, write)
+	}
 	return
 }
 
@@ -1615,6 +1658,35 @@ func (d *KeyDatabase) CrossSigningKeysDataForUser(ctx context.Context, userID st
 // CrossSigningSigsForTarget returns the signatures for a given user's key ID, if any.
 func (d *KeyDatabase) CrossSigningSigsForTarget(ctx context.Context, originUserID, targetUserID string, targetKeyID gomatrixserverlib.KeyID) (types.CrossSigningSigMap, error) {
 	return d.CrossSigningSigsTable.SelectCrossSigningSigsForTarget(ctx, nil, originUserID, targetUserID, targetKeyID)
+}
+
+// WithDeviceSignatures returns the device keys with their owners' cross-signing signatures added.
+// The given messages are left as they are.
+func (d *KeyDatabase) WithDeviceSignatures(ctx context.Context, keys []api.DeviceMessage) ([]api.DeviceMessage, error) {
+	signed := slices.Clone(keys)
+	for i, key := range keys {
+		if key.DeviceKeys == nil || len(key.KeyJSON) == 0 {
+			continue // not a device, or a deleted one
+		}
+		sigs, err := d.CrossSigningSigsForTarget(ctx, key.UserID, key.UserID, gomatrixserverlib.KeyID(key.DeviceID))
+		if err != nil {
+			return nil, fmt.Errorf("d.CrossSigningSigsForTarget: %w", err)
+		}
+		if len(sigs) == 0 {
+			continue
+		}
+		deviceKeys := *key.DeviceKeys
+		if deviceKeys.KeyJSON, err = sigs.AddToJSON(key.KeyJSON); err != nil {
+			// Clients choose what they upload. Failing here would hold up the
+			// user's other devices, and callers which retry, for good.
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"user_id": key.UserID, "device_id": key.DeviceID,
+			}).Warn("Failed to add signatures to malformed device keys")
+			continue
+		}
+		signed[i].DeviceKeys = &deviceKeys
+	}
+	return signed, nil
 }
 
 // StoreCrossSigningKeysForUser stores the latest known cross-signing keys for a user.

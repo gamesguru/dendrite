@@ -52,7 +52,7 @@ func TestGetTimelineEvents_RoomReenteringAfterGap_DoesNotDropEvents(t *testing.T
 	fromToken := &types.StreamingToken{PDUPosition: 90} // connection-level since, ahead of LastToken
 	currentPos := types.StreamingToken{PDUPosition: 100}
 
-	timeline, limited, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
+	timeline, limited, _, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
 	require.NoError(t, err)
 	assert.False(t, limited)
 
@@ -99,7 +99,7 @@ func TestGetTimelineEvents_RoomContinuouslyLive_OnlyReturnsNewEvents(t *testing.
 	fromToken := &types.StreamingToken{PDUPosition: 90}
 	currentPos := types.StreamingToken{PDUPosition: 100}
 
-	timeline, _, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
+	timeline, _, _, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
 	require.NoError(t, err)
 
 	require.Len(t, timeline, 1)
@@ -132,7 +132,7 @@ func TestGetTimelineEvents_VisibilityLookupFailureFailsRoom(t *testing.T) {
 	fromToken := &types.StreamingToken{PDUPosition: 90}
 	currentPos := types.StreamingToken{PDUPosition: 100}
 
-	timeline, limited, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
+	timeline, limited, _, numLive, err := rp.getTimelineEvents(ctx, snapshot, roomID, userID, 10, roomState, currentPos, fromToken)
 	require.Error(t, err, "a membership lookup failure must hold the room's position")
 	require.Nil(t, timeline)
 	require.False(t, limited)

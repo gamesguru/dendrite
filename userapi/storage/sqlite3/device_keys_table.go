@@ -47,6 +47,12 @@ const selectBatchDeviceKeysSQL = "" +
 const selectBatchDeviceKeysWithEmptiesSQL = "" +
 	"SELECT device_id, key_json, stream_id, display_name FROM keyserver_device_keys WHERE user_id=$1"
 
+const selectDeviceKeysForUpdateSQL = "" +
+	"SELECT device_id, key_json, stream_id, display_name FROM keyserver_device_keys WHERE user_id=$1 AND key_json <> ''"
+
+const updateDeviceKeyStreamIDSQL = "" +
+	"UPDATE keyserver_device_keys SET stream_id = $1 WHERE user_id=$2 AND device_id=$3"
+
 const selectMaxStreamForUserSQL = "" +
 	"SELECT MAX(stream_id) FROM keyserver_device_keys WHERE user_id=$1"
 
@@ -65,6 +71,8 @@ type deviceKeysStatements struct {
 	selectDeviceKeysStmt                 *sql.Stmt
 	selectBatchDeviceKeysStmt            *sql.Stmt
 	selectBatchDeviceKeysWithEmptiesStmt *sql.Stmt
+	selectDeviceKeysForUpdateStmt        *sql.Stmt
+	updateDeviceKeyStreamIDStmt          *sql.Stmt
 	selectMaxStreamForUserStmt           *sql.Stmt
 	deleteDeviceKeysStmt                 *sql.Stmt
 	deleteAllDeviceKeysStmt              *sql.Stmt
@@ -83,11 +91,55 @@ func NewSqliteDeviceKeysTable(db *sql.DB) (tables.DeviceKeys, error) {
 		{&s.selectDeviceKeysStmt, selectDeviceKeysSQL},
 		{&s.selectBatchDeviceKeysStmt, selectBatchDeviceKeysSQL},
 		{&s.selectBatchDeviceKeysWithEmptiesStmt, selectBatchDeviceKeysWithEmptiesSQL},
+		{&s.selectDeviceKeysForUpdateStmt, selectDeviceKeysForUpdateSQL},
+		{&s.updateDeviceKeyStreamIDStmt, updateDeviceKeyStreamIDSQL},
 		{&s.selectMaxStreamForUserStmt, selectMaxStreamForUserSQL},
 		// {&s.countStreamIDsForUserStmt, countStreamIDsForUserSQL}, // prepared at runtime
 		{&s.deleteDeviceKeysStmt, deleteDeviceKeysSQL},
 		{&s.deleteAllDeviceKeysStmt, deleteAllDeviceKeysSQL},
 	}.Prepare(db)
+}
+
+func (s *deviceKeysStatements) SelectDeviceKeysForUpdate(ctx context.Context, txn *sql.Tx, userID string, deviceIDs []string) ([]api.DeviceMessage, error) {
+	if len(deviceIDs) == 0 {
+		return nil, nil
+	}
+	deviceIDMap := make(map[string]bool, len(deviceIDs))
+	for _, id := range deviceIDs {
+		deviceIDMap[id] = true
+	}
+	stmt := sqlutil.TxStmt(txn, s.selectDeviceKeysForUpdateStmt)
+	rows, err := stmt.QueryContext(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "selectDeviceKeysForUpdateStmt: rows.close() failed")
+	var result []api.DeviceMessage
+	var displayName sql.NullString
+	for rows.Next() {
+		dk := api.DeviceMessage{
+			Type: api.TypeDeviceKeyUpdate,
+			DeviceKeys: &api.DeviceKeys{
+				UserID: userID,
+			},
+		}
+		if err := rows.Scan(&dk.DeviceID, &dk.KeyJSON, &dk.StreamID, &displayName); err != nil {
+			return nil, err
+		}
+		if displayName.Valid {
+			dk.DisplayName = displayName.String
+		}
+		if deviceIDMap[dk.DeviceID] {
+			result = append(result, dk)
+		}
+	}
+	return result, rows.Err()
+}
+
+func (s *deviceKeysStatements) UpdateDeviceKeyStreamID(ctx context.Context, txn *sql.Tx, userID, deviceID string, streamID int64) error {
+	stmt := sqlutil.TxStmt(txn, s.updateDeviceKeyStreamIDStmt)
+	_, err := stmt.ExecContext(ctx, streamID, userID, deviceID)
+	return err
 }
 
 func (s *deviceKeysStatements) DeleteDeviceKeys(ctx context.Context, txn *sql.Tx, userID, deviceID string) error {

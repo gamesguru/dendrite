@@ -379,6 +379,13 @@ func (r *Inputer) processRoomEvent(
 		if !isRejected && !hasPartialState {
 			for _, knownEvent := range knownEvents {
 				if knownEvent.Rejected {
+					// During a stub-room join, an auth event may only be rejected
+					// because the join state is not available yet. Defer old events
+					// until that state is installed; in an initialized room, persist
+					// a definitive rejection so unrelated gap branches can proceed.
+					if input.Kind == api.KindOld && (roomInfo == nil || roomInfo.IsStub()) {
+						return fmt.Errorf("auth event %s was rejected: %w", knownEvent.EventID(), errStateUnavailable)
+					}
 					isRejected = true
 					rejectionErr = fmt.Errorf("auth event %s was rejected", knownEvent.EventID())
 					break
@@ -1010,6 +1017,12 @@ func (r *Inputer) processStateBefore(
 			RoomID:       event.RoomID().String(),
 			PrevEventIDs: event.PrevEventIDs(),
 			StateToFetch: tuplesNeeded,
+			// The resident server can send our own join back to us before the
+			// join has finished. The history fetched for it is processed while
+			// the room has no current state, but the state before each event is
+			// known from its prev events. Rejecting it would be permanent, and
+			// would reject every later event that cites it too.
+			AllowStubRoom: input.Kind == api.KindOld,
 		}
 		stateBeforeRes := &api.QueryStateAfterEventsResponse{}
 		if err = r.Queryer.QueryStateAfterEvents(ctx, stateBeforeReq, stateBeforeRes); err != nil {
@@ -1524,7 +1537,7 @@ func (r *Inputer) calculateAndSetState(
 		// We've been told what the state at the event is so we don't need to calculate it.
 		// Check that those state events are in the database and store the state.
 		var entries []types.StateEntry
-		if entries, err = r.DB.StateEntriesForEventIDs(ctx, input.StateEventIDs, true); err != nil {
+		if entries, err = updater.StateEntriesForEventIDs(ctx, input.StateEventIDs, true); err != nil {
 			return fmt.Errorf("updater.StateEntriesForEventIDs: %w", err)
 		}
 		entries = types.DeduplicateStateEntries(entries)

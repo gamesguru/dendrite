@@ -249,6 +249,11 @@ type KeyChangeDatabase interface {
 	// StoreKeyChange stores key change metadata and returns the device change ID which represents the position in the /sync stream for this device change.
 	// `userID` is the the user who has changed their keys in some way.
 	StoreKeyChange(ctx context.Context, userID string) (int64, error)
+
+	// WithDeviceSignatures returns the device keys with the signatures their owners uploaded for them with
+	// /keys/signatures/upload, which are stored apart from the keys. Use it for keys that leave this server, and
+	// do not store the result: uploaded keys are compared with the stored ones to find out if they changed.
+	WithDeviceSignatures(ctx context.Context, keys []api.DeviceMessage) ([]api.DeviceMessage, error)
 }
 
 type KeyDatabase interface {
@@ -280,6 +285,12 @@ type KeyDatabase interface {
 	// The `StreamID` for each message is set on successful insertion. In the event the key already exists, the existing StreamID is set.
 	// Returns an error if there was a problem storing the keys.
 	StoreLocalDeviceKeys(ctx context.Context, keys []api.DeviceMessage) error
+
+	// RefreshLocalDeviceKeys gives the existing device keys for the given device IDs new
+	// stream IDs without changing their keys, and returns them. Deleted or unknown devices
+	// are skipped. The keys are read and updated in one transaction, so a concurrent
+	// deletion or key replacement is not overwritten by an older snapshot.
+	RefreshLocalDeviceKeys(ctx context.Context, userID string, deviceIDs []string) ([]api.DeviceMessage, error)
 
 	// StoreRemoteDeviceKeys persists the given keys. Keys with the same user ID and device ID will be replaced. An empty KeyJSON removes the key
 	// for this (user, device). Does not modify the stream ID for keys. User IDs in `clearUserIDs` will have all their device keys deleted prior

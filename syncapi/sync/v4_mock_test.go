@@ -267,6 +267,10 @@ func (m *mockSnapshot) EventPositionInTopology(ctx context.Context, eventID stri
 	return types.TopologyToken{Depth: 10, PDUPosition: 100}, nil
 }
 
+func (m *mockSnapshot) LastExcludedEventAfterTopologyPosition(context.Context, string, types.TopologyToken, types.TopologyToken) (types.TopologyToken, bool, error) {
+	return types.TopologyToken{}, false, nil
+}
+
 // Transaction interface methods (no-ops for testing).
 func (m *mockSnapshot) Commit() error   { return nil }
 func (m *mockSnapshot) Rollback() error { return nil }

@@ -88,8 +88,9 @@ func (e *asyncUploadEnv) download(mediaID types.MediaID, query string, pendingUp
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/_matrix/client/v1/media/download/localhost/"+string(mediaID)+query, nil)
 	Download(
-		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, nil, nil,
+		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, DownloadClients{}, nil,
 		e.remote, e.thumbnails, pendingUploads, false, "", false,
+		nil, nil, nil,
 	)
 	return rec
 }

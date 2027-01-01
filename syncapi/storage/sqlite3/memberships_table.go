@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS syncapi_membership_history (
 -- catch-up below needs the global maximum and the rows past it, which only a
 -- stream_pos index answers without scanning either table on every startup.
 DROP INDEX IF EXISTS syncapi_membership_history_pos_idx;
+-- SQLite prefers these for lookups of one room, and then reads the user's rows
+-- of every room. Nothing else needs them.
+DROP INDEX IF EXISTS syncapi_membership_history_user_stream_pos_idx;
+DROP INDEX IF EXISTS syncapi_memberships_user_stream_pos_idx;
 CREATE INDEX IF NOT EXISTS syncapi_membership_history_stream_pos_idx ON syncapi_membership_history (stream_pos);
 CREATE INDEX IF NOT EXISTS syncapi_memberships_stream_pos_idx ON syncapi_memberships (stream_pos);
 -- Backfill from the current-state table so lookups before the upgrade don't

@@ -1270,12 +1270,16 @@ func Test3PID(t *testing.T) {
 					resp.Medium = "email"
 					resp.Address = "somerandom@address.com"
 				}
-				_ = json.NewEncoder(w).Encode(resp)
+				if err := json.NewEncoder(w).Encode(resp); err != nil {
+					t.Errorf("failed to encode response: %v", err)
+				}
 			case "/_matrix/identity/v2/3pid/bind":
 				_, _ = w.Write([]byte(`{"medium":"email","address":"somerandom@address.com"}`))
 			case "/_matrix/identity/v2/validate/email/requestToken":
 				resp := threepid.SID{SID: "randomSID"}
-				_ = json.NewEncoder(w).Encode(resp)
+				if err := json.NewEncoder(w).Encode(resp); err != nil {
+					t.Errorf("failed to encode response: %v", err)
+				}
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -2666,6 +2670,32 @@ func TestReportEvent(t *testing.T) {
 
 			if w.Code != http.StatusOK {
 				t.Fatalf("expected report to be successful, got HTTP %d instead: %s", w.Code, w.Body.String())
+			}
+		})
+
+		t.Run("report reason over the limit is rejected", func(t *testing.T) {
+			w = httptest.NewRecorder()
+			longReason, err := json.Marshal(map[string]string{"reason": strings.Repeat("x", (5<<10)+1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/_matrix/client/v3/rooms/%s/report/%s", room.ID, eventToReport.EventID()), bytes.NewReader(longReason))
+			req.Header.Set("Authorization", "Bearer "+accessTokens[charlie].accessToken)
+			routers.Client.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected overlong reason to fail with HTTP 400, got %d: %s", w.Code, w.Body.String())
+			}
+		})
+
+		t.Run("report body over the limit is rejected", func(t *testing.T) {
+			w = httptest.NewRecorder()
+			oversizedBody := append([]byte(`{"reason":"ok","padding":"`), bytes.Repeat([]byte("x"), 16<<10)...)
+			oversizedBody = append(oversizedBody, []byte(`"}`)...)
+			req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/_matrix/client/v3/rooms/%s/report/%s", room.ID, eventToReport.EventID()), bytes.NewReader(oversizedBody))
+			req.Header.Set("Authorization", "Bearer "+accessTokens[charlie].accessToken)
+			routers.Client.ServeHTTP(w, req)
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected oversized body to fail with HTTP 413, got %d: %s", w.Code, w.Body.String())
 			}
 		})
 	})

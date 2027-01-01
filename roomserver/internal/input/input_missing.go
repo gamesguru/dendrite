@@ -317,7 +317,15 @@ func (t *missingStateReq) processEventWithMissingState(
 	newEvents = newEvents[1:]
 
 	resolvedState, err := t.lookupResolvedStateBeforeEvent(ctx, backwardsExtremity, roomVersion)
-	if err != nil {
+	var notAllowed *gomatrixserverlib.NotAllowed
+	switch {
+	case err == nil:
+	case resolvedState != nil && errors.As(err, &notAllowed):
+		// The state is known, but does not allow the extremity. That is no
+		// reason to reject e, which only follows it: processing the extremity
+		// with this state below rejects and stores just that event.
+		t.log.WithError(err).Warnf("Backwards extremity %s is not allowed by the state before it", backwardsExtremity.EventID())
+	default:
 		return nil, fmt.Errorf("t.lookupState (backwards extremity): %w", err)
 	}
 
@@ -454,6 +462,8 @@ func (t *missingStateReq) sendOutliers(ctx context.Context, rs *parsedRespState,
 	return nil
 }
 
+// lookupResolvedStateBeforeEvent returns the resolved state before e. If that
+// state does not allow e, it is returned together with a NotAllowed error.
 func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e gomatrixserverlib.PDU, roomVersion gomatrixserverlib.RoomVersion) (*parsedRespState, error) {
 	trace, ctx := internal.StartRegion(ctx, "lookupResolvedStateBeforeEvent")
 	defer trace.EndRegion()
@@ -528,14 +538,6 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 		t.log.Warnf("All %d prev_events were rejected, falling back to federation /state_ids for event %s", len(e.PrevEventIDs()), e.EventID())
 		fallbackState, err := t.lookupStateBeforeEvent(ctx, roomVersion, e.RoomID().String(), e.EventID())
 		if err == nil {
-			// If the event itself is a state event, add it to the state.
-			if e.StateKey() != nil {
-				if fallbackState.OutliersStored {
-					fallbackState.StateEventIDs = append(fallbackState.StateEventIDs, e.EventID())
-				} else {
-					fallbackState.StateEvents = append(fallbackState.StateEvents, e)
-				}
-			}
 			states = append(states, &respState{false, fallbackState})
 		} else {
 			t.log.WithError(err).Warnf("Federation state fallback also failed for event %s", e.EventID())
@@ -597,6 +599,7 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 		resolvedState, err = t.resolveStatesAndCheck(ctx, roomVersion, respStates, e)
 		t.roomsMu.Unlock(e.RoomID().String())
 		var err2 gomatrixserverlib.EventValidationError
+		var notAllowed *gomatrixserverlib.NotAllowed
 		switch {
 		case err == nil:
 		case errors.As(err, &err2):
@@ -604,6 +607,8 @@ func (t *missingStateReq) lookupResolvedStateBeforeEvent(ctx context.Context, e 
 				return nil, err2
 			}
 			validationError = err2
+		case errors.As(err, &notAllowed):
+			return resolvedState, fmt.Errorf("t.resolveStatesAndCheck: %w", err)
 		default:
 			return nil, fmt.Errorf("t.resolveStatesAndCheck: %w", err)
 		}
@@ -728,45 +733,77 @@ func (t *missingStateReq) lookupStateAfterEventLocally(ctx context.Context, even
 		return nil
 	}
 	res.StateEvents = make([]gomatrixserverlib.PDU, 0, len(stateEvents))
+	roomVersion, err := gomatrixserverlib.GetRoomVersion(t.roomInfo.RoomVersion)
+	if err != nil {
+		return nil
+	}
 	for _, ev := range stateEvents {
 		// set the event from the haveEvents cache - this means we will share pointers with other prev_event branches for this
 		// processEvent request, which is better for memory.
 		res.StateEvents = append(res.StateEvents, t.cacheAndReturn(ev.PDU))
-		t.hadEvent(ev.EventID())
+		if !eventutil.StoredCopyLooksHashPruned(roomVersion, ev.JSON()) {
+			t.hadEvent(ev.EventID())
+		}
 	}
 
-	// encourage GC
-	stateEvents = nil
-
-	missingAuthEvents := map[string]bool{}
 	res.AuthEvents = make([]gomatrixserverlib.PDU, 0, len(stateEvents)*3)
+	seenAuthEvents := make(map[string]struct{}, len(stateEvents)*3)
+	collectAuthIDs := func(authIDs [][]string) []string {
+		missing := make([]string, 0, len(authIDs)*3)
+		for _, eventAuthIDs := range authIDs {
+			for _, ae := range eventAuthIDs {
+				if _, ok := seenAuthEvents[ae]; ok {
+					continue
+				}
+				seenAuthEvents[ae] = struct{}{}
+				missing = append(missing, ae)
+			}
+		}
+		return missing
+	}
+	// QueryStateAfterEvents does not return the auth events, so collect the full
+	// transitive auth chain now. We know the roomserver has them else it
+	// wouldn't have stored the event. State resolution needs the whole chain,
+	// not just the direct auth events of these state events.
+	initialAuthIDs := make([][]string, 0, len(stateEvents))
 	for _, ev := range stateEvents {
+		initialAuthIDs = append(initialAuthIDs, ev.AuthEventIDs())
+	}
+	pendingAuthEvents := collectAuthIDs(initialAuthIDs)
+	for len(pendingAuthEvents) > 0 {
+		var missingEventList []string
+		found := make([]gomatrixserverlib.PDU, 0, len(pendingAuthEvents))
 		t.haveEventsMutex.Lock()
-		for _, ae := range ev.AuthEventIDs() {
-			if aev, ok := t.haveEvents[ae]; ok {
-				res.AuthEvents = append(res.AuthEvents, aev)
+		for _, evID := range pendingAuthEvents {
+			if aev, ok := t.haveEvents[evID]; ok {
+				found = append(found, aev)
 			} else {
-				missingAuthEvents[ae] = true
+				missingEventList = append(missingEventList, evID)
 			}
 		}
 		t.haveEventsMutex.Unlock()
-	}
-	// QueryStateAfterEvents does not return the auth events, so fetch them now. We know the roomserver has them else it wouldn't
-	// have stored the event.
-	if len(missingAuthEvents) > 0 {
-		var missingEventList []string
-		for evID := range missingAuthEvents {
-			missingEventList = append(missingEventList, evID)
+		if len(missingEventList) > 0 {
+			t.log.WithField("count", len(missingEventList)).Debugf("Fetching missing auth events")
+			events, err := t.db.EventsFromIDs(ctx, t.roomInfo, missingEventList)
+			if err != nil {
+				return nil
+			}
+			for i := range events {
+				found = append(found, t.cacheAndReturn(events[i].PDU))
+				if !eventutil.StoredCopyLooksHashPruned(roomVersion, events[i].JSON()) {
+					t.hadEvent(events[i].EventID())
+				}
+			}
 		}
-		t.log.WithField("count", len(missingEventList)).Debugf("Fetching missing auth events")
-		events, err := t.db.EventsFromIDs(ctx, t.roomInfo, missingEventList)
-		if err != nil {
-			return nil
+		if len(found) == 0 {
+			break
 		}
-		for i, ev := range events {
-			res.AuthEvents = append(res.AuthEvents, t.cacheAndReturn(events[i].PDU))
-			t.hadEvent(ev.EventID())
+		res.AuthEvents = append(res.AuthEvents, found...)
+		nextAuthIDs := make([][]string, 0, len(found))
+		for _, ev := range found {
+			nextAuthIDs = append(nextAuthIDs, ev.AuthEventIDs())
 		}
+		pendingAuthEvents = collectAuthIDs(nextAuthIDs)
 	}
 
 	return &res
@@ -806,6 +843,9 @@ func (t *missingStateReq) lookupStateBeforeEvent(ctx context.Context, roomVersio
 	return resp, err
 }
 
+// resolveStatesAndCheck resolves the given states and checks that the result
+// allows backwardsExtremity. If it does not, the resolved state is returned
+// together with a NotAllowed error.
 func (t *missingStateReq) resolveStatesAndCheck(ctx context.Context, roomVersion gomatrixserverlib.RoomVersion, states []*parsedRespState, backwardsExtremity gomatrixserverlib.PDU) (*parsedRespState, error) {
 	trace, ctx := internal.StartRegion(ctx, "resolveStatesAndCheck")
 	defer trace.EndRegion()
@@ -844,6 +884,7 @@ retryAllowedState:
 		return t.inputer.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
 	}); err != nil {
 		var missing gomatrixserverlib.MissingAuthEventError
+		var notAllowed *gomatrixserverlib.NotAllowed
 		switch {
 		case errors.As(err, &missing):
 			h, err2 := t.lookupEvent(ctx, roomVersion, backwardsExtremity.RoomID().String(), missing.AuthEventID, true)
@@ -868,6 +909,11 @@ retryAllowedState:
 			t.log.Tracef("fetched event %s", missing.AuthEventID)
 			resolvedStateEvents = append(resolvedStateEvents, h)
 			goto retryAllowedState
+		case errors.As(err, &notAllowed):
+			return &parsedRespState{
+				AuthEvents:  authEventList,
+				StateEvents: resolvedStateEvents,
+			}, err
 		default:
 		}
 		return nil, err
@@ -1568,6 +1614,9 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 				// so verify the stored JSON itself and keep it only as a last resort.
 				storedPrunedFallback = events[0].PDU
 			} else {
+				// A pruned copy is not marked, so that a full one fetched
+				// below is still stored.
+				t.hadEvent(missingEventID)
 				return events[0].PDU, nil
 			}
 		}

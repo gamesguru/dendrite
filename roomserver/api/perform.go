@@ -177,7 +177,11 @@ type PerformBackfillResponse struct {
 	// ExcludedEvents are stored events that were deliberately left out of the
 	// response, for example because authorization failed. Sync must clear their
 	// backward-extremity markers so the backfill cursor can move past them.
-	ExcludedEvents    []string                            `json:"excluded_events,omitempty"`
+	ExcludedEvents []string `json:"excluded_events,omitempty"`
+	// RetryableEvents are stored events withheld from the response because they
+	// could not be verified yet, for example after a state lookup failure. Sync
+	// must keep their backward-extremity markers and retry the gap later.
+	RetryableEvents   []string                            `json:"retryable_events,omitempty"`
 	HistoryVisibility gomatrixserverlib.HistoryVisibility `json:"history_visibility"`
 }
 

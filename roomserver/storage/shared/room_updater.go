@@ -2,12 +2,15 @@ package shared
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
 
 	"github.com/gamesguru/gomatrixserverlib"
+	"github.com/gamesguru/gomatrixserverlib/spec"
 
+	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
 
@@ -83,6 +86,30 @@ func (u *RoomUpdater) finish() {
 	}
 }
 
+// WithRepairTransaction stages invite transitions and state changes together.
+// PostgreSQL already holds a transaction. SQLite normally commits each write
+// separately, which would lose invite outputs on rollback or redelivery.
+func (u *RoomUpdater) WithRepairTransaction(apply func(*RoomUpdater) error) error {
+	if u.txn != nil {
+		return apply(u)
+	}
+	d := u.d
+	return d.Writer.Do(d.DB, nil, func(tx *sql.Tx) error {
+		// The outer writer already serializes SQLite. Nested writes must use
+		// its transaction without taking the same writer lock again.
+		scoped := *u
+		scoped.txn = tx
+		scoped.d = &Database{
+			DB: d.DB, EventDatabase: d.EventDatabase, Cache: d.Cache, Writer: sqlutil.NewDummyWriter(),
+			RoomsTable: d.RoomsTable, StateSnapshotTable: d.StateSnapshotTable,
+			StateBlockTable: d.StateBlockTable, StateHAMTTable: d.StateHAMTTable,
+			MembershipTable: d.MembershipTable, InvitesTable: d.InvitesTable,
+		}
+		scoped.d.EventDatabase.Writer = scoped.d.Writer
+		return apply(&scoped)
+	})
+}
+
 // Implements sqlutil.Transaction.
 func (u *RoomUpdater) Commit() error {
 	defer u.finish()
@@ -126,6 +153,37 @@ func (u *RoomUpdater) Events(ctx context.Context, _ gomatrixserverlib.RoomVersio
 		return nil, types.ErrorInvalidRoomInfo
 	}
 	return u.d.events(ctx, u.txn, u.roomInfo.RoomVersion, eventNIDs)
+}
+
+// JoinedMemberships reads membership events through the updater transaction.
+func (u *RoomUpdater) JoinedMemberships(ctx context.Context) ([]types.Event, error) {
+	if u.roomInfo == nil {
+		return nil, types.ErrorInvalidRoomInfo
+	}
+	nids, err := u.d.getMembershipEventNIDsForRoom(ctx, u.txn, u.roomInfo.RoomNID, true, false)
+	if err != nil {
+		return nil, err
+	}
+	return u.d.events(ctx, u.txn, u.roomInfo.RoomVersion, nids)
+}
+
+// UserIDForSender resolves pseudo IDs using the same transaction as the room snapshot.
+func (u *RoomUpdater) UserIDForSender(ctx context.Context, roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	if userID, err := spec.NewUserID(string(senderID), true); err == nil {
+		return userID, nil
+	}
+	var key spec.Base64Bytes
+	if err := key.Decode(string(senderID)); err != nil {
+		return nil, err
+	}
+	users, err := u.d.selectUserIDsForPublicKeys(ctx, u.txn, map[spec.RoomID][]ed25519.PublicKey{roomID: {ed25519.PublicKey(key)}})
+	if err != nil {
+		return nil, err
+	}
+	if userID := users[roomID][string(senderID)]; userID != "" {
+		return spec.NewUserID(userID, true)
+	}
+	return nil, nil
 }
 
 func (u *RoomUpdater) SnapshotNIDFromEventID(
@@ -196,24 +254,6 @@ func (u *RoomUpdater) SetEventRejected(eventNID types.EventNID, rejected bool) e
 	})
 }
 
-// SetCurrentStateSnapshotNID updates the room's current state pointer without
-// changing its latest events.
-func (u *RoomUpdater) SetCurrentStateSnapshotNID(stateSnapshotNID types.StateSnapshotNID) error {
-	if u.roomInfo == nil {
-		return types.ErrorInvalidRoomInfo
-	}
-	return u.d.Writer.Do(u.d.DB, u.txn, func(txn *sql.Tx) error {
-		if err := u.d.RoomsTable.UpdateStateSnapshotNID(u.ctx, txn, u.roomInfo.RoomNID, stateSnapshotNID); err != nil {
-			return err
-		}
-		if u.roomInfo != nil {
-			u.roomInfo.SetStateSnapshotNID(stateSnapshotNID)
-			u.roomInfo.SetIsStub(false)
-		}
-		return nil
-	})
-}
-
 func (u *RoomUpdater) EventTypeNIDs(
 	ctx context.Context, eventTypes []string,
 ) (map[string]types.EventTypeNID, error) {
@@ -224,6 +264,12 @@ func (u *RoomUpdater) EventStateKeyNIDs(
 	ctx context.Context, eventStateKeys []string,
 ) (map[string]types.EventStateKeyNID, error) {
 	return u.d.eventStateKeyNIDs(ctx, u.txn, eventStateKeys)
+}
+
+func (u *RoomUpdater) EventStateKeys(
+	ctx context.Context, eventStateKeyNIDs []types.EventStateKeyNID,
+) (map[types.EventStateKeyNID]string, error) {
+	return u.d.eventStateKeys(ctx, u.txn, eventStateKeyNIDs)
 }
 
 func (u *RoomUpdater) RoomInfo(ctx context.Context, roomID string) (*types.RoomInfo, error) {
@@ -244,6 +290,12 @@ func (u *RoomUpdater) StateAtEventIDs(
 	ctx context.Context, eventIDs []string,
 ) ([]types.StateAtEvent, error) {
 	return u.d.EventsTable.BulkSelectStateAtEventByID(ctx, u.txn, eventIDs)
+}
+
+func (u *RoomUpdater) StateEntriesForEventIDs(
+	ctx context.Context, eventIDs []string, excludeRejected bool,
+) ([]types.StateEntry, error) {
+	return u.d.EventsTable.BulkSelectStateEventByID(ctx, u.txn, eventIDs, excludeRejected)
 }
 
 func (u *RoomUpdater) EventsFromIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]types.Event, error) {
@@ -327,4 +379,11 @@ func (u *RoomUpdater) UpdateResyncStateNID(roomNID types.RoomNID, resyncStateNID
 // Returns 0 if the room never completed a partial state resync.
 func (u *RoomUpdater) SelectResyncStateNID(roomNID types.RoomNID) (types.StateSnapshotNID, error) {
 	return u.d.RoomsTable.SelectResyncStateNID(u.ctx, u.txn, roomNID)
+}
+
+// ClearResyncRepairPending marks the room's forward extremities as repaired after a partial state resync.
+func (u *RoomUpdater) ClearResyncRepairPending(roomNID types.RoomNID) error {
+	return u.d.Writer.Do(u.d.DB, u.txn, func(txn *sql.Tx) error {
+		return u.d.RoomsTable.ClearResyncRepairPending(u.ctx, txn, roomNID)
+	})
 }

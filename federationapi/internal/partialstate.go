@@ -1616,25 +1616,88 @@ func (w *PartialStateWorker) applyState(
 // refreshJoinedHosts replaces the joined hosts of a room with the servers of its
 // joined members, as known from the room's current state.
 func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID string) error {
-	var res roomserverAPI.QueryMembershipsForRoomResponse
-	if err := w.rsAPI.QueryMembershipsForRoom(ctx, &roomserverAPI.QueryMembershipsForRoomRequest{
-		RoomID: roomID, JoinedOnly: true,
-	}, &res); err != nil {
-		return fmt.Errorf("QueryMembershipsForRoom: %w", err)
+	const (
+		maxSnapshotAttempts = 3
+		streamStateTimeout  = 5 * time.Second
+	)
+	// The position is read while the room is locked against updates. Limit each
+	// attempt, so that a NATS outage is waited out below without the lock.
+	streamState := func(ctx context.Context) (string, uint64, error) {
+		stateCtx, cancel := context.WithTimeout(ctx, streamStateTimeout)
+		defer cancel()
+		return w.fedAPI.outputStreamState(stateCtx)
 	}
-	hosts := make([]federationTypes.JoinedHost, 0, len(res.JoinEvents))
-	for _, ev := range res.JoinEvents {
-		if ev.StateKey == nil {
-			continue
+	for attempt := 0; attempt < maxSnapshotAttempts; attempt++ {
+		var res roomserverAPI.QueryMembershipsForRoomResponse
+		var incarnation string
+		var streamSeq uint64
+		if reader, ok := w.rsAPI.(interface {
+			QueryMembershipsAtOutputPosition(context.Context, string, func(context.Context) (string, uint64, error)) (roomserverAPI.QueryMembershipsForRoomResponse, string, uint64, error)
+		}); ok {
+			var err error
+			res, incarnation, streamSeq, err = reader.QueryMembershipsAtOutputPosition(ctx, roomID, streamState)
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				// The complete state is already applied, so keep waiting for
+				// NATS rather than fetching all of it again.
+				logrus.WithError(err).WithField("room_id", roomID).Warn("Waiting for the output stream to refresh the joined hosts")
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				attempt--
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("capture membership and output position: %w", err)
+			}
+		} else {
+			var err error
+			incarnation, streamSeq, err = w.fedAPI.outputStreamState(ctx)
+			if err != nil {
+				return fmt.Errorf("read OutputRoomEvent stream state: %w", err)
+			}
+			if err = w.rsAPI.QueryMembershipsForRoom(ctx, &roomserverAPI.QueryMembershipsForRoomRequest{
+				RoomID: roomID, JoinedOnly: true,
+			}, &res); err != nil {
+				return fmt.Errorf("QueryMembershipsForRoom: %w", err)
+			}
+			afterIncarnation, afterSeq, err := w.fedAPI.outputStreamState(ctx)
+			if err != nil {
+				return fmt.Errorf("read OutputRoomEvent stream state: %w", err)
+			}
+			if afterIncarnation != incarnation || afterSeq != streamSeq {
+				continue
+			}
 		}
-		_, domain, err := gomatrixserverlib.SplitID('@', *ev.StateKey)
-		if err != nil {
-			continue
+		hosts := make([]federationTypes.JoinedHost, 0, len(res.JoinEvents))
+		for _, ev := range res.JoinEvents {
+			if ev.StateKey == nil {
+				continue
+			}
+			_, domain, err := gomatrixserverlib.SplitID('@', *ev.StateKey)
+			if err != nil {
+				continue
+			}
+			hosts = append(hosts, federationTypes.JoinedHost{MemberEventID: ev.EventID, ServerName: domain})
 		}
-		hosts = append(hosts, federationTypes.JoinedHost{MemberEventID: ev.EventID, ServerName: domain})
+		if restorer, ok := w.fedAPI.db.(interface {
+			RestoreJoinedHosts(ctx context.Context, roomID string, hosts []federationTypes.JoinedHost, incarnation string, sequence uint64) error
+		}); ok && incarnation != "" {
+			if err := restorer.RestoreJoinedHosts(ctx, roomID, hosts, incarnation, streamSeq); err != nil {
+				if errors.Is(err, federationTypes.ErrMembershipSnapshotOvertaken) {
+					continue
+				}
+				return fmt.Errorf("RestoreJoinedHosts: %w", err)
+			}
+			return nil
+		}
+		if _, err := w.fedAPI.db.UpdateRoom(ctx, roomID, hosts, nil, nil, true, 0); err != nil {
+			return fmt.Errorf("UpdateRoom: %w", err)
+		}
+		return nil
 	}
-	if _, err := w.fedAPI.db.UpdateRoom(ctx, roomID, hosts, nil, true); err != nil {
-		return fmt.Errorf("UpdateRoom: %w", err)
-	}
-	return nil
+	return fmt.Errorf("membership snapshot for %s was overtaken by newer room output", roomID)
 }

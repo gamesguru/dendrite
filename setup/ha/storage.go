@@ -132,7 +132,11 @@ func readCompatibility(ctx context.Context, conn querier) (Recorded, error) {
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &pgErr) && pgErr.Code == undefinedTable:
-		return Recorded{}, nil
+		var recorded Recorded
+		if err = conn.QueryRow(ctx, "SELECT to_regclass('roomserver_repair_output') IS NOT NULL").Scan(&recorded.legacyRepairOutbox); err != nil {
+			return Recorded{}, fmt.Errorf("check legacy room repair outbox: %w", err)
+		}
+		return recorded, nil
 	case err != nil:
 		return Recorded{}, fmt.Errorf("read HA compatibility record: %w", err)
 	}
@@ -158,6 +162,14 @@ func readCompatibility(ctx context.Context, conn querier) (Recorded, error) {
 	}
 	if row.Version != nil {
 		recorded.Version = *row.Version
+	}
+	// The level alone cannot distinguish the upstream index from the branch
+	// that queued repairs. Check the schema at standby and fenced activation.
+	if Release().Level >= repairOutboxRemovalLevel && recorded.Floor < repairOutboxRemovalLevel {
+		err = conn.QueryRow(ctx, "SELECT to_regclass('roomserver_repair_output') IS NOT NULL").Scan(&recorded.legacyRepairOutbox)
+		if err != nil {
+			return Recorded{}, fmt.Errorf("check legacy room repair outbox: %w", err)
+		}
 	}
 	return recorded, nil
 }

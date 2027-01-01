@@ -35,6 +35,11 @@ var ErrStoreRelation = errors.New("failed to store event relation")
 // leaving a false backward-extremity marker behind.
 var ErrPrevEventLookup = errors.New("failed to look up an event's prev events")
 
+// ErrStateEventsNotLoaded marks a state rewrite which was not written because
+// it adds state events the caller did not supply. Nothing has been written, so
+// the caller can load them and try again.
+var ErrStateEventsNotLoaded = errors.New("state events of the rewrite are not loaded")
+
 // ErrMalformedSyncToken is returned when parsing sync tokens if the token is invalid. Callers can
 // use this error to detect whether to 400 or 401 the client. It is recommended to 401 them to force
 // a logout.

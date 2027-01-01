@@ -9,7 +9,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"time"
+	"encoding/json"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS syncapi_presence (
 	CONSTRAINT presence_presences_unique UNIQUE (user_id)
 );
 CREATE INDEX IF NOT EXISTS syncapi_presence_user_id ON syncapi_presence(user_id);
+CREATE INDEX IF NOT EXISTS syncapi_presence_last_active_ts ON syncapi_presence(last_active_ts);
 `
 
 const upsertPresenceSQL = "" +
@@ -64,18 +65,31 @@ const selectPresenceForUserSQL = "" +
 const selectMaxPresenceSQL = "" +
 	"SELECT COALESCE(MAX(id), 0) FROM syncapi_presence"
 
+const selectActivePresence = "SELECT id, user_id, presence, status_msg, last_active_ts FROM syncapi_presence WHERE last_active_ts >= $1"
+
+const selectActivePresenceForUser = `SELECT p.id, p.user_id, p.presence, p.status_msg, p.last_active_ts
+FROM syncapi_presence p WHERE p.last_active_ts >= $1 AND (
+ p.user_id = $2 OR EXISTS (
+  SELECT 1 FROM syncapi_current_room_state mine
+  JOIN syncapi_current_room_state member ON member.room_id = mine.room_id
+  WHERE mine.type = 'm.room.member' AND mine.state_key = $2 AND mine.membership = 'join'
+    AND member.type = 'm.room.member' AND member.state_key = p.user_id AND member.membership = 'join'
+ ) OR substring(p.user_id from position(':' in p.user_id) + 1) IN (SELECT jsonb_array_elements_text($3::jsonb)))`
+
 const selectPresenceAfter = "" +
 	" SELECT id, user_id, presence, status_msg, last_active_ts" +
 	" FROM syncapi_presence" +
-	" WHERE id > $1 AND last_active_ts >= $2" +
-	" ORDER BY id ASC LIMIT $3"
+	" WHERE id > $1" +
+	" ORDER BY id ASC LIMIT $2"
 
 type presenceStatements struct {
+	db                         *sql.DB
 	upsertPresenceStmt         *sql.Stmt
 	upsertPresenceFromSyncStmt *sql.Stmt
 	selectPresenceForUsersStmt *sql.Stmt
 	selectMaxPresenceStmt      *sql.Stmt
 	selectPresenceAfterStmt    *sql.Stmt
+	selectActivePresenceStmt   *sql.Stmt
 }
 
 func NewPostgresPresenceTable(db *sql.DB) (*presenceStatements, error) {
@@ -83,13 +97,14 @@ func NewPostgresPresenceTable(db *sql.DB) (*presenceStatements, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &presenceStatements{}
+	s := &presenceStatements{db: db}
 	return s, sqlutil.StatementList{
 		{&s.upsertPresenceStmt, upsertPresenceSQL},
 		{&s.upsertPresenceFromSyncStmt, upsertPresenceFromSyncSQL},
 		{&s.selectPresenceForUsersStmt, selectPresenceForUserSQL},
 		{&s.selectMaxPresenceStmt, selectMaxPresenceSQL},
 		{&s.selectPresenceAfterStmt, selectPresenceAfter},
+		{&s.selectActivePresenceStmt, selectActivePresence},
 	}.Prepare(db)
 }
 
@@ -150,10 +165,38 @@ func (p *presenceStatements) GetPresenceAfter(
 	after types.StreamPosition,
 	filter synctypes.EventFilter,
 ) (presences map[string]*types.PresenceInternal, err error) {
-	presences = make(map[string]*types.PresenceInternal)
-	stmt := sqlutil.TxStmt(txn, p.selectPresenceAfterStmt)
-	afterTS := spec.AsTimestamp(time.Now().Add(time.Minute * -5))
-	rows, err := stmt.QueryContext(ctx, after, afterTS, filter.Limit)
+	// Last activity can predate a newly received status change.
+	return readPresences(ctx, sqlutil.TxStmt(txn, p.selectPresenceAfterStmt), after, filter.Limit)
+}
+
+func (p *presenceStatements) GetActivePresence(ctx context.Context, txn *sql.Tx, since spec.Timestamp) (map[string]*types.PresenceInternal, error) {
+	return readPresences(ctx, sqlutil.TxStmt(txn, p.selectActivePresenceStmt), since)
+}
+
+func (p *presenceStatements) GetActivePresenceForUser(ctx context.Context, txn *sql.Tx, since spec.Timestamp, userID string, partialServers []string) (map[string]*types.PresenceInternal, error) {
+	if partialServers == nil {
+		partialServers = []string{}
+	}
+	servers, err := json.Marshal(partialServers)
+	if err != nil {
+		return nil, err
+	}
+	var stmt *sql.Stmt
+	if txn != nil {
+		stmt, err = txn.PrepareContext(ctx, selectActivePresenceForUser)
+	} else {
+		stmt, err = p.db.PrepareContext(ctx, selectActivePresenceForUser)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, stmt, "GetActivePresenceForUser: stmt.close() failed")
+	return readPresences(ctx, stmt, since, userID, string(servers))
+}
+
+func readPresences(ctx context.Context, stmt *sql.Stmt, args ...any) (map[string]*types.PresenceInternal, error) {
+	presences := make(map[string]*types.PresenceInternal)
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		return nil, err
 	}

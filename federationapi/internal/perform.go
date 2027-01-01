@@ -30,6 +30,9 @@ func (r *FederationInternalAPI) PerformDirectoryLookup(
 	request *api.PerformDirectoryLookupRequest,
 	response *api.PerformDirectoryLookupResponse,
 ) (err error) {
+	if limited := r.rateLimitError(request.ServerName); limited != nil {
+		return limited
+	}
 	if !r.shouldAttemptDirectFederation(request.ServerName) { //nolint:contextcheck
 		return fmt.Errorf("relay servers have no meaningful response for directory lookup")
 	}
@@ -41,7 +44,10 @@ func (r *FederationInternalAPI) PerformDirectoryLookup(
 		request.RoomAlias,
 	)
 	if err != nil {
-		r.statistics.ForServer(request.ServerName).Failure() //nolint:contextcheck
+		if limited := r.recordRateLimit(request.ServerName, err); limited != nil {
+			return limited
+		}
+		failBlacklistableError(err, r.statistics.ForServer(request.ServerName)) //nolint:contextcheck
 		return err
 	}
 	response.RoomID = dir.RoomID
@@ -285,7 +291,7 @@ func (r *FederationInternalAPI) performJoinUsingServer(
 
 	updateRoomStartTime := time.Now()
 	logrus.WithField("room", roomID).Infof("Joined federated room with %d hosts", len(joinedHosts))
-	if _, err = r.db.UpdateRoom(context.Background(), roomID, joinedHosts, nil, true); err != nil { //nolint:contextcheck
+	if _, err = r.db.UpdateRoom(context.Background(), roomID, joinedHosts, nil, nil, true, 0); err != nil { //nolint:contextcheck
 		return fmt.Errorf("UpdatedRoom: failed to update room with joined hosts: %w", err)
 	}
 	traceLogger.WithFields(logrus.Fields{

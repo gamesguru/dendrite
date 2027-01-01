@@ -683,7 +683,7 @@ func (v *StateResolution) loadStateAfterEventsForNumericTuples(
 		if err != nil {
 			return nil, err
 		}
-		if prevState.IsStateEvent() {
+		if prevState.IsStateEvent() && !prevState.IsRejected {
 			// The result is current the state before the requested event.
 			// We want the state after the requested event.
 			// If the requested event was a state event then we need to
@@ -1347,9 +1347,11 @@ func (v *StateResolution) loadStateEvents(
 	result := make([]gomatrixserverlib.PDU, 0, len(entries))
 	eventEntries := make([]types.StateEntry, 0, len(entries))
 	eventNIDs := make(types.EventNIDs, 0, len(entries))
+	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range entries {
 		if e, ok := v.events[entry.EventNID]; ok {
 			result = append(result, e)
+			eventIDMap[e.EventID()] = entry
 		} else {
 			eventEntries = append(eventEntries, entry)
 			eventNIDs = append(eventNIDs, entry.EventNID)
@@ -1363,7 +1365,6 @@ func (v *StateResolution) loadStateEvents(
 	if err != nil {
 		return nil, nil, err
 	}
-	eventIDMap := map[string]types.StateEntry{}
 	for _, entry := range eventEntries {
 		event, ok := eventMap(events).lookup(entry.EventNID)
 		if !ok {

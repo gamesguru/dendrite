@@ -53,8 +53,9 @@ func (e *asyncUploadEnv) thumbnail(mediaID types.MediaID, query string) *httptes
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/_matrix/client/v1/media/thumbnail/localhost/"+string(mediaID)+"?width=32&height=32&method=scale"+query, nil)
 	Download(
-		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, nil, nil,
+		rec, req, "localhost", mediaID, e.cfg, e.db, e.fileStore, DownloadClients{}, nil,
 		e.remote, e.thumbnails, e.pendingUploads, true, "", false,
+		nil, nil, nil,
 	)
 	return rec
 }

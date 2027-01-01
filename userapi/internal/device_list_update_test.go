@@ -9,6 +9,7 @@ package internal
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,6 +55,7 @@ type mockDeviceListUpdaterDatabase struct {
 	staleUsers   map[string]bool
 	localKeys    map[string][]api.DeviceMessage
 	prevIDsExist func(string, []int64) bool
+	markStale    func(context.Context, string, bool) error
 	storedKeys   []api.DeviceMessage
 	mu           sync.Mutex // protect staleUsers
 }
@@ -113,10 +115,57 @@ func (d *mockDeviceListUpdaterDatabase) StaleDeviceLists(ctx context.Context, do
 
 // MarkDeviceListStale sets the stale bit for this user to isStale.
 func (d *mockDeviceListUpdaterDatabase) MarkDeviceListStale(ctx context.Context, userID string, isStale bool) error {
+	if d.markStale != nil {
+		if err := d.markStale(ctx, userID, isStale); err != nil {
+			return err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.staleUsers[userID] = isStale
 	return nil
+}
+
+func TestManualUpdateCanReturnWhileStaleWriteIsBlocked(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	db := &mockDeviceListUpdaterDatabase{
+		staleUsers: make(map[string]bool),
+		markStale: func(context.Context, string, bool) error {
+			close(writeStarted)
+			<-releaseWrite
+			return nil
+		},
+	}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, nil, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+	updater.workerChans[0] = make(chan spec.ServerName, 1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- updater.ManualUpdate(ctx, "remote.test", userID) }()
+	<-writeStarted
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("ManualUpdate did not return when its context expired")
+	}
+
+	mu := updater.mutex(userID)
+	require.True(t, mu.TryLock(), "a blocked stale write must not hold the per-user mutex")
+	mu.Unlock()
+	close(releaseWrite)
+	require.Eventually(t, func() bool { return db.isStale(userID) }, 5*time.Second, 10*time.Millisecond,
+		"the abandoned stale write must still finish in the background")
+	select {
+	case serverName := <-updater.workerChans[0]:
+		require.EqualValues(t, "remote.test", serverName)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the abandoned update did not wake a worker")
+	}
+	updater.clearChannel(userID)
 }
 
 func (d *mockDeviceListUpdaterDatabase) isStale(userID string) bool {
@@ -128,6 +177,9 @@ func (d *mockDeviceListUpdaterDatabase) isStale(userID string) bool {
 // StoreRemoteDeviceKeys persists the given keys. Keys with the same user ID and device ID will be replaced. An empty KeyJSON removes the key
 // for this (user, device). Does not modify the stream ID for keys.
 func (d *mockDeviceListUpdaterDatabase) StoreRemoteDeviceKeys(ctx context.Context, keys []api.DeviceMessage, clear []string) error {
+	for _, userID := range clear {
+		delete(d.localKeys, userID)
+	}
 	d.storedKeys = append(d.storedKeys, keys...)
 	return nil
 }
@@ -503,6 +555,106 @@ func TestManualUpdateKeepsInFlightFetch(t *testing.T) {
 	assert.NotEmpty(t, db.storedKeys, "the fetched snapshot is stored")
 }
 
+// Clients only hear of a device change once the list was fetched, so a caller that
+// runs out of time while the queue is full must not lose the wake-up for it.
+func TestDeviceChangeWakesWorkerDespiteFullQueueAndExpiredCaller(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	for name, change := range map[string]func(context.Context, *DeviceListUpdater) error{
+		"InvalidateAndUpdate": func(ctx context.Context, u *DeviceListUpdater) error {
+			return u.InvalidateAndUpdate(ctx, "remote.test", userID)
+		},
+		"Update": func(ctx context.Context, u *DeviceListUpdater) error {
+			return u.Update(ctx, gomatrixserverlib.DeviceListUpdateEvent{UserID: userID, DeviceID: "NEW", StreamID: 2, PrevID: []int64{1}})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &mockDeviceListUpdaterDatabase{
+				staleUsers:   make(map[string]bool),
+				prevIDsExist: func(string, []int64) bool { return false },
+			}
+			updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, nil, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+			queue := make(chan spec.ServerName, 1)
+			queue <- "busy.test"
+			updater.workerChans[0] = queue
+			expired, cancel := context.WithCancelCause(t.Context())
+			cancel(errors.New("the caller ran out of time"))
+
+			result := make(chan error, 1)
+			go func() { result <- change(expired, updater) }()
+			select {
+			case err := <-result:
+				t.Fatalf("returned before the worker was woken: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			assert.EqualValues(t, "busy.test", <-queue)
+			select {
+			case serverName := <-queue:
+				assert.EqualValues(t, "remote.test", serverName)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the worker was not woken")
+			}
+			updater.clearChannel(userID)
+			select {
+			case err := <-result:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the caller was not released")
+			}
+			assert.True(t, db.isStale(userID))
+		})
+	}
+}
+
+// After a server failed, it is left alone until its retry is due. Nobody should
+// wait out the full timeout for a device list which is not going to be fetched.
+func TestManualUpdateDoesNotWaitForServerAwaitingRetry(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	var requests atomic.Int32
+	fedClient := newFedClient(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})
+	db := &mockDeviceListUpdaterDatabase{staleUsers: make(map[string]bool)}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, fedClient, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+	require.NoError(t, updater.Start())
+
+	require.NoError(t, updater.ManualUpdate(t.Context(), "remote.test", userID))
+	start := time.Now()
+	require.NoError(t, updater.ManualUpdate(t.Context(), "remote.test", userID))
+	assert.Less(t, time.Since(start), 5*time.Second, "the second caller waited for a fetch that was never going to happen")
+	assert.EqualValues(t, 1, requests.Load(), "the server is left alone until its retry is due")
+	assert.True(t, db.isStale(userID), "the list is still to be fetched by the retry")
+}
+
+// The first failure ends the round for a server, so the callers waiting for its
+// other users have to be released as well, but not those waiting for other servers.
+func TestFailedFetchReleasesWaitersOfTheWholeServer(t *testing.T) {
+	const alice, bob, other = "@alice:remote.test", "@bob:remote.test", "@carol:other.test"
+	fedClient := newFedClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})
+	db := &mockDeviceListUpdaterDatabase{staleUsers: make(map[string]bool)}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, &mockKeyChangeProducer{}, fedClient, 1, nil, "example.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+	require.NoError(t, updater.Start())
+	require.NoError(t, db.MarkDeviceListStale(t.Context(), alice, true))
+	require.NoError(t, db.MarkDeviceListStale(t.Context(), bob, true))
+	aliceCh, bobCh, otherCh := updater.assignChannel(alice), updater.assignChannel(bob), updater.assignChannel(other)
+
+	updater.workerChans[0] <- "remote.test"
+	for name, ch := range map[string]chan bool{alice: aliceCh, bob: bobCh} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Errorf("the caller waiting for %s was not released", name)
+		}
+	}
+	select {
+	case <-otherCh:
+		t.Error("a caller waiting for another server was released")
+	default:
+	}
+}
+
 // Test that if we make N calls to ManualUpdate for the same user, we only do it once, assuming the
 // update is still ongoing.
 func TestDebounce(t *testing.T) {
@@ -791,9 +943,9 @@ func TestDeviceListUpdaterIgnoreBlacklisted(t *testing.T) {
 	}()
 
 	// alice is not blacklisted
-	updater.notifyWorkers(alice)
+	updater.notifyWorkers(t.Context(), alice)
 	// bob is blacklisted
-	updater.notifyWorkers(string(bob))
+	updater.notifyWorkers(t.Context(), string(bob))
 
 	for server := range expectedServers {
 		t.Errorf("Server still in expectedServers map: %s", server)
@@ -802,6 +954,48 @@ func TestDeviceListUpdaterIgnoreBlacklisted(t *testing.T) {
 	for server := range unexpectedServers {
 		t.Errorf("unexpected server in result: %s", server)
 	}
+}
+
+func TestNotifyWorkersCancellationReleasesOnlyItsWaiter(t *testing.T) {
+	const userID = "@alice:remote.test"
+	newUpdater := func() *DeviceListUpdater {
+		updater := &DeviceListUpdater{
+			process:     process.NewProcessContextWithParent(t.Context()),
+			workerChans: []chan spec.ServerName{make(chan spec.ServerName, 1)},
+			isBlacklistedOrBackingOffFn: func(spec.ServerName) (*statistics.ServerStatistics, error) {
+				return nil, nil
+			},
+			userIDToChanMu: &sync.Mutex{},
+			userIDToChan:   make(map[string]chan bool),
+		}
+		updater.workerChans[0] <- "already-queued.test"
+		return updater
+	}
+
+	t.Run("last canceled caller removes the registration", func(t *testing.T) {
+		updater := newUpdater()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errors.New("the caller ran out of time"))
+		updater.notifyWorkers(ctx, userID)
+		assert.Empty(t, updater.userIDToChan)
+		assert.Empty(t, updater.userIDToChanRefs)
+	})
+
+	t.Run("shared registration remains for the other caller", func(t *testing.T) {
+		updater := newUpdater()
+		shared := updater.assignChannel(userID)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errors.New("the caller ran out of time"))
+		updater.notifyWorkers(ctx, userID)
+		assert.Equal(t, shared, updater.userIDToChan[userID])
+		assert.Equal(t, 1, updater.userIDToChanRefs[userID])
+		select {
+		case <-shared:
+			t.Fatal("the other caller's waiter was released")
+		default:
+		}
+		updater.clearChannel(userID)
+	})
 }
 
 // While a room has partial state the updater cannot tell who shares a room with the
@@ -912,7 +1106,7 @@ func TestDeviceListUpdaterAnnouncesLocalDeviceListsAfterResync(t *testing.T) {
 	}
 	updater := NewDeviceListUpdater(process.NewProcessContext(), db, &mockDeviceListUpdaterAPI{}, producer, nil, 2, rsAPI, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
 
-	updater.NoteLocalDeviceChange(ctx, changed)
+	require.NoError(t, updater.NoteLocalDeviceChange(ctx, changed))
 	rsAPI.partialRooms = nil
 	require.NoError(t, updater.HandleRoomUnPartialStated(ctx, room))
 	require.Len(t, producer.events, 1, "only the local user whose list changed is announced")
@@ -924,7 +1118,7 @@ func TestDeviceListUpdaterAnnouncesLocalDeviceListsAfterResync(t *testing.T) {
 	assert.Len(t, producer.events, 1)
 
 	// A change made while no room has partial state is not noted.
-	updater.NoteLocalDeviceChange(ctx, quiet)
+	require.NoError(t, updater.NoteLocalDeviceChange(ctx, quiet))
 	require.NoError(t, updater.HandleRoomUnPartialStated(ctx, room))
 	assert.Len(t, producer.events, 1)
 }
@@ -990,4 +1184,42 @@ func TestDeviceListUpdater_UnPartialStatedDropsListsOfThoseNoLongerJoined(t *tes
 	_, dropped := db.staleUsers[believed]
 	assert.False(t, dropped, "a user who turned out not to be in the room is fetched again")
 	assert.False(t, db.staleUsers[stayer], "a later joiner who is still joined stays current")
+}
+
+func TestDeviceListUpdaterEmptyRemoteListAnnouncesDeletion(t *testing.T) {
+	const userID = "@derek:remote.test"
+	db := &mockDeviceListUpdaterDatabase{
+		staleUsers: map[string]bool{userID: true},
+		localKeys:  map[string][]api.DeviceMessage{userID: {{DeviceKeys: &api.DeviceKeys{UserID: userID, DeviceID: "old", KeyJSON: []byte(`{}`)}}}},
+	}
+	producer := &mockKeyChangeProducer{}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, producer, nil, 1, nil, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+
+	require.NoError(t, updater.updateDeviceList(&fclient.RespUserDevices{UserID: userID, StreamID: 3}))
+	require.Len(t, producer.events, 1, "an empty remote device list must still announce the change")
+	event := producer.events[0]
+	require.Equal(t, userID, event.UserID)
+	require.NotNil(t, event.DeviceKeys)
+	require.Equal(t, userID, event.UserID)
+	require.Equal(t, "old", event.DeviceID)
+	require.Empty(t, event.KeyJSON)
+	require.EqualValues(t, 3, event.StreamID)
+	require.False(t, db.isStale(userID))
+	require.Empty(t, db.localKeys[userID], "the old cached devices must be cleared")
+	require.Len(t, db.storedKeys, 1, "the deletion is kept in case announcing it has to be retried")
+	require.Equal(t, "old", db.storedKeys[0].DeviceID)
+	require.Empty(t, db.storedKeys[0].KeyJSON)
+}
+
+// A user who never uploaded device keys has an empty device list. Fetching it
+// changes nothing, so clients are not told again after the user's join.
+func TestDeviceListUpdaterEmptyRemoteListWithoutCachedDevicesIsNotAnnounced(t *testing.T) {
+	const userID = "@derek:remote.test"
+	db := &mockDeviceListUpdaterDatabase{staleUsers: map[string]bool{userID: true}}
+	producer := &mockKeyChangeProducer{}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, producer, nil, 1, nil, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+
+	require.NoError(t, updater.updateDeviceList(&fclient.RespUserDevices{UserID: userID, StreamID: 0}))
+	require.Empty(t, producer.events)
+	require.False(t, db.isStale(userID))
 }

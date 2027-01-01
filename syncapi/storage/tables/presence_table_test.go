@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -44,6 +45,33 @@ func mustPresenceTable(t *testing.T, dbType test.DBType) (tables.Presence, func(
 		t.Fatalf("failed to make new table: %s", err)
 	}
 	return tab, close
+}
+
+func TestPresenceClearAfterInactivity(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		tab, closeDB := mustPresenceTable(t, dbType)
+		defer closeDB()
+		const userID = "@remote:example.org"
+		status := "busy"
+		lastActive := spec.AsTimestamp(time.Now().Add(-time.Hour))
+		before, err := tab.UpsertPresence(t.Context(), nil, userID, &status, types.PresenceOffline, lastActive, false)
+		require.NoError(t, err)
+		clear := ""
+		pos, err := tab.UpsertPresence(t.Context(), nil, userID, &clear, types.PresenceOffline, lastActive, false)
+		require.NoError(t, err)
+		updates, err := tab.GetPresenceAfter(t.Context(), nil, before, synctypes.EventFilter{Limit: 10})
+		require.NoError(t, err)
+		require.Contains(t, updates, userID)
+		require.Equal(t, pos, updates[userID].StreamPos)
+		require.Equal(t, lastActive, updates[userID].LastActiveTS)
+		require.Equal(t, &clear, updates[userID].ClientFields.StatusMsg)
+		_, err = tab.UpsertPresence(t.Context(), nil, "@active:test", nil, types.PresenceOnline, spec.AsTimestamp(time.Now()), false)
+		require.NoError(t, err)
+		active, err := tab.GetActivePresence(t.Context(), nil, spec.AsTimestamp(time.Now().Add(-5*time.Minute)))
+		require.NoError(t, err)
+		require.Contains(t, active, "@active:test")
+		require.NotContains(t, active, userID)
+	})
 }
 
 func TestPresence(t *testing.T) {

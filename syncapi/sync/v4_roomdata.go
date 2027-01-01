@@ -21,6 +21,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"codefloe.com/pat-s/zendrite/internal"
+	"codefloe.com/pat-s/zendrite/internal/eventutil"
 	roomserverAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
 	syncinternal "codefloe.com/pat-s/zendrite/syncapi/internal"
@@ -124,14 +125,24 @@ func (rp *RequestPool) populateMemberCounts(
 	}
 }
 
-// populatePrevBatch generates prev_batch token if timeline is limited.
+// populatePrevBatch generates prev_batch token if timeline is limited. The
+// anchor, if set, is used as it is; otherwise the token points just below the
+// first event of the timeline.
 func (rp *RequestPool) populatePrevBatch(
 	ctx context.Context,
 	snapshot storage.DatabaseTransaction,
 	roomData *types.SlidingRoomData,
 	timelineLimited bool,
+	anchor *types.TopologyToken,
 ) {
-	if !timelineLimited || len(roomData.Timeline) == 0 {
+	if !timelineLimited {
+		return
+	}
+	if anchor != nil {
+		roomData.PrevBatch = anchor.String()
+		return
+	}
+	if len(roomData.Timeline) == 0 {
 		return
 	}
 
@@ -194,6 +205,7 @@ func (rp *RequestPool) BuildRoomData(
 
 	// Get timeline events
 	var timelineLimited bool
+	var prevBatchAnchor *types.TopologyToken
 	var numLive int
 	if timelineLimit > 0 {
 		timelineFromToken := fromToken
@@ -201,7 +213,7 @@ func (rp *RequestPool) BuildRoomData(
 			timelineFromToken = nil
 		}
 		timelineStarted := time.Now()
-		timeline, limited, numLiveCount, timelineErr := rp.getTimelineEvents(ctx, snapshot, roomID, userID, timelineLimit, roomState, currentPos, timelineFromToken)
+		timeline, limited, anchor, numLiveCount, timelineErr := rp.getTimelineEvents(ctx, snapshot, roomID, userID, timelineLimit, roomState, currentPos, timelineFromToken)
 		if elapsed := time.Since(timelineStarted); elapsed > time.Second {
 			logrus.WithFields(logrus.Fields{
 				"room_id":    roomID,
@@ -220,6 +232,7 @@ func (rp *RequestPool) BuildRoomData(
 		} else {
 			roomData.Timeline = timeline
 			timelineLimited = limited
+			prevBatchAnchor = anchor
 			numLive = numLiveCount
 		}
 	}
@@ -284,18 +297,27 @@ func (rp *RequestPool) BuildRoomData(
 	roomData.HighlightCount = 0
 
 	// Member counts
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rp.populateMemberCounts(ctx, snapshot, roomID, roomData, currentPos)
 
 	// Limited flag and prev_batch token
 	roomData.Limited = timelineLimited
-	rp.populatePrevBatch(ctx, snapshot, roomData, timelineLimited)
+	rp.populatePrevBatch(ctx, snapshot, roomData, timelineLimited, prevBatchAnchor)
 
 	// num_live for notification triggering
 	roomData.NumLive = numLive
 
 	// Additional room fields
 	roomData.IsDM = rp.isDirectMessage(ctx, roomID, userID)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	roomData.BumpStamp = rp.calculateBumpStamp(ctx, snapshot, roomID, roomData.Timeline)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	roomData.Heroes = rp.getHeroes(ctx, snapshot, roomID, userID)
 
 	return roomData, nil
@@ -347,7 +369,8 @@ func requiredStateResyncMarkerRange(roomState types.RoomStreamState, fromToken *
 // getTimelineEvents retrieves recent timeline events for a room
 // For initial syncs (NEVER), gets historical events
 // For incremental syncs (LIVE/PREVIOUSLY), gets only new events since last sync
-// Returns the events, whether the timeline was limited (truncated due to hitting the limit), and num_live count
+// Returns the events, whether the timeline was limited (older events were left out), the position to paginate
+// from if that is not just below the first event, and num_live count
 // fromToken is used to calculate num_live (how many events arrived after the sync request's since token).
 func (rp *RequestPool) getTimelineEvents(
 	ctx context.Context,
@@ -358,7 +381,7 @@ func (rp *RequestPool) getTimelineEvents(
 	roomState types.RoomStreamState,
 	currentPos types.StreamingToken,
 	fromToken *types.StreamingToken,
-) (timeline []synctypes.ClientEvent, limited bool, numLive int, err error) {
+) (timeline []synctypes.ClientEvent, limited bool, anchor *types.TopologyToken, numLive int, err error) {
 	// Create a trace region for timeline event retrieval
 	timelineRegion, _ := internal.StartRegion(ctx, "SlidingSync.getTimelineEvents")
 	defer timelineRegion.EndRegion()
@@ -426,22 +449,41 @@ func (rp *RequestPool) getTimelineEvents(
 		true, // Only sync events
 	)
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, nil, 0, err
 	}
 
 	events, ok := recentEvents[roomID]
 	if !ok || len(events.Events) == 0 {
-		return []synctypes.ClientEvent{}, false, 0, nil
+		return []synctypes.ClientEvent{}, false, nil, 0, nil
 	}
 
 	// Drop the events the user may not see under the room's history
 	// visibility, as sync v2 does. A failure fails closed: no timeline.
+	oldest := events.Events[0]
 	events.Events, err = rp.visibleStreamEvents(ctx, snapshot, roomID, userID, events.Events)
 	if err != nil {
-		return nil, false, 0, fmt.Errorf("apply history visibility: %w", err)
+		return nil, false, nil, 0, fmt.Errorf("apply history visibility: %w", err)
 	}
 	if len(events.Events) == 0 {
-		return []synctypes.ClientEvent{}, events.Limited, 0, nil
+		// Everything was withheld. Let the client paginate from the oldest
+		// withheld event, as there is no visible one to start from.
+		if fromToken != nil && !events.Limited {
+			return []synctypes.ClientEvent{}, false, nil, 0, nil
+		}
+		pos, posErr := snapshot.EventPositionInTopology(ctx, oldest.EventID())
+		if posErr != nil {
+			return nil, false, nil, 0, fmt.Errorf("snapshot.EventPositionInTopology: %w", posErr)
+		}
+		return []synctypes.ClientEvent{}, true, &pos, 0, nil
+	}
+
+	// A historical fetch replaces what the client had, so it must say when
+	// older history exists. The query only knows about delivered events.
+	if fromToken == nil {
+		events.Events, events.Limited, anchor, err = splitAtHiddenHistory(ctx, snapshot, roomID, events.Events, events.Limited)
+		if err != nil {
+			return nil, false, nil, 0, fmt.Errorf("look for hidden history: %w", err)
+		}
 	}
 
 	// Calculate num_live BEFORE converting to ClientEvents (while we have StreamPosition)
@@ -491,7 +533,73 @@ func (rp *RequestPool) getTimelineEvents(
 	timelineRegion.SetTag("limited", events.Limited)
 
 	// Return the events, limited flag, and num_live count
-	return clientEvents, events.Limited, numLive, nil
+	return clientEvents, events.Limited, anchor, numLive, nil
+}
+
+// splitAtHiddenHistory reports whether a historical timeline that holds every
+// delivered event of the room still has older history behind it. Backfilled
+// events and the state from before a federated join are excluded from sync, so
+// they don't count towards the limit of the query. Without this, the client is
+// told that a room it just joined starts at the join, gets no prev_batch, and may
+// drop the history it had already paginated in.
+//
+// If excluded events lie between the delivered ones, only the delivered events
+// above them are kept: prev_batch points just below the first event of the
+// timeline, so a gap further up could never be paginated. The last event is
+// above any such gap. Only a lone create can be below everything excluded; it
+// is then left to the state, and the returned anchor is where to paginate from.
+func splitAtHiddenHistory(
+	ctx context.Context, snapshot storage.DatabaseTransaction, roomID string, events []types.StreamEvent, alreadyLimited bool,
+) ([]types.StreamEvent, bool, *types.TopologyToken, error) {
+	startsAtCreate := events[0].Type() == spec.MRoomCreate && events[0].StateKeyEquals("")
+	if len(events) == 1 && !startsAtCreate {
+		return events, true, nil, nil
+	}
+
+	first, err := snapshot.EventPositionInTopology(ctx, events[0].EventID())
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("snapshot.EventPositionInTopology: %w", err)
+	}
+	last := types.TopologyToken{Depth: math.MaxInt64, PDUPosition: math.MaxInt64}
+	if len(events) > 1 {
+		last, err = snapshot.EventPositionInTopology(ctx, events[len(events)-1].EventID())
+		if err != nil {
+			return nil, false, nil, fmt.Errorf("snapshot.EventPositionInTopology: %w", err)
+		}
+	}
+	gap, found, err := snapshot.LastExcludedEventAfterTopologyPosition(ctx, roomID, first, last)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("snapshot.LastExcludedEventAfterTopologyPosition: %w", err)
+	}
+	if !found {
+		return events, alreadyLimited || !startsAtCreate, nil, nil
+	}
+
+	if len(events) == 1 {
+		return []types.StreamEvent{}, true, &gap, nil
+	}
+
+	kept := make([]types.StreamEvent, 0, len(events))
+	var anchor types.TopologyToken
+	for _, ev := range events {
+		pos, err := snapshot.EventPositionInTopology(ctx, ev.EventID())
+		if err != nil {
+			return nil, false, nil, fmt.Errorf("snapshot.EventPositionInTopology: %w", err)
+		}
+		if pos.Depth > gap.Depth || (pos.Depth == gap.Depth && pos.PDUPosition > gap.PDUPosition) {
+			// Stream order can differ from topology order. Page from just
+			// before the earliest retained event in topology order.
+			if len(kept) == 0 || pos.Depth < anchor.Depth || (pos.Depth == anchor.Depth && pos.PDUPosition < anchor.PDUPosition) {
+				anchor = pos
+			}
+			kept = append(kept, ev)
+		}
+	}
+	if len(kept) == 0 {
+		return kept, true, &gap, nil
+	}
+	anchor.Decrement()
+	return kept, true, &anchor, nil
 }
 
 // visibleStreamEvents returns the events the user may see under the room's
@@ -614,7 +722,7 @@ func (rp *RequestPool) getRoomTopic(ctx context.Context, snapshot storage.Databa
 		return ""
 	}
 
-	return gjson.GetBytes(event.Content(), "topic").Str
+	return eventutil.PlainTextTopic(event.Content())
 }
 
 // getRequiredState retrieves and filters state events based on required_state configuration
@@ -1427,7 +1535,7 @@ func (rp *RequestPool) buildStrippedRoomData(
 				case "m.room.avatar":
 					roomData.AvatarURL = gjson.GetBytes(clientEvent.Content, "url").String()
 				case "m.room.topic":
-					roomData.Topic = gjson.GetBytes(clientEvent.Content, "topic").String()
+					roomData.Topic = eventutil.PlainTextTopic(clientEvent.Content)
 				}
 			}
 

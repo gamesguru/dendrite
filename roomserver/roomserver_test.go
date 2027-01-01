@@ -269,7 +269,7 @@ func TestPurgeRoom(t *testing.T) {
 		// this starts the JetStream consumers. A real federation client is
 		// required (rather than nil) because purging a partial-state room
 		// federates the evacuation leave events to the partial-state servers.
-		fsAPI := federationapi.NewInternalAPI(processCtx, cfg, cm, &natsInstance, base.CreateFederationClient(cfg, nil), rsAPI, caches, nil, true)
+		fsAPI := federationapi.NewInternalAPI(processCtx, cfg, cm, &natsInstance, base.CreateFederationClient(cfg, nil), rsAPI, caches, nil, true) //nolint:contextcheck // Federation statistics use background contexts for persisted state.
 		rsAPI.SetFederationAPI(fsAPI, nil)
 
 		userAPI := userapi.NewInternalAPI(processCtx, cfg, cm, &natsInstance, rsAPI, nil, caching.DisableMetrics, fsAPI.IsBlacklistedOrBackingOff)

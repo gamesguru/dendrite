@@ -18,7 +18,9 @@ import (
 
 	federationapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
+	"codefloe.com/pat-s/zendrite/roomserver/acls"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -36,6 +38,8 @@ var (
 	inputRetryBudget = 2 * time.Minute
 )
 
+var errPostCommitACL = errors.New("committed state reloaded but ACL cache update failed")
+
 // processInput processes an input from the room's queue, retrying it while it
 // fails because this server's own database, broker or HA ownership is
 // unavailable, as during a PostgreSQL failover.
@@ -51,7 +55,7 @@ var (
 // delay. Holding it keeps the rest of the room's queue behind it, as it is
 // behind any input that takes long to process.
 //
-// Only asynchronous inputs, such as events received over federation, are
+// Apart from downloaded state, only asynchronous inputs are
 // retried. A synchronous caller, such as a client sending a message, is
 // waiting for the reply and has a deadline of its own. It is answered with the
 // failure straight away, as before, and can retry; retrying here instead would
@@ -64,6 +68,9 @@ func (w *worker) processInput(msg *nats.Msg, input *api.InputRoomEvent) error {
 	run := func() error {
 		stopProgress := jetstream.KeepAliveDelivery(ctx, owner, []*nats.Msg{msg})
 		defer stopProgress()
+		if input.Kind == api.KindDownloadedState {
+			return w.installDownloadedState(ctx, msg, input)
+		}
 		return w.r.processRoomEvent(ctx, virtualHost, input)
 	}
 	if msg.Header.Get("sync") != "" {
@@ -94,6 +101,91 @@ func (w *worker) processInput(msg *nats.Msg, input *api.InputRoomEvent) error {
 		}
 		return run()
 	})
+}
+
+// Keep the durable input outstanding through a failed commit. Rebuilding
+// against the current snapshot is idempotent and reuses the same output ID.
+func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, input *api.InputRoomEvent) error {
+	if err := input.ExpandDownloadedState(); err != nil {
+		return err
+	}
+	delay := inputRetryBaseDelay
+	// After a restart even a failure before publication could follow an
+	// earlier successful publication of this input.
+	recovering := jetstream.Redelivered(msg)
+	for {
+		if err := jetstream.AwaitOwnership(ctx, jetstream.OwnershipOf(w.r.JetStream)); err != nil {
+			return err
+		}
+		info, err := w.r.DB.RoomInfo(ctx, w.roomID)
+		if err == nil && info == nil {
+			err = fmt.Errorf("unknown room %s", w.roomID)
+			if recovering {
+				return errors.Join(errPublishedState, err)
+			}
+			return err
+		}
+		if err == nil {
+			err = w.r.InstallDownloadedState(ctx, info, input.Event, input.DownloadedState)
+		}
+		if err == nil {
+			break
+		}
+		// A smaller broker limit can block recovery of an earlier partial
+		// publication, so keep the durable input outstanding if one may have
+		// happened: in an earlier delivery or attempt, or in this one, for which
+		// InstallDownloadedState attaches errPublishedState. An oversized batch
+		// rejected on the first attempt must fail instead of retrying forever.
+		if errors.Is(err, nats.ErrMaxPayload) {
+			if recovering {
+				return errors.Join(errPublishedState, err)
+			}
+			return err
+		}
+		if !recovering && !errors.Is(err, errPublishedState) {
+			return err
+		}
+		recovering = true
+		logrus.WithError(err).WithField("room_id", w.roomID).Warn("Retrying downloaded state installation")
+		if !process.Sleep(ctx, delay) {
+			return ctx.Err()
+		}
+		_ = msg.InProgress()
+		delay = min(delay*2, inputRetryMaxDelay) //nolint:mnd // Exponential backoff.
+	}
+
+	// Still on the room worker, after commit and before the next room input.
+	// A failed reload must not be acknowledged: the committed ACL would stay
+	// missing from the cache until another event happened to refresh it.
+	giveUp := time.Now().Add(inputRetryBudget)
+	delay = inputRetryBaseDelay
+	for {
+		if err := jetstream.AwaitOwnership(ctx, jetstream.OwnershipOf(w.r.JetStream)); err != nil {
+			return fmt.Errorf("%w: %w", errPostCommitACL, err)
+		}
+		acl, err := w.r.DB.GetStateEvent(ctx, w.roomID, acls.MRoomServerACL, "")
+		if err == nil {
+			if acl != nil {
+				w.r.ACLs.OnServerACLUpdate(tables.StrippedEvent{
+					RoomID: w.roomID, EventType: acls.MRoomServerACL, ContentValue: string(acl.Content()),
+				})
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().Add(delay).After(giveUp) {
+			return fmt.Errorf("%w: %w", errPostCommitACL, err)
+		}
+		logrus.WithError(err).WithField("room_id", w.roomID).
+			Warn("Failed to reload committed ACL, retrying before acknowledging state installation")
+		if !process.Sleep(ctx, delay) {
+			return ctx.Err()
+		}
+		_ = msg.InProgress()
+		delay = min(2*delay, inputRetryMaxDelay) //nolint:mnd // Exponential backoff.
+	}
 }
 
 // retryWhileUnavailable calls attempt until it succeeds, fails for a reason

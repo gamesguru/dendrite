@@ -299,6 +299,141 @@ The upgrade matrix is recorded in `setup/ha/testdata/levels.json` in the source 
 | --- | --- | --- | --- |
 | 1 | first release after 3.3.0 | 1 | 1 |
 
+Level 38 stores committed room-repair notices in a durable output queue.
+Its rollback floor is 38: older writers cannot drain pending notices before
+publishing later room output. Once a level-38 owner activates, replacement
+candidates must also support that level.
+Level 39 records pending server-ACL reconciliation for repairs in its own table,
+so ACL reconciliation retries independently of repair-notice delivery. It is
+additive and rolls back to level 38.
+Level 40 accepts rolling upgrades from level 1 onward and raises the rollback
+floor to 40. The branch builds that used the repair outbox require an
+[offline upgrade](#offline-upgrades). The presence of `roomserver_repair_output`
+identifies those builds even after a rollback. An empty table can still mean
+that JetStream holds unread `repaired_state` messages. Upstream's level 38
+introduced an index and can roll forward without this procedure.
+Level 41 records the consumed roomserver output sequence of join additions in
+`federationsender_join_progress`, so a redelivered leave only preserves a join
+whose restoring output has already been applied. Queued downloaded state uses
+a format older builds cannot read, so rollback stops at level 41.
+Level 42 records the `OutputRoomEvent` stream incarnation with each room's
+consumed sequence, so progress from an earlier stream cannot suppress a removal
+after stream recreation. Upgrading from level 41 or earlier requires an offline
+upgrade: pause incoming traffic, then drain `OutputRoomEvent` while the old
+build is running until both the sync and federation consumers report zero
+pending and zero unacknowledged messages. Stop all old writers and check both
+consumers again. Reset compatibility as described under [offline upgrades](#offline-upgrades)
+only if both still report zero pending and zero unacknowledged messages. If work
+remains, restart the old build and repeat the drain and checks. Those
+builds may have restored joins before join progress existed. A level-41 writer
+does not update the incarnation record, so rollback stops at level 42 as well.
+Level 43 indexes presence by last activity. It is additive, so it supports
+rolling upgrades from level 42 and rolls back to it.
+
+Before switching from a build with the repair outbox:
+
+1. Pause incoming traffic and repair jobs, and wait for all active repair
+   requests to finish. Keep the old owner running, but
+   pause delivery to both `OutputRoomEvent` consumers and wait for in-flight
+   handlers to finish. Retain the stream and durable consumer state while
+   capturing the inventory; do not delete consumers or acknowledge messages.
+   Record the affected rooms and save the corresponding `output_json` payloads
+   for invite reconciliation.
+
+   ```sql
+   SELECT room_id, output_json FROM roomserver_repair_output ORDER BY room_id;
+   ```
+
+   Before draining, also save the room ID and full payload of every
+   `repaired_state` message in `OutputRoomEvent` still awaiting delivery or
+   acknowledgement by either the sync or federation consumer. Published
+   messages may already have left the outbox. Capture the pending and
+   unacknowledged ranges for both consumers, including their headers and full
+   payloads, before resuming delivery. The legacy outbox format uses
+   `type: "repaired_state"` and `repaired_state.retire_invite_events` /
+   `new_invite_events`; current output instead uses `type: "new_room_event"`
+   with `new_room_event.rewrites_state`, and individual `new_invite_event`
+   and `retire_invite_event` messages.
+
+2. Resume consumer delivery and let the old owner retry delivery. If delivery stalls, restore broker
+   connectivity and restart the old build to resume retries. Wait for the
+   query to return zero rows and for both the sync and federation consumers of
+   `OutputRoomEvent` to each report zero pending and zero unacknowledged
+   messages. Check the pending
+   `roomserver_repair_acl` table on level 39 as well. Keep the old consumer running until it has
+   applied the repairs, including the embedded invite transitions.
+3. Stop all old writers and repeat the query. Before resetting compatibility,
+   verify again that the sync and federation consumers of `OutputRoomEvent`
+   each have zero pending and zero unacknowledged messages. Include any
+   rooms added during handover. If more work appeared, restart the old build
+   and repeat the drain before resetting compatibility. Keep the saved notices
+   until recovery is complete.
+4. Independently inventory all active rows in `syncapi_invite_events` and all
+   current local-user invites in `roomserver_invites` and room membership,
+   including rooms with no sync events. Compare invite event IDs and current
+   membership across the two stores, even for rooms with no saved notice: a
+   legacy repair may have been acknowledged before maintenance. Include any
+   mismatches in reconciliation; do not infer that an invite is current solely
+   from a sync row. For example, list the sync side with:
+
+   ```sql
+   SELECT room_id, target_user_id, event_id FROM syncapi_invite_events WHERE deleted = false;
+   ```
+
+   List roomserver invite records and their current membership in the
+   roomserver database (which may be separate):
+
+   ```sql
+   SELECT r.room_id, k.event_state_key AS target_user_id, i.invite_event_id,
+          i.retired, m.membership_nid, m.target_local
+   FROM roomserver_invites i
+   JOIN roomserver_rooms r ON r.room_nid = i.room_nid
+   JOIN roomserver_event_state_keys k ON k.event_state_key_nid = i.target_nid
+   LEFT JOIN roomserver_membership m ON m.room_nid = i.room_nid AND m.target_nid = i.target_nid;
+   ```
+
+   Identify local targets (including missing membership rows), resolve pseudo
+   IDs as necessary, and verify the membership against current
+   room state before replaying anything. Include retired roomserver invite
+   records that remain active in sync; include current roomserver invites
+   absent from sync.
+
+   Also use both saved outbox rows and stream messages to compare the
+   legacy outbox `repaired_state.retire_invite_events` and
+   `repaired_state.new_invite_events` fields, and the singular
+   `new_invite_event` / `retire_invite_event` stream messages, with the
+   affected users' sync invite lists and current membership. Check each retired invite by event ID so a
+   later invitation for the same user stays active. The old consumer can skip
+   the embedded transitions when the repaired state yields no sync events, so
+   repeating the same drain cannot guarantee recovery. For any missing transition,
+   keep traffic paused, restart the old owner and its consumers, and reconcile
+   it against current membership first. Publish the saved transition as a standalone `OutputRoomEvent` JSON message to the
+   configured prefixed subject. A retirement uses `type: "retire_invite_event"`
+   with a singular `retire_invite_event` object containing `EventID`, `RoomID`,
+   `TargetSenderID`, `RetiredByEventID` and `Membership`. A new invite uses
+   `type: "new_invite_event"` with a singular `new_invite_event` object
+   containing `room_version` and the invite `event`. A current state rewrite is
+   `type: "new_room_event"` with `new_room_event.rewrites_state` set to `true`
+   and its `adds_state_event_ids` listing the full state. Set the
+   `room_id` header to the room ID and the `output_room_event_type` header to
+   the JSON `type` value, but omit the HA generation header, which marks messages
+   published by an owner. Preserve event IDs and ordering.
+   Do not replay an obsolete invite or retire a later invite. Wait for both
+   consumers to drain again, stop the old writers, and check both consumers
+   again for zero pending and zero unacknowledged messages. If work remains,
+   restart the old build and repeat the drain and checks. Verify the affected
+   invite lists before reopening traffic; if the messages cannot be safely reconciled, stop the
+   upgrade and seek operator assistance.
+5. With all old writers stopped, and only after confirming the outbox is empty
+   and invite reconciliation is complete, drop the obsolete
+   `roomserver_repair_output` table before resetting the compatibility records.
+   An absent compatibility row with this table still present is refused because
+   it cannot prove that the offline drain happened.
+6. After the offline upgrade, rerun `downloadState` for every room recorded in
+   either the outbox rows or the stream messages.
+   This repairs room state but cannot replay lost invite retirements. Verify
+   the invite lists again before resuming traffic.
+
 Builds of the same level are always interchangeable, so patch releases and rebuilds roll without restrictions.
 A new level lists how far back it can upgrade from; unless its `upgrade_from` says so, only adjacent levels are supported, and skipping a level needs an intermediate rollout or an offline upgrade.
 Earlier releases pinned their exact executable and have no contract, so reaching level 1 is one last offline upgrade.

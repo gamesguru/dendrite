@@ -99,6 +99,7 @@ Every level's schema, migrations and streams are recorded in `setup/ha/testdata/
 
 Offline upgrades are needed when the upgrade contract does not admit the new build, or the deployment identity changes: stop and fence every candidate, back up the database/broker/media, verify the intended schema migration with the new binary, and deploy the same artifact everywhere.
 Only after verifying that no former activation can return may an operator deliberately reset both compatibility records, by deleting the Lease and the `zendrite_ha_compatibility` row, and bootstrap the new configuration.
+If the database still has a `roomserver_repair_output` table, the new build refuses to start even after a reset: first [drain it, reconcile invites and drop it](/administration/high-availability/).
 A failed or ambiguous migration must leave candidates stopped until the schema is repaired or the coordinated backup is restored.
 Resetting the records is not a schema migration and does not make an old binary safe to run against a newer schema.
 Automatic schema downgrade is unsupported.

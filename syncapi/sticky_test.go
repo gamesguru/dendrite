@@ -103,17 +103,33 @@ func (e *stickyEnv) sync(user *test.User, since, filter string) gjson.Result {
 }
 
 // waitFor syncs from scratch until the event reaches the user's timeline,
-// which means the sync API has processed it and everything before it.
+// which means the sync API has processed it and everything before it. The
+// sticky event stream is written in a separate transaction after the PDU, so
+// for a sticky event it also waits for it to be stored in that stream.
 func (e *stickyEnv) waitFor(user *test.User, roomID string, ev *rstypes.HeaderedEvent) {
 	e.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		res := e.sync(user, "", `{"room":{"timeline":{"limit":1}}}`)
 		if res.Get(fmt.Sprintf(`rooms.join.%s.timeline.events.#(event_id==%q)`, gjson.Escape(roomID), ev.EventID())).Exists() {
-			return
+			break
 		}
 		if time.Now().After(deadline) {
 			e.t.Fatalf("timed out waiting for %s: %s", ev.EventID(), res.Raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ev.IsSticky(time.Now(), time.Now()) {
+		return
+	}
+	reader := e.db.NewDatabaseReader(context.Background())
+	for {
+		events, err := reader.StickyEventsByID(context.Background(), []string{ev.EventID()}, spec.AsTimestamp(time.Now()))
+		if err == nil && len(events) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("timed out waiting for sticky %s: %v", ev.EventID(), err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

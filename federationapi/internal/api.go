@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -47,7 +48,21 @@ type FederationInternalAPI struct {
 	serverKeyFetchBackoffMu sync.Mutex
 	serverKeyFetchBackoff   map[spec.ServerName]time.Time
 
-	reconciler *MSC4521Reconciler
+	reconciler           *MSC4521Reconciler
+	outputStreamSnapshot func(context.Context) (string, uint64, error)
+}
+
+// SetOutputStreamSnapshot installs the read-only OutputRoomEvent stream
+// snapshot used to protect locally restored joined hosts.
+func (a *FederationInternalAPI) SetOutputStreamSnapshot(snapshot func(context.Context) (string, uint64, error)) {
+	a.outputStreamSnapshot = snapshot
+}
+
+func (a *FederationInternalAPI) outputStreamState(ctx context.Context) (string, uint64, error) {
+	if a == nil || a.outputStreamSnapshot == nil {
+		return "", 0, nil
+	}
+	return a.outputStreamSnapshot(ctx)
 }
 
 // SetMSC4521Reconciler installs the outbound reconciliation worker.

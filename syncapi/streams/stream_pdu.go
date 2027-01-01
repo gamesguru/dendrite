@@ -326,13 +326,17 @@ func (p *PDUStreamProvider) IncrementalSync(
 	// request can therefore open a snapshot that sees a PDU the notifier has
 	// not announced yet. Read through the snapshot's committed high-water mark
 	// so this response and its token include the same events.
-	if from <= to {
-		if committed, err := snapshot.MaxStreamPositionForPDUs(ctx); err != nil {
-			req.Log.WithError(err).Error("snapshot.MaxStreamPositionForPDUs failed")
-			return from
-		} else if committed > to {
-			to = committed
-		}
+	//
+	// That token can then be ahead of the notifier on the next request, as
+	// backfill stores events without announcing them. Reading up to the
+	// high-water mark again keeps the token from moving backwards. If even that
+	// is behind the token, the position was lost, for example in a failover, and
+	// the sync goes back to the notifier's position.
+	if committed, err := snapshot.MaxStreamPositionForPDUs(ctx); err != nil {
+		req.Log.WithError(err).Error("snapshot.MaxStreamPositionForPDUs failed")
+		return from
+	} else if committed > to && committed >= from {
+		to = committed
 	}
 
 	r := types.Range{

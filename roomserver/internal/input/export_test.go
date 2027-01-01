@@ -49,3 +49,35 @@ func LookupEventLocalFirstForTest(
 	}
 	return lookup.lookupEvent(ctx, roomInfo.RoomVersion, "", eventID, true)
 }
+
+// LookupStateAfterEventLocallyForTest returns the state after eventID, and the
+// auth events gathered for it, as the missing-state path loads them.
+func LookupStateAfterEventLocallyForTest(
+	ctx context.Context, inputer *Inputer, roomInfo *types.RoomInfo, eventID string,
+) (stateEvents, authEvents []gomatrixserverlib.PDU, ok bool) {
+	lookup := missingStateReq{
+		log:        logrus.NewEntry(logrus.New()),
+		inputer:    inputer,
+		db:         inputer.DB,
+		roomInfo:   roomInfo,
+		hadEvents:  make(map[string]bool),
+		haveEvents: make(map[string]gomatrixserverlib.PDU),
+	}
+	res := lookup.lookupStateAfterEventLocally(ctx, eventID)
+	if res == nil {
+		return nil, nil, false
+	}
+	return res.StateEvents, res.AuthEvents, true
+}
+
+// LookupStateWithCachedAuthForTest exposes which events the lookup knows are stored.
+func LookupStateWithCachedAuthForTest(
+	ctx context.Context, inputer *Inputer, roomInfo *types.RoomInfo, eventID string, cached gomatrixserverlib.PDU,
+) (bool, bool) {
+	lookup := missingStateReq{
+		log: logrus.NewEntry(logrus.New()), inputer: inputer, db: inputer.DB, roomInfo: roomInfo,
+		hadEvents: make(map[string]bool), haveEvents: map[string]gomatrixserverlib.PDU{cached.EventID(): cached},
+	}
+	res := lookup.lookupStateAfterEventLocally(ctx, eventID)
+	return res != nil, lookup.hadEvents[cached.EventID()]
+}

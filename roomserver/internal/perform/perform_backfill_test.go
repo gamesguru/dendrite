@@ -912,7 +912,7 @@ func TestBackfillRechecksAuthorizationAfterSignatureRecheckPasses(t *testing.T) 
 		create.EventID(): create, powerLevels.EventID(): powerLevels,
 		joinRules.EventID(): joinRules, join.EventID(): join,
 	}
-	provideEvents := func(_ gomatrixserverlib.RoomVersion, eventIDs []string) ([]gomatrixserverlib.PDU, error) { //nolint:unparam // must match EventProvider
+	provideEvents := func(_ gomatrixserverlib.RoomVersion, eventIDs []string) ([]gomatrixserverlib.PDU, error) {
 		provided := make([]gomatrixserverlib.PDU, 0, len(eventIDs))
 		for _, eventID := range eventIDs {
 			if ev, ok := authEvents[eventID]; ok {

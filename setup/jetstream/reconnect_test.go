@@ -122,14 +122,12 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 	require.Equal(t, before[0].Data, messages[0].Data)
 	require.Equal(t, "7", messages[0].Header.Get(GenerationHeader))
 	require.NoError(t, messages[0].AckSync())
-	_, err = js.Publish(name, []byte("committed after reconnect"))
-	require.NoError(t, err)
+	publishAfterFailover(t, js, name, "committed after reconnect")
 	messages, err = sub.Fetch(1, nats.MaxWait(5*time.Second))
 	require.NoError(t, err)
 	require.Equal(t, "committed after reconnect", string(messages[0].Data))
 	require.NoError(t, messages[0].AckSync())
-	_, err = js.Publish(liveSubject, []byte("worker resumes after disconnect"))
-	require.NoError(t, err)
+	publishAfterFailover(t, js, liveSubject, "worker resumes after disconnect")
 	select {
 	case body := <-delivered:
 		require.Equal(t, "worker resumes after disconnect", body)
@@ -140,4 +138,14 @@ func TestHAReconnectResumesDurableWorkWithOneBrokerDown(t *testing.T) {
 	owner.lose(retired, true)
 	_, err = js.Publish(name, []byte("must not publish"))
 	require.ErrorIs(t, err, retired, "reconnection must preserve ownership fencing")
+}
+
+// publishAfterFailover uses the production publication retry path because a
+// stream may still be electing its leader after the client reconnects.
+func publishAfterFailover(t *testing.T, js nats.JetStreamContext, subject, body string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := Publish(ctx, js, &nats.Msg{Subject: subject, Data: []byte(body)})
+	require.NoError(t, err)
 }

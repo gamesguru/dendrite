@@ -17,6 +17,7 @@ import (
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/matrix-org/util"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	rstypes "codefloe.com/pat-s/zendrite/roomserver/types"
@@ -158,7 +159,7 @@ func TestNewEventAndJoinedToRoom(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 }
@@ -224,7 +225,7 @@ func TestNewInviteEventForUser(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&aliceInviteBobEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &aliceInviteBobEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 }
@@ -253,7 +254,7 @@ func TestEDUWakeup(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
 
-	n.OnNewEvent(&aliceInviteBobEvent, "", nil, syncPositionNewEDU)
+	n.OnNewEvent(context.Background(), &aliceInviteBobEvent, "", nil, syncPositionNewEDU)
 
 	wg.Wait()
 }.
@@ -284,7 +285,7 @@ func TestMultipleRequestWakeup(t *testing.T) {
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 3)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter)
 
 	wg.Wait()
 
@@ -318,7 +319,7 @@ func TestNewEventAndWasPreviouslyJoinedToRoom(t *testing.T) {
 	}()
 	bobStream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(bobStream, 1)
-	n.OnNewEvent(&bobLeaveEvent, "", nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &bobLeaveEvent, "", nil, syncPositionAfter)
 	leaveWG.Wait()
 
 	// send an event into the room. Make sure alice gets it. Bob should not.
@@ -345,7 +346,7 @@ func TestNewEventAndWasPreviouslyJoinedToRoom(t *testing.T) {
 	waitForBlocking(aliceStream, 1)
 	waitForBlocking(bobStream, 1)
 
-	n.OnNewEvent(&randomMessageEvent, "", nil, syncPositionAfter2)
+	n.OnNewEvent(context.Background(), &randomMessageEvent, "", nil, syncPositionAfter2)
 	aliceWG.Wait()
 
 	// it's possible that at this point alice has been informed and bob is about to be informed, so wait
@@ -371,7 +372,7 @@ func TestBanWakesTargetWhenNotInJoinedUsers(t *testing.T) {
 
 	stream := lockedFetchUserStream(n, bob, bobDev)
 	waitForBlocking(stream, 1)
-	n.OnNewEvent(&bobBanEvent, roomID, nil, syncPositionAfter)
+	n.OnNewEvent(context.Background(), &bobBanEvent, roomID, nil, syncPositionAfter)
 
 	select {
 	case pos := <-awoken:
@@ -427,5 +428,39 @@ func newTestSyncRequest(userID, deviceID string, since types.StreamingToken) typ
 		WantFullState: false,
 		Log:           util.GetLogger(context.TODO()),
 		Context:       context.TODO(),
+	}
+}
+
+func TestStateRewriteWakesRestoredUsers(t *testing.T) {
+	n := NewNotifier(&TestRoomServer{})
+	n.setUsersJoinedToRooms(map[string][]string{roomID: {alice}})
+	restored := n.GetListener(newTestSyncRequest(bob, bobDev, syncPositionBefore))
+	defer restored.Close()
+	removed := n.GetListener(newTestSyncRequest(alice, aliceDev, syncPositionBefore))
+	defer removed.Close()
+	restoredReady := restored.GetNotifyChannel(syncPositionBefore)
+	removedReady := removed.GetNotifyChannel(syncPositionBefore)
+
+	n.OnStateRewrite(roomID, []string{bob}, syncPositionAfter)
+	require.Equal(t, []string{bob}, n.JoinedUsers(roomID))
+	for _, ready := range []<-chan struct{}{restoredReady, removedReady} {
+		select {
+		case <-ready:
+		default:
+			t.Fatal("state rewrite did not wake a user whose membership changed")
+		}
+	}
+	restoredReady = restored.GetNotifyChannel(syncPositionAfter)
+	removedReady = removed.GetNotifyChannel(syncPositionAfter)
+	n.OnNewEvent(t.Context(), &randomMessageEvent, roomID, nil, syncPositionAfter2)
+	select {
+	case <-restoredReady:
+	default:
+		t.Fatal("the restored user missed the next room event")
+	}
+	select {
+	case <-removedReady:
+		t.Fatal("the removed user still received room wakeups")
+	default:
 	}
 }

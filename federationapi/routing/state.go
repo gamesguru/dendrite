@@ -120,9 +120,9 @@ func getState(
 	err := rsAPI.QueryStateAndAuthChain(
 		ctx,
 		&api.QueryStateAndAuthChainRequest{
-			RoomID:       roomID,
-			PrevEventIDs: []string{eventID},
-			AuthEventIDs: event.AuthEventIDs(),
+			RoomID:        roomID,
+			BeforeEventID: eventID,
+			AuthEventIDs:  event.AuthEventIDs(),
 		},
 		&response,
 	)

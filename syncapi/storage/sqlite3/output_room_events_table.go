@@ -58,6 +58,17 @@ CREATE INDEX IF NOT EXISTS syncapi_output_room_events_add_state_ids_idx ON synca
 CREATE INDEX IF NOT EXISTS syncapi_output_room_events_remove_state_ids_idx ON syncapi_output_room_events ((remove_state_ids IS NOT NULL));
 `
 
+// Older backfills stored two empty strings. A rewrite with no changes stores
+// an empty JSON array, which is non-empty text, while absent lists are now
+// stored as NULL. Rewrites written before that marker existed also used two
+// empty strings, but live ones were state events and state downloads use the
+// local download event type. Do not mistake an old backfill or an ordinary
+// live event for an applied rewrite.
+const hasStateDeltaSQL = "(COALESCE(add_state_ids, '') != '' OR COALESCE(remove_state_ids, '') != '' " +
+	"OR (add_state_ids = '' AND remove_state_ids = '' " +
+	"AND (exclude_from_sync = FALSE OR type = 'org.matrix.zendrite.state_download') " +
+	"AND (type = 'org.matrix.zendrite.state_download' OR json_type(headered_event_json, '$.state_key') IS NOT NULL)))"
+
 // The exclusion marker is decided by the first write of an event and is kept
 // on conflict. A backfill write replaying an event that is already live must
 // not hide it from sync, and a later write of a backfilled event (for example
@@ -68,7 +79,9 @@ const insertEventSQL = "" +
 	"INSERT INTO syncapi_output_room_events (" +
 	"id, room_id, event_id, headered_event_json, type, sender, contains_url, add_state_ids, remove_state_ids, session_id, transaction_id, exclude_from_sync, history_visibility" +
 	") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
-	"ON CONFLICT (event_id) DO UPDATE SET exclude_from_sync = exclude_from_sync"
+	"ON CONFLICT (event_id) DO UPDATE SET id = excluded.id, add_state_ids = excluded.add_state_ids, remove_state_ids = excluded.remove_state_ids " +
+	"WHERE NOT COALESCE(" + hasStateDeltaSQL + ", FALSE) " +
+	"AND (excluded.add_state_ids IS NOT NULL OR excluded.remove_state_ids IS NOT NULL)"
 
 const selectEventsSQL = "" +
 	"SELECT event_id, id, headered_event_json, session_id, exclude_from_sync, transaction_id, history_visibility FROM syncapi_output_room_events WHERE event_id IN ($1)"
@@ -115,13 +128,18 @@ const deleteEventsForRoomSQL = "" +
 const selectContextEventSQL = "" +
 	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND event_id = $2"
 
+// /context neighbors follow the room's topology rather than the local stream
+// position: backfilled events can be inserted after events that follow them in
+// the room. USING merges event_id and room_id so the filters and ordering
+// appended by prepareWithFilters stay unambiguous. Events excluded from sync
+// are still part of the room history for /context and must not be filtered out.
 const selectContextBeforeEventSQL = "" +
-	"SELECT headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND id < $2"
+	"SELECT headered_event_json, history_visibility FROM syncapi_output_room_events JOIN syncapi_output_room_events_topology USING (event_id, room_id) WHERE room_id = $1 AND (topological_position, stream_position) < (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)"
 
 // WHEN, ORDER BY and LIMIT are appended by prepareWithFilters.
 
 const selectContextAfterEventSQL = "" +
-	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events WHERE room_id = $1 AND id > $2"
+	"SELECT id, headered_event_json, history_visibility FROM syncapi_output_room_events JOIN syncapi_output_room_events_topology USING (event_id, room_id) WHERE room_id = $1 AND (topological_position, stream_position) > (SELECT topological_position, stream_position FROM syncapi_output_room_events_topology WHERE room_id = $1 AND stream_position = $2)"
 
 // WHEN, ORDER BY and LIMIT are appended by prepareWithFilters.
 
@@ -162,8 +180,6 @@ type outputRoomEventsStatements struct {
 	updateUnredactedEventJSONStmt *sql.Stmt
 	deleteEventsForRoomStmt       *sql.Stmt
 	selectContextEventStmt        *sql.Stmt
-	selectContextBeforeEventStmt  *sql.Stmt
-	selectContextAfterEventStmt   *sql.Stmt
 	purgeEventsStmt               *sql.Stmt
 	deleteEventStmt               *sql.Stmt
 	// selectSearchStmt             *sql.Stmt - prepared at runtime
@@ -205,8 +221,6 @@ func NewSqliteEventsTable(ctx context.Context, db *sql.DB, streamID *StreamIDSta
 		{&s.updateUnredactedEventJSONStmt, updateUnredactedEventJSONSQL},
 		{&s.deleteEventsForRoomStmt, deleteEventsForRoomSQL},
 		{&s.selectContextEventStmt, selectContextEventSQL},
-		{&s.selectContextBeforeEventStmt, selectContextBeforeEventSQL},
-		{&s.selectContextAfterEventStmt, selectContextAfterEventSQL},
 		{&s.purgeEventsStmt, purgeEventsSQL},
 		{&s.deleteEventStmt, deleteEventSQL},
 		// {&s.selectSearchStmt, selectSearchSQL}, - prepared at runtime
@@ -324,15 +338,15 @@ func (s *outputRoomEventsStatements) SelectStateInRange(
 			streamPos         types.StreamPosition
 			eventBytes        []byte
 			excludeFromSync   bool
-			addIDsJSON        string
-			delIDsJSON        string
+			addIDsJSON        sql.NullString
+			delIDsJSON        sql.NullString
 			historyVisibility gomatrixserverlib.HistoryVisibility
 		)
 		if err := rows.Scan(&eventID, &streamPos, &eventBytes, &excludeFromSync, &addIDsJSON, &delIDsJSON, &historyVisibility); err != nil {
 			return nil, nil, err
 		}
 
-		addIDs, delIDs, err := unmarshalStateIDs(addIDsJSON, delIDsJSON)
+		addIDs, delIDs, err := unmarshalStateIDs(addIDsJSON.String, delIDsJSON.String)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -382,13 +396,32 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 	return
 }
 
-// InsertEvent into the output_room_events table. AddState and removeState are an optional list of state event IDs. Returns the position
-// of the inserted event.
+func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID string) (bool, error) {
+	return s.HasStateDeltaTx(ctx, nil, eventID)
+}
+
+func (s *outputRoomEventsStatements) HasStateDeltaTx(ctx context.Context, txn *sql.Tx, eventID string) (bool, error) {
+	var applied bool
+	query := "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND " + hasStateDeltaSQL + ")"
+	var err error
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	}
+	return applied, err
+}
+
+// InsertEvent inserts an event into output_room_events and returns its stream
+// position. When the event already exists without an applied state delta, a
+// write carrying state replaces that delta and moves the event to a new stream
+// position. Written reports whether the row was inserted or moved; false means
+// the existing row already had its state delta applied.
 func (s *outputRoomEventsStatements) InsertEvent(
 	ctx context.Context, txn *sql.Tx,
 	event *rstypes.HeaderedEvent, addState, removeState []string,
 	transactionID *api.TransactionID, excludeFromSync bool, historyVisibility gomatrixserverlib.HistoryVisibility,
-) (types.StreamPosition, error) {
+) (types.StreamPosition, bool, error) {
 	var txnID *string
 	var sessionID *int64
 	if transactionID != nil {
@@ -407,29 +440,36 @@ func (s *outputRoomEventsStatements) InsertEvent(
 	var headeredJSON []byte
 	headeredJSON, err := json.Marshal(event)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	var addStateJSON, removeStateJSON []byte
-	if len(addState) > 0 {
+	if len(addState) > 0 || (addState != nil && removeState == nil) {
 		addStateJSON, err = json.Marshal(addState)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("json.Marshal(addState): %w", err)
+		return 0, false, fmt.Errorf("json.Marshal(addState): %w", err)
 	}
 	if len(removeState) > 0 {
 		removeStateJSON, err = json.Marshal(removeState)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("json.Marshal(removeState): %w", err)
+		return 0, false, fmt.Errorf("json.Marshal(removeState): %w", err)
+	}
+	var addStateValue, removeStateValue any
+	if len(addStateJSON) > 0 {
+		addStateValue = string(addStateJSON)
+	}
+	if len(removeStateJSON) > 0 {
+		removeStateValue = string(removeStateJSON)
 	}
 
 	streamPos, err := s.streamIDStatements.nextPDUID(ctx, txn)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	insertStmt := sqlutil.TxStmt(txn, s.insertEventStmt)
-	_, err = insertStmt.ExecContext(
+	result, err := insertStmt.ExecContext(
 		ctx,
 		streamPos,
 		event.RoomID().String(),
@@ -438,14 +478,34 @@ func (s *outputRoomEventsStatements) InsertEvent(
 		event.Type(),
 		event.UserID.String(),
 		containsURL,
-		string(addStateJSON),
-		string(removeStateJSON),
+		addStateValue,
+		removeStateValue,
 		sessionID,
 		txnID,
 		excludeFromSync,
 		historyVisibility,
 	)
-	return streamPos, err
+	if err != nil {
+		return 0, false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, false, err
+	}
+	if affected != 0 {
+		return streamPos, true, nil
+	}
+	// The conflict did not add any state. Return the original position.
+	const query = "SELECT id FROM syncapi_output_room_events WHERE event_id = $1"
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, event.EventID()).Scan(&streamPos)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return streamPos, false, nil
 }
 
 func (s *outputRoomEventsStatements) SelectRecentEvents(
@@ -683,6 +743,11 @@ func (s *outputRoomEventsStatements) SelectContextEvent(
 func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 	ctx context.Context, txn *sql.Tx, id int, roomID string, filter *synctypes.RoomEventFilter,
 ) (evts []*rstypes.HeaderedEvent, err error) {
+	// prepareWithFilters leaves out LIMIT when the limit is zero, which would
+	// return the whole room instead of no events.
+	if filter.Limit <= 0 {
+		return nil, nil
+	}
 	stmt, params, err := prepareWithFilters(
 		s.db, txn, selectContextBeforeEventSQL,
 		[]any{
@@ -690,7 +755,7 @@ func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 		},
 		filter.Senders, filter.NotSenders,
 		filter.Types, filter.NotTypes,
-		nil, filter.ContainsURL, filter.Limit, FilterOrderDesc,
+		nil, filter.ContainsURL, filter.Limit, FilterOrderTopologyDesc,
 	)
 	if err != nil {
 		return
@@ -725,6 +790,11 @@ func (s *outputRoomEventsStatements) SelectContextBeforeEvent(
 func (s *outputRoomEventsStatements) SelectContextAfterEvent(
 	ctx context.Context, txn *sql.Tx, id int, roomID string, filter *synctypes.RoomEventFilter,
 ) (lastID int, evts []*rstypes.HeaderedEvent, err error) {
+	// prepareWithFilters leaves out LIMIT when the limit is zero, which would
+	// return the whole room instead of no events.
+	if filter.Limit <= 0 {
+		return 0, nil, nil
+	}
 	stmt, params, err := prepareWithFilters(
 		s.db, txn, selectContextAfterEventSQL,
 		[]any{
@@ -732,7 +802,7 @@ func (s *outputRoomEventsStatements) SelectContextAfterEvent(
 		},
 		filter.Senders, filter.NotSenders,
 		filter.Types, filter.NotTypes,
-		nil, filter.ContainsURL, filter.Limit, FilterOrderAsc,
+		nil, filter.ContainsURL, filter.Limit, FilterOrderTopologyAsc,
 	)
 	if err != nil {
 		return

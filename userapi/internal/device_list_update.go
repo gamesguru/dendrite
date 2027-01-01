@@ -46,6 +46,8 @@ var deviceListUpdateCount = prometheus.NewCounterVec(
 
 const requestTimeout = time.Second * 30
 
+const maxConcurrentStaleMarks = 4
+
 var errDeviceListFetchSuperseded = errors.New("device list fetch was superseded by a newer update")
 
 func init() { //nolint:gochecknoinits
@@ -97,6 +99,11 @@ type DeviceListUpdater struct {
 	generationMu     sync.Mutex
 	updateGeneration map[string]uint64
 
+	// staleMarks limits how many lists are marked stale at the same time.
+	staleMarks    chan struct{}
+	manualMarksMu sync.Mutex
+	manualMarks   map[string]*manualStaleMark
+
 	db          DeviceListUpdaterDatabase
 	api         DeviceListUpdaterAPI
 	producer    KeyChangeProducer
@@ -106,8 +113,9 @@ type DeviceListUpdater struct {
 
 	// When device lists are stale for a user, they get inserted into this map with a channel which `Update` will
 	// block on or timeout via a select.
-	userIDToChan   map[string]chan bool
-	userIDToChanMu *sync.Mutex
+	userIDToChan     map[string]chan bool
+	userIDToChanRefs map[string]int
+	userIDToChanMu   *sync.Mutex
 	// fetching holds the users whose device list is being fetched right now, so
 	// that a refresh requested while a fetch is in flight joins that fetch instead
 	// of asking the remote server a second time for the same answer.
@@ -126,6 +134,12 @@ type DeviceListUpdater struct {
 	// that room's servers were only partly known, so some may have missed it.
 	pendingLocalLists      map[string]map[string]uint64
 	pendingLocalGeneration uint64
+}
+
+type manualStaleMark struct {
+	marked   chan struct{}
+	notified chan struct{}
+	err      error
 }
 
 // DeviceListUpdaterDatabase is the subset of functionality from storage.Database required for the updater.
@@ -207,6 +221,7 @@ func NewDeviceListUpdater(
 		updateGeneration:            make(map[string]uint64),
 		pendingUsers:                make(map[string]struct{}),
 		pendingLocalLists:           make(map[string]map[string]uint64),
+		staleMarks:                  make(chan struct{}, maxConcurrentStaleMarks),
 		db:                          db,
 		api:                         api,
 		producer:                    producer,
@@ -243,7 +258,7 @@ func (u *DeviceListUpdater) Start() error {
 		step = (time.Second * 120) / time.Duration(max) //nolint:mnd
 	}
 	process.Stagger(u.process.Context(), newStaleLists, offset, step, func(userID string) {
-		u.process.Go(func() { u.notifyWorkers(userID) })
+		u.process.Go(func() { u.notifyWorkers(u.process.Context(), userID) })
 	})
 	return nil
 }
@@ -288,35 +303,117 @@ func (u *DeviceListUpdater) bumpUpdateGenerationLocked(userID string) {
 }
 
 // ManualUpdate invalidates the device list for the given user and fetches the latest and tracks it.
-// Blocks until the device list is synced or the timeout is reached.
+// Blocks until the device list is synced, its server is found to be awaiting a retry, the timeout
+// is reached or ctx is done. The list is marked stale and fetched even if ctx ends first, which
+// is an error if the list was not marked by then.
 func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
 	// A refresh request carries no newer device information, so it does not
 	// supersede a fetch that is already in flight. Discarding that fetch would
 	// start a second one (and, in QueryKeys, a direct /keys/query) for the same
 	// answer. Callers which do know of a newer change use InvalidateAndUpdate.
-	return u.markStaleAndNotify(ctx, userID, false)
+	u.manualMarksMu.Lock()
+	if u.manualMarks == nil {
+		u.manualMarks = make(map[string]*manualStaleMark)
+	}
+	work := u.manualMarks[userID]
+	started := false
+	if work == nil {
+		started = true
+		work = &manualStaleMark{marked: make(chan struct{}), notified: make(chan struct{})}
+		u.manualMarks[userID] = work
+		if !u.process.Go(func() {
+			work.err = u.markStale(u.process.Context(), userID, false) //nolint:contextcheck // persistence must outlive the caller
+			close(work.marked)
+			u.manualMarksMu.Lock()
+			delete(u.manualMarks, userID)
+			u.manualMarksMu.Unlock()
+			defer close(work.notified)
+			if work.err == nil {
+				u.notifyWorkers(ctx, userID)
+			}
+		}) {
+			delete(u.manualMarks, userID)
+			u.manualMarksMu.Unlock()
+			if err := u.process.Context().Err(); err != nil {
+				return err
+			}
+			return errors.New("device list updater is shutting down")
+		}
+	}
+	u.manualMarksMu.Unlock()
+	select {
+	case <-work.marked:
+		if work.err != nil {
+			return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, work.err)
+		}
+	case <-ctx.Done():
+		return fmt.Errorf("still marking device list for %s as stale: %w", userID, ctx.Err())
+	}
+	if started {
+		<-work.notified
+	} else {
+		// Only the write is shared. The caller which started it may have run out
+		// of time and not wait for the fetch, so wait for it here.
+		u.notifyWorkers(ctx, userID)
+	}
+	return nil
 }
 
 // InvalidateAndUpdate is ManualUpdate for a caller which has learnt that the
 // user's devices changed, such as by seeing an unknown device. A fetch already
 // in flight may predate that change, so its result is discarded.
 func (u *DeviceListUpdater) InvalidateAndUpdate(ctx context.Context, serverName spec.ServerName, userID string) error {
-	return u.markStaleAndNotify(ctx, userID, true)
+	// The wake-up must not be lost: nothing else is sure to fetch the change.
+	return u.markStaleAndNotify(context.WithoutCancel(ctx), userID, true)
 }
 
 func (u *DeviceListUpdater) markStaleAndNotify(ctx context.Context, userID string, supersede bool) error {
-	mu := u.mutex(userID)
-	mu.Lock()
-	if supersede {
-		u.bumpUpdateGenerationLocked(userID)
+	// ctx limits how long the caller waits, also for a place in a full queue, but not
+	// whether the list is marked stale.
+	marked, notified := make(chan error, 1), make(chan struct{})
+	if !u.process.Go(func() {
+		defer close(notified)
+		err := u.markStale(u.process.Context(), userID, supersede) //nolint:contextcheck // must outlive the caller
+		marked <- err
+		if err == nil {
+			u.notifyWorkers(ctx, userID)
+		}
+	}) {
+		if err := u.process.Context().Err(); err != nil {
+			return err
+		}
+		return errors.New("device list updater is shutting down")
 	}
-	err := u.db.MarkDeviceListStale(ctx, userID, true)
-	mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
+	select {
+	case err := <-marked:
+		if err != nil {
+			return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, err)
+		}
+	case <-ctx.Done():
+		return fmt.Errorf("still marking device list for %s as stale: %w", userID, ctx.Err())
 	}
-	u.notifyWorkers(userID)
+	<-notified
 	return nil
+}
+
+func (u *DeviceListUpdater) markStale(ctx context.Context, userID string, supersede bool) error {
+	if supersede {
+		// This alone keeps an older fetch from marking the list fresh, so the
+		// mutex need not be held during the write.
+		mu := u.mutex(userID)
+		mu.Lock()
+		u.bumpUpdateGenerationLocked(userID)
+		mu.Unlock()
+	}
+	// Callers which gave up leave their writes behind. Do not let those take all
+	// the database connections at once.
+	select {
+	case u.staleMarks <- struct{}{}:
+		defer func() { <-u.staleMarks }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return u.db.MarkDeviceListStale(ctx, userID, true)
 }
 
 // Update blocks until the update has been stored in the database. It blocks primarily for satisfying sytest,
@@ -329,7 +426,9 @@ func (u *DeviceListUpdater) Update(ctx context.Context, event gomatrixserverlib.
 	if isDeviceListStale {
 		// poke workers to handle stale device lists
 		notifyStart := time.Now()
-		u.notifyWorkers(event.UserID)
+		// The wake-up must not be lost: clients only hear of the change once the
+		// list was fetched.
+		u.notifyWorkers(context.WithoutCancel(ctx), event.UserID)
 		util.GetLogger(ctx).WithFields(logrus.Fields{
 			"user_id":   event.UserID,
 			"device_id": event.DeviceID,
@@ -638,16 +737,21 @@ func (u *DeviceListUpdater) HandleRoomUnPartialStated(ctx context.Context, roomI
 // NoteLocalDeviceChange records that the device list of a local user changed, if
 // that happened while a room had partial state, to announce it again once the
 // servers of the room are all known.
-func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID string) {
+func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID string) error {
 	if u.rsAPI == nil {
-		return
+		return nil
+	}
+	// Ask outside pendingMu: a slow or stalled roomserver lookup must not block
+	// every other local device change and announcement.
+	rooms, err := u.rsAPI.GetPartialStateRoomIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("get partial state room IDs: %w", err)
+	}
+	if len(rooms) == 0 {
+		return nil
 	}
 	u.pendingMu.Lock()
 	defer u.pendingMu.Unlock()
-	rooms, err := u.rsAPI.GetPartialStateRoomIDs(ctx)
-	if err != nil || len(rooms) == 0 {
-		return
-	}
 	u.pendingLocalGeneration++
 	generation := u.pendingLocalGeneration
 	for _, roomID := range rooms {
@@ -656,6 +760,7 @@ func (u *DeviceListUpdater) NoteLocalDeviceChange(ctx context.Context, userID st
 		}
 		u.pendingLocalLists[roomID][userID] = generation
 	}
+	return nil
 }
 
 // replayLocalDeviceLists announces the device lists of the local users among the
@@ -707,7 +812,9 @@ func (u *DeviceListUpdater) replayLocalDeviceLists(ctx context.Context, roomID s
 	return nil
 }
 
-func (u *DeviceListUpdater) notifyWorkers(userID string) {
+// notifyWorkers wakes the worker for the user's server and waits until it has dealt
+// with the user, for at most 10 seconds or until ctx is done.
+func (u *DeviceListUpdater) notifyWorkers(ctx context.Context, userID string) {
 	_, remoteServer, err := gomatrixserverlib.SplitID('@', userID)
 	if err != nil {
 		return
@@ -731,19 +838,34 @@ func (u *DeviceListUpdater) notifyWorkers(userID string) {
 	})
 	// Since workerChans are buffered, we only increment here and let the worker
 	// decrement it once it is done processing.
-	deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)}).Inc()
+	backpressure := deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(index)})
+	backpressure.Inc()
 	enqueuedAt := time.Now()
+	// Wake the worker even if the caller has no time left to wait for it.
 	select {
 	case u.workerChans[index] <- remoteServer:
-	case <-u.process.Context().Done():
-		u.clearChannel(userID)
-		return
+	default:
+		select {
+		case u.workerChans[index] <- remoteServer:
+		case <-ctx.Done():
+			// The queue is full. Only ManualUpdate can give up here: its caller asks
+			// the server directly instead, and the list stays marked stale, so the
+			// next query tries again.
+			backpressure.Dec()
+			u.releaseChannel(userID, ch)
+			return
+		case <-u.process.Context().Done():
+			u.clearChannel(userID)
+			return
+		}
 	}
 	logger.WithField("enqueue_ms", time.Since(enqueuedAt).Milliseconds()).Trace("Queued device list worker")
 	waitStart := time.Now()
 	select {
 	case <-ch:
 		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Trace("Device list worker finished")
+	case <-ctx.Done():
+		logger.WithField("wait_ms", time.Since(waitStart).Milliseconds()).Debug("Stopped waiting for device list worker")
 	case <-u.process.Context().Done():
 		return
 	case <-time.After(10 * time.Second):
@@ -757,11 +879,36 @@ func (u *DeviceListUpdater) assignChannel(userID string) chan bool {
 	u.userIDToChanMu.Lock()
 	defer u.userIDToChanMu.Unlock()
 	if ch, ok := u.userIDToChan[userID]; ok {
+		if u.userIDToChanRefs == nil {
+			u.userIDToChanRefs = make(map[string]int)
+		}
+		u.userIDToChanRefs[userID]++
 		return ch
 	}
 	ch := make(chan bool)
 	u.userIDToChan[userID] = ch
+	if u.userIDToChanRefs == nil {
+		u.userIDToChanRefs = make(map[string]int)
+	}
+	u.userIDToChanRefs[userID] = 1
 	return ch
+}
+
+// releaseChannel drops a caller that gave up before its server was queued.
+// Other callers may share the registration, or a worker may already own it.
+func (u *DeviceListUpdater) releaseChannel(userID string, ch chan bool) {
+	u.userIDToChanMu.Lock()
+	defer u.userIDToChanMu.Unlock()
+	if current, ok := u.userIDToChan[userID]; !ok || current != ch {
+		return
+	}
+	if u.userIDToChanRefs[userID] > 1 {
+		u.userIDToChanRefs[userID]--
+		return
+	}
+	close(ch)
+	delete(u.userIDToChan, userID)
+	delete(u.userIDToChanRefs, userID)
 }
 
 func (u *DeviceListUpdater) clearChannel(userID string) {
@@ -770,6 +917,22 @@ func (u *DeviceListUpdater) clearChannel(userID string) {
 	if ch, ok := u.userIDToChan[userID]; ok {
 		close(ch)
 		delete(u.userIDToChan, userID)
+		delete(u.userIDToChanRefs, userID)
+	}
+}
+
+// releaseServerWaiters unblocks everyone waiting for a device list of the server,
+// because it will not be asked again until its retry is due. Their lists stay
+// marked stale and are fetched then.
+func (u *DeviceListUpdater) releaseServerWaiters(serverName spec.ServerName) {
+	u.userIDToChanMu.Lock()
+	defer u.userIDToChanMu.Unlock()
+	for userID, ch := range u.userIDToChan {
+		if _, domain, err := gomatrixserverlib.SplitID('@', userID); err == nil && domain == serverName {
+			close(ch)
+			delete(u.userIDToChan, userID)
+			delete(u.userIDToChanRefs, userID)
+		}
 	}
 }
 
@@ -844,6 +1007,7 @@ func (u *DeviceListUpdater) worker(ch chan spec.ServerName, workerID int) {
 
 		// Don't retry a server that we're already waiting for or is blacklisted by now.
 		if exists || isBlacklisted {
+			u.releaseServerWaiters(serverName)
 			deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(workerID)}).Dec()
 			continue
 		}
@@ -854,6 +1018,8 @@ func (u *DeviceListUpdater) worker(ch chan spec.ServerName, workerID int) {
 				retries[serverName] = time.Now().Add(waitTime)
 			}
 			retriesMu.Unlock()
+			// One failure ends the round, so other users may not have been tried.
+			u.releaseServerWaiters(serverName)
 		}
 		deviceListUpdaterBackpressure.With(prometheus.Labels{"worker_id": strconv.Itoa(workerID)}).Dec()
 	}
@@ -1048,14 +1214,14 @@ func (u *DeviceListUpdater) generation(userID string) uint64 {
 // and verify the fetch generation before calling this method.
 func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error {
 	ctx := u.process.Context() // Persistence outlives individual requests, but not ownership.
-	keys := make([]api.DeviceMessage, len(res.Devices))
-	for i, device := range res.Devices {
+	keys := make([]api.DeviceMessage, 0, len(res.Devices))
+	for _, device := range res.Devices {
 		keyJSON, err := json.Marshal(device.Keys)
 		if err != nil {
 			util.GetLogger(ctx).WithField("keys", device.Keys).Error("failed to marshal keys, skipping device")
 			continue
 		}
-		keys[i] = api.DeviceMessage{
+		keys = append(keys, api.DeviceMessage{
 			Type:     api.TypeDeviceKeyUpdate,
 			StreamID: res.StreamID,
 			DeviceKeys: &api.DeviceKeys{
@@ -1064,16 +1230,33 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 				UserID:      res.UserID,
 				KeyJSON:     keyJSON,
 			},
-		}
+		})
 	}
 
+	deviceCount := len(keys)
+	if deviceCount == 0 {
+		// The user has no devices left. Keep an empty row for each cached device,
+		// as for a single deleted device, so that the deletions are announced
+		// again if announcing them fails below. If nothing was cached, nothing
+		// changed: announcing it would only repeat the user's join to clients.
+		existing, loadErr := u.db.DeviceKeysForUser(ctx, res.UserID, nil, true)
+		if loadErr != nil {
+			return fmt.Errorf("failed to load previous device keys: %w", loadErr)
+		}
+		for _, device := range existing {
+			if device.DeviceID == "" {
+				continue
+			}
+			keys = append(keys, api.DeviceMessage{
+				Type:       api.TypeDeviceKeyUpdate,
+				StreamID:   res.StreamID,
+				DeviceKeys: &api.DeviceKeys{UserID: res.UserID, DeviceID: device.DeviceID},
+			})
+		}
+	}
 	err := u.db.StoreRemoteDeviceKeys(ctx, keys, []string{res.UserID})
 	if err != nil {
 		return fmt.Errorf("failed to store remote device keys: %w", err)
-	}
-	err = u.db.MarkDeviceListStale(ctx, res.UserID, false)
-	if err != nil {
-		return fmt.Errorf("failed to mark device list as fresh: %w", err)
 	}
 	// A full stale-list refresh is our recovery path after missing updates, so
 	// shared users should be prompted to re-check this user's device list even
@@ -1082,9 +1265,13 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
 	}
+	err = u.db.MarkDeviceListStale(ctx, res.UserID, false)
+	if err != nil {
+		return fmt.Errorf("failed to mark device list as fresh: %w", err)
+	}
 	util.GetLogger(ctx).WithFields(logrus.Fields{
 		"user_id":      res.UserID,
-		"device_count": len(keys),
+		"device_count": deviceCount,
 		"stream_id":    res.StreamID,
 	}).Trace("DeviceListUpdater announced fresh device list")
 	return nil

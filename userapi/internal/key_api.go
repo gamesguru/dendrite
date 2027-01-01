@@ -169,6 +169,7 @@ func (a *UserInternalAPI) claimRemoteKeys(
 }
 
 func (a *UserInternalAPI) PerformDeleteKeys(ctx context.Context, req *api.PerformDeleteKeysRequest, res *api.PerformDeleteKeysResponse) error {
+	defer a.lockLocalDeviceKeys(req.UserID)()
 	if err := a.KeyDatabase.DeleteDeviceKeys(ctx, req.UserID, req.KeyIDs); err != nil {
 		res.Error = &api.KeyError{
 			Err: fmt.Sprintf("Failed to delete device keys: %s", err),
@@ -216,6 +217,13 @@ func (a *UserInternalAPI) QueryDeviceMessages(ctx context.Context, req *api.Quer
 			continue
 		}
 		result = append(result, m)
+	}
+	// Both callers send these to other servers.
+	if result, err = a.KeyDatabase.WithDeviceSignatures(ctx, result); err != nil {
+		res.Error = &api.KeyError{
+			Err: fmt.Sprintf("failed to query DB for device signatures: %s", err),
+		}
+		return nil
 	}
 	res.Devices = result
 	res.StreamID = maxStreamID
@@ -320,7 +328,10 @@ func (a *UserInternalAPI) QueryKeys(ctx context.Context, req *api.QueryKeysReque
 				res.DeviceKeys[userID][dk.DeviceID] = dk.KeyJSON
 			}
 		} else {
-			domainToDeviceKeys[domain] = make(map[string][]string)
+			// keep the users of this domain which were added before
+			if _, ok := domainToDeviceKeys[domain]; !ok {
+				domainToDeviceKeys[domain] = make(map[string][]string)
+			}
 			domainToDeviceKeys[domain][userID] = append(domainToDeviceKeys[domain][userID], deviceIDs...)
 		}
 		// work out if our cross-signing request for this user was
@@ -613,6 +624,11 @@ func (a *UserInternalAPI) queryRemoteKeys(
 func (a *UserInternalAPI) queryKeysFromServer(
 	ctx, fedCtx context.Context, serverName string, devKeys map[string][]string,
 ) (fclient.RespQueryKeys, error) {
+	// Without time left the query cannot reach the server, so its failure would say
+	// nothing about the server either.
+	if err := fedCtx.Err(); err != nil {
+		return fclient.RespQueryKeys{}, fmt.Errorf("no time left to query keys from %s: %w", serverName, err)
+	}
 	wait, ok := a.keyQueryBackoff.acquire(serverName)
 	if !ok {
 		return fclient.RespQueryKeys{}, fmt.Errorf("remote key queries to %s are backing off for another %s", serverName, wait.Round(time.Second))
@@ -648,11 +664,15 @@ func (a *UserInternalAPI) queryRemoteKeysOnServer(
 	res *api.QueryKeysResponse, refreshedDeviceLists map[string]struct{},
 ) {
 	defer wg.Done()
-	fedCtx := ctx
+	fedCtx, refreshCtx := ctx, ctx
 	if timeout > 0 {
-		var cancel context.CancelFunc
+		var cancel, cancelRefresh context.CancelFunc
 		fedCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+		// Waiting for device lists may take at most half of the time, for all users
+		// together, so that the /keys/query fallback below can still be answered.
+		refreshCtx, cancelRefresh = context.WithTimeout(ctx, timeout/2) //nolint:mnd
+		defer cancelRefresh()
 	}
 	// for users who we do not have any knowledge about, try to start doing device list updates for them
 	// by hitting /users/devices - otherwise fallback to /keys/query which has nicer bulk properties but
@@ -687,16 +707,21 @@ func (a *UserInternalAPI) queryRemoteKeysOnServer(
 		if _, ok := crossSigningOnly[userID]; ok {
 			continue
 		}
-		err := a.Updater.ManualUpdate(context.Background(), spec.ServerName(serverName), userID) //nolint:contextcheck
+		err := a.Updater.ManualUpdate(refreshCtx, spec.ServerName(serverName), userID)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			logrus.WithFields(logrus.Fields{
+			entry := logrus.WithFields(logrus.Fields{
 				logrus.ErrorKey: err,
 				"user_id":       userID,
 				"server":        serverName,
-			}).Error("Failed to manually update device lists for user, falling back to /keys/query")
+			})
+			if errors.Is(err, context.DeadlineExceeded) {
+				entry.Debug("No time left to update device lists for user, falling back to /keys/query")
+			} else {
+				entry.Error("Failed to manually update device lists for user, falling back to /keys/query")
+			}
 			// try to do it via /keys/query
 			devKeys[userID] = []string{}
 			continue
@@ -811,7 +836,23 @@ func (a *UserInternalAPI) populateResponseWithDeviceKeysFromDatabase(
 	return nil
 }
 
+// lockLocalDeviceKeys locks the device keys of a local user until the returned
+// function is called. Hold it from reading keys to announcing them if they are stored
+// again in between: otherwise a device which is deleted meanwhile comes back, and other
+// servers can be told of the changes in the wrong order.
+func (a *UserInternalAPI) lockLocalDeviceKeys(userID string) (unlock func()) {
+	value, _ := a.localDeviceKeys.LoadOrStore(userID, &sync.Mutex{})
+	mu, ok := value.(*sync.Mutex)
+	if !ok {
+		panic(fmt.Sprintf("unexpected type %T", value))
+	}
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.PerformUploadKeysRequest, res *api.PerformUploadKeysResponse) {
+	defer a.lockLocalDeviceKeys(req.UserID)()
+
 	// get a list of devices from the user API that actually exist, as
 	// we won't store keys for devices that don't exist
 	uapidevices := &api.QueryDevicesResponse{}
@@ -911,7 +952,19 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 		}
 	}
 
-	// store the device keys and emit changes
+	// Prepare announcements before committing. Otherwise an identical retry
+	// after a lookup failure would see no change and skip the announcement.
+	var indices []int
+	var announcements []api.DeviceMessage
+	if !req.FromRegistration {
+		indices = changedDeviceKeyIndices(existingKeys, keysToStore, req.OnlyDisplayNameUpdates)
+		announcements, err = a.KeyDatabase.WithDeviceSignatures(ctx, deviceKeysAt(keysToStore, indices))
+		if err != nil {
+			res.Error = &api.KeyError{Err: fmt.Sprintf("failed to load device signatures: %s", err)}
+			return
+		}
+	}
+
 	err = a.KeyDatabase.StoreLocalDeviceKeys(ctx, keysToStore)
 	if err != nil {
 		res.Error = &api.KeyError{
@@ -922,16 +975,148 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 
 	// If the request does _not_ come right after registering an account
 	// inform downstream components. However, we're fine with just creating the
-	// database entries above in other cases.
+	// database entries above in other cases. The keys are already committed, so
+	// don't let a client disconnect suppress the announcement to other servers.
 	if !req.FromRegistration {
-		if a.Updater != nil {
-			a.Updater.NoteLocalDeviceChange(ctx, req.UserID)
+		if updater := a.Updater; updater != nil {
+			noteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitAnnouncementTimeout)
+			noteErr := updater.NoteLocalDeviceChange(noteCtx, req.UserID)
+			cancel()
+			if noteErr != nil {
+				util.GetLogger(ctx).WithError(noteErr).Warn("Failed to note local device change; retrying")
+				a.retryPostCommitAnnouncement(ctx, req.UserID, "note local device change", func(retryCtx context.Context) error {
+					if err := updater.NoteLocalDeviceChange(retryCtx, req.UserID); err != nil {
+						return err
+					}
+					// A room may have finished resync before the retry could
+					// record it. Publish again to its now-known servers.
+					return a.announceCurrentDeviceKeys(retryCtx, req.UserID)
+				})
+			}
 		}
-		err = emitDeviceKeyChanges(a.KeyChangeProducer, existingKeys, keysToStore, req.OnlyDisplayNameUpdates)
+		for i, index := range indices {
+			announcements[i].StreamID = keysToStore[index].StreamID
+		}
+		err = a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
+			a.retryPostCommitAnnouncement(ctx, req.UserID, "announce device key changes", func(retryCtx context.Context) error {
+				return a.announceCurrentDeviceKeys(retryCtx, req.UserID)
+			})
 		}
 	}
+}
+
+// Bounds and backoff for detached post-commit announcements, so a stalled
+// backend releases the upload's device-key lock and the device-list updater's
+// locks within a finite time.
+const (
+	postCommitAnnouncementTimeout = 10 * time.Second
+	postCommitRetryInitialDelay   = 100 * time.Millisecond
+	postCommitRetryMaxDelay       = 5 * time.Second
+	postCommitRetryBackoff        = 2
+	maxPostCommitRetriesNoProcess = 5
+)
+
+// retryPostCommitAnnouncement retries an announcement that failed after the
+// key change committed. The keys are already stored, so an identical client
+// retry is a no-op and cannot recreate the announcement; keep retrying with
+// bounded per-attempt contexts until it succeeds or the process stops.
+func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context, userID, name string, announce func(context.Context) error) {
+	key := userID + "\x00" + name
+	a.postCommitRetryMu.Lock()
+	if a.postCommitRetries == nil {
+		a.postCommitRetries = make(map[string]uint64)
+	}
+	generation, running := a.postCommitRetries[key]
+	a.postCommitRetries[key] = generation + 1
+	a.postCommitRetryMu.Unlock()
+	if running {
+		return
+	}
+	parent := context.WithoutCancel(callerCtx)
+	hasProcess := false
+	if a.Updater != nil && a.Updater.process != nil {
+		parent = a.Updater.process.Context() //nolint:contextcheck // must outlive the request
+		hasProcess = true
+	}
+	logger := util.GetLogger(parent)
+	go func() {
+		delay := postCommitRetryInitialDelay
+		for attempt := 0; ; attempt++ {
+			if !hasProcess && attempt >= maxPostCommitRetriesNoProcess {
+				a.postCommitRetryMu.Lock()
+				if a.postCommitRetries[key] != generation {
+					// A newer committed change arrived during this retry run.
+					// Give it its own attempts before giving up.
+					a.postCommitRetryMu.Unlock()
+					attempt = -1
+					delay = postCommitRetryInitialDelay
+					continue
+				}
+				delete(a.postCommitRetries, key)
+				a.postCommitRetryMu.Unlock()
+				logger.Errorf("Failed to %s after %d attempts", name, attempt)
+				return
+			}
+			if attempt > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-parent.Done():
+					timer.Stop()
+					a.postCommitRetryMu.Lock()
+					delete(a.postCommitRetries, key)
+					a.postCommitRetryMu.Unlock()
+					return
+				case <-timer.C:
+				}
+				delay = min(delay*postCommitRetryBackoff, postCommitRetryMaxDelay)
+			}
+			if parent.Err() != nil {
+				a.postCommitRetryMu.Lock()
+				delete(a.postCommitRetries, key)
+				a.postCommitRetryMu.Unlock()
+				return
+			}
+			a.postCommitRetryMu.Lock()
+			generation = a.postCommitRetries[key]
+			a.postCommitRetryMu.Unlock()
+			ctx, cancel := context.WithTimeout(parent, postCommitAnnouncementTimeout)
+			err := announce(ctx)
+			cancel()
+			if err == nil {
+				a.postCommitRetryMu.Lock()
+				if a.postCommitRetries[key] == generation {
+					delete(a.postCommitRetries, key)
+					a.postCommitRetryMu.Unlock()
+					return
+				}
+				a.postCommitRetryMu.Unlock()
+				continue
+			}
+			logger.WithError(err).Warnf("Failed to %s; retrying", name)
+		}
+	}()
+}
+
+// announceCurrentDeviceKeys announces the user's current device keys, so a
+// retry after a failed post-commit announcement does not publish stale keys
+// when a newer upload for the same user has already committed.
+func (a *UserInternalAPI) announceCurrentDeviceKeys(ctx context.Context, userID string) error {
+	unlock := a.lockLocalDeviceKeys(userID)
+	defer unlock()
+	keys, err := a.KeyDatabase.DeviceKeysForUser(ctx, userID, nil, true)
+	if err != nil {
+		return fmt.Errorf("querying device keys for announcement: %w", err)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	signed, err := a.KeyDatabase.WithDeviceSignatures(ctx, keys)
+	if err != nil {
+		return fmt.Errorf("loading device signatures for announcement: %w", err)
+	}
+	return a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, signed)
 }
 
 func (a *UserInternalAPI) uploadOneTimeAndFallbackKeys(ctx context.Context, req *api.PerformUploadKeysRequest, res *api.PerformUploadKeysResponse) {
@@ -992,13 +1177,24 @@ func (a *UserInternalAPI) uploadOneTimeAndFallbackKeys(ctx context.Context, req 
 }
 
 func emitDeviceKeyChanges(producer KeyChangeProducer, existing, new []api.DeviceMessage, onlyUpdateDisplayName bool) error {
-	// if we only want to update the display names, we can skip the checks below
-	if onlyUpdateDisplayName {
-		return producer.ProduceKeyChanges(new)
+	return producer.ProduceKeyChanges(deviceKeysAt(new, changedDeviceKeyIndices(existing, new, onlyUpdateDisplayName)))
+}
+
+func deviceKeysAt(keys []api.DeviceMessage, indices []int) []api.DeviceMessage {
+	result := make([]api.DeviceMessage, len(indices))
+	for i, index := range indices {
+		result[i] = keys[index]
 	}
-	// find keys in new that are not in existing
-	var keysAdded []api.DeviceMessage
-	for _, newKey := range new {
+	return result
+}
+
+func changedDeviceKeyIndices(existing, new []api.DeviceMessage, onlyUpdateDisplayName bool) []int {
+	var indices []int
+	for i, newKey := range new {
+		if onlyUpdateDisplayName {
+			indices = append(indices, i)
+			continue
+		}
 		exists := false
 		for _, existingKey := range existing {
 			// Do not treat the absence of keys as equal, or else we will not emit key changes
@@ -1009,8 +1205,8 @@ func emitDeviceKeyChanges(producer KeyChangeProducer, existing, new []api.Device
 			}
 		}
 		if !exists {
-			keysAdded = append(keysAdded, newKey)
+			indices = append(indices, i)
 		}
 	}
-	return producer.ProduceKeyChanges(keysAdded)
+	return indices
 }

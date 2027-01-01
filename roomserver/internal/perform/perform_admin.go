@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -26,13 +27,10 @@ import (
 
 	fedapi "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/eventutil"
-	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/input"
 	"codefloe.com/pat-s/zendrite/roomserver/internal/query"
 	"codefloe.com/pat-s/zendrite/roomserver/storage"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
-	"codefloe.com/pat-s/zendrite/roomserver/storage/tables"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
@@ -264,50 +262,55 @@ func (r *Admin) AutoPurgeRoom(ctx context.Context, roomID, reason string) {
 	}
 }
 
+// stateDownloadEventType is the type of the local-only event which carries the
+// downloaded state into the room.
+const stateDownloadEventType = "org.matrix.zendrite.state_download"
+
+// PerformAdminDownloadState fills in the state a room is missing with the state
+// serverName has at the room's latest events. Where the two servers disagree on
+// a state key, ours is kept.
+//
+// The local notification carries the state to other components. It is never
+// a predecessor of a federated event.
 func (r *Admin) PerformAdminDownloadState(
 	ctx context.Context,
 	roomID, userID string, serverName spec.ServerName,
 ) error {
+	fullUserID, err := spec.NewUserID(userID, true)
+	if err != nil {
+		return err
+	}
+	validRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return err
+	}
+
 	roomInfo, err := r.DB.RoomInfo(ctx, roomID)
 	if err != nil {
 		return err
 	}
-
 	if roomInfo == nil || roomInfo.IsStub() {
 		return eventutil.ErrRoomNoExists{}
 	}
 
-	fwdExtremities, _, _, err := r.DB.LatestEventIDs(ctx, roomInfo.RoomNID)
+	roomState, err := r.latestEventsAndState(ctx, roomID, roomInfo)
+	if err != nil {
+		return err
+	}
+	authEvents, remoteState, byEvent, err := r.fetchRemoteState(ctx, roomID, serverName, roomInfo, roomState.LatestEvents)
 	if err != nil {
 		return err
 	}
 
-	// Fetch den's own current, locally-resolved state up front. We need it
-	// for two things: (1) as the basis for building/authing the corrective
-	// event itself, and (2) merged into the state we install, so that state
-	// keys den already has right (most notably its own users' memberships)
-	// aren't clobbered/dropped just because serverName's snapshot predates
-	// them - see fetchStateToInstall for why that matters.
-	var localState api.QueryLatestEventsAndStateResponse
-	if err = r.Queryer.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{
-		RoomID: roomID,
-	}, &localState); err != nil {
-		return fmt.Errorf("r.Queryer.QueryLatestEventsAndState: %w", err)
-	}
-
-	authEvents, stateEvents, stateIDs, err := r.fetchStateToInstall(ctx, roomID, serverName, roomInfo, fwdExtremities, localState.StateEvents)
-	if err != nil {
-		return err
-	}
-
-	// Store the fetched auth/state events first so the repair snapshot can be
-	// built from local data only. We do not create a synthetic event here.
+	// Store the fetched events on their own first. InputRoomEvents reports only
+	// the last error of a request, so a failure to store one of them could
+	// otherwise go unnoticed and leave the installed state incomplete.
 	outlierReq := &api.InputRoomEventsRequest{Asynchronous: false}
 	outlierRes := &api.InputRoomEventsResponse{}
-	for _, authEvent := range append(authEvents, stateEvents...) {
+	for _, event := range slices.Concat(authEvents, remoteState) {
 		outlierReq.InputRoomEvents = append(outlierReq.InputRoomEvents, api.InputRoomEvent{
 			Kind:  api.KindOutlier,
-			Event: authEvent,
+			Event: event,
 		})
 	}
 	r.Inputer.InputRoomEvents(ctx, outlierReq, outlierRes)
@@ -315,350 +318,152 @@ func (r *Admin) PerformAdminDownloadState(
 		return fmt.Errorf("failed to store %d auth/state events needed to rebuild room state: %w", len(outlierReq.InputRoomEvents), outlierRes.Err())
 	}
 
-	if err := r.installRepairedState(ctx, roomID, roomInfo, localState.StateEvents, stateIDs); err != nil {
+	// Build the local notification against the latest state. The installer
+	// reads the current snapshot again under the room updater.
+	if roomState, err = r.latestEventsAndState(ctx, roomID, roomInfo); err != nil {
 		return err
 	}
-
-	return nil
-}
-
-func (r *Admin) installRepairedState(
-	ctx context.Context,
-	roomID string,
-	roomInfo *types.RoomInfo,
-	oldStateEvents []*types.HeaderedEvent,
-	newStateEventIDs []string,
-) (err error) {
-	oldStateEntryIDs := make([]string, 0, len(oldStateEvents))
-	for _, ev := range oldStateEvents {
-		oldStateEntryIDs = append(oldStateEntryIDs, ev.EventID())
-	}
-
-	oldStateEntries, err := r.DB.StateEntriesForEventIDs(ctx, oldStateEntryIDs, true)
-	if err != nil {
-		return fmt.Errorf("r.DB.StateEntriesForEventIDs(old): %w", err)
-	}
-	newStateEntries, err := r.DB.StateEntriesForEventIDs(ctx, newStateEventIDs, true)
-	if err != nil {
-		return fmt.Errorf("r.DB.StateEntriesForEventIDs(new): %w", err)
-	}
-
-	oldStateEntries = types.DeduplicateStateEntries(append([]types.StateEntry(nil), oldStateEntries...))
-	newStateEntries = types.DeduplicateStateEntries(append([]types.StateEntry(nil), newStateEntries...))
-
-	removed, added := diffStateEntries(oldStateEntries, newStateEntries)
-
-	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
-	if err != nil {
-		return fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
-	}
-	var succeeded bool
-	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
-
-	stateSnapshotNID, err := updater.AddState(ctx, roomInfo.RoomNID, newStateEntries)
-	if err != nil {
-		return fmt.Errorf("updater.AddState: %w", err)
-	}
-
-	latestEvents := updater.LatestEvents()
-	for _, latest := range latestEvents {
-		if err = updater.SetState(ctx, latest.EventNID, stateSnapshotNID); err != nil {
-			return fmt.Errorf("updater.SetState(%d): %w", latest.EventNID, err)
-		}
-	}
-
-	if err = updater.SetCurrentStateSnapshotNID(stateSnapshotNID); err != nil {
-		return fmt.Errorf("updater.SetCurrentStateSnapshotNID: %w", err)
-	}
-
-	if err = r.repairMemberships(ctx, roomID, roomInfo, updater, removed, added); err != nil {
-		return err
-	}
-
-	succeeded = true
-	return nil
-}
-
-func (r *Admin) repairMemberships(
-	ctx context.Context,
-	roomID string,
-	roomInfo *types.RoomInfo,
-	updater *shared.RoomUpdater,
-	removed, added []types.StateEntry,
-) error {
-	changes := pairUpStateEntries(removed, added)
-	if len(changes) == 0 {
-		return nil
-	}
-
-	var eventNIDs []types.EventNID
-	stateKeyNIDs := make(map[types.EventStateKeyNID]struct{})
-	for _, change := range changes {
-		if change.EventTypeNID != types.MRoomMemberNID {
-			continue
-		}
-		if change.removedEventNID != 0 {
-			eventNIDs = append(eventNIDs, change.removedEventNID)
-		}
-		if change.addedEventNID != 0 {
-			eventNIDs = append(eventNIDs, change.addedEventNID)
-		}
-		stateKeyNIDs[change.EventStateKeyNID] = struct{}{}
-	}
-
-	membershipEvents, err := r.DB.Events(ctx, roomInfo.RoomVersion, eventNIDs)
-	if err != nil {
-		return fmt.Errorf("r.DB.Events: %w", err)
-	}
-
-	membershipEventMap := make(map[types.EventNID]types.Event, len(membershipEvents))
-	for _, event := range membershipEvents {
-		membershipEventMap[event.EventNID] = event
-	}
-
-	stateKeyList := make([]types.EventStateKeyNID, 0, len(stateKeyNIDs))
-	for nid := range stateKeyNIDs {
-		stateKeyList = append(stateKeyList, nid)
-	}
-	stateKeyMap, err := r.DB.EventStateKeys(ctx, stateKeyList)
-	if err != nil {
-		return fmt.Errorf("r.DB.EventStateKeys: %w", err)
-	}
-
-	validRoomID, err := spec.NewRoomID(roomID)
+	// The administrator need not be in the room, and then has no sender ID.
+	sender := userID
+	senderID, err := r.Queryer.QuerySenderIDForUser(ctx, *validRoomID, *fullUserID)
 	if err != nil {
 		return err
 	}
-
-	for _, change := range changes {
-		if change.EventTypeNID != types.MRoomMemberNID {
-			continue
-		}
-
-		stateKey, ok := stateKeyMap[change.EventStateKeyNID]
-		if !ok {
-			continue
-		}
-
-		targetLocal := false
-		if userID, queryErr := r.Queryer.QueryUserIDForSender(ctx, *validRoomID, spec.SenderID(stateKey)); queryErr == nil && userID != nil {
-			targetLocal = userID.Domain() == r.Cfg.Matrix.ServerName
-		}
-
-		targetUpdater, err := updater.MembershipUpdater(change.EventStateKeyNID, targetLocal)
-		if err != nil {
-			return fmt.Errorf("updater.MembershipUpdater: %w", err)
-		}
-
-		switch {
-		case change.addedEventNID != 0:
-			event, ok := membershipEventMap[change.addedEventNID]
-			if !ok {
-				return fmt.Errorf("missing membership event for event NID %d", change.addedEventNID)
-			}
-			newMembership, membershipErr := membershipStateForEvent(event)
-			if membershipErr != nil {
-				return membershipErr
-			}
-			if _, _, err = targetUpdater.Update(newMembership, &event, false); err != nil {
-				return fmt.Errorf("targetUpdater.Update: %w", err)
-			}
-		case change.removedEventNID != 0:
-			if err = targetUpdater.Delete(); err != nil {
-				return fmt.Errorf("targetUpdater.Delete: %w", err)
-			}
-		}
+	if senderID != nil {
+		sender = string(*senderID)
+	} else if roomInfo.RoomVersion == gomatrixserverlib.RoomVersionPseudoIDs {
+		return fmt.Errorf("administrator %s has no sender ID in pseudo-ID room %s", *fullUserID, *validRoomID)
+	}
+	proto := &gomatrixserverlib.ProtoEvent{
+		Type:     stateDownloadEventType,
+		SenderID: sender,
+		RoomID:   roomID,
+		Content:  spec.RawJSON("{}"),
+	}
+	eventsNeeded, err := gomatrixserverlib.StateNeededForProtoEvent(proto)
+	if err != nil {
+		return fmt.Errorf("gomatrixserverlib.StateNeededForProtoEvent: %w", err)
+	}
+	identity, err := r.RSAPI.SigningIdentityFor(ctx, *validRoomID, *fullUserID)
+	if err != nil {
+		return err
+	}
+	event, err := eventutil.BuildEvent(ctx, proto, &identity, time.Now(), &eventsNeeded, roomState)
+	if err != nil {
+		return fmt.Errorf("eventutil.BuildEvent: %w", err)
 	}
 
-	return nil
+	// Keep the installation on the durable room queue until both the
+	// output and the corresponding state transaction have succeeded.
+	repair := api.InputRoomEvent{Kind: api.KindDownloadedState, Event: event}
+	repair.SetDownloadedState(byEvent)
+	var result api.InputRoomEventsResponse
+	r.Inputer.InputRoomEvents(ctx, &api.InputRoomEventsRequest{
+		InputRoomEvents: []api.InputRoomEvent{repair},
+	}, &result)
+	return result.Err()
 }
 
-func pairUpStateEntries(removed, added []types.StateEntry) []stateChange {
-	tuples := make(map[types.StateKeyTuple]stateChange)
-	changes := []stateChange{}
+// latestEventsAndState returns the room's current state, and the latest events as
+// other servers know them.
+func (r *Admin) latestEventsAndState(ctx context.Context, roomID string, roomInfo *types.RoomInfo) (*api.QueryLatestEventsAndStateResponse, error) {
+	var res api.QueryLatestEventsAndStateResponse
+	err := r.Queryer.QueryLatestEventsAndState(ctx, &api.QueryLatestEventsAndStateRequest{RoomID: roomID}, &res)
+	if err != nil {
+		return nil, fmt.Errorf("r.Queryer.QueryLatestEventsAndState: %w", err)
+	}
+	if res.LatestEvents, err = r.resolveLocalExtremities(ctx, roomInfo, res.LatestEvents); err != nil {
+		return nil, fmt.Errorf("r.resolveLocalExtremities: %w", err)
+	}
+	return &res, nil
+}
 
-	for _, add := range added {
-		if change, ok := tuples[add.StateKeyTuple]; ok {
-			change.addedEventNID = add.EventNID
-			tuples[add.StateKeyTuple] = change
+// resolveLocalExtremities replaces the latest events that other servers don't
+// know, or don't accept, with their prev events. These are the events of earlier
+// state downloads and rejected events.
+func (r *Admin) resolveLocalExtremities(ctx context.Context, roomInfo *types.RoomInfo, extremities []string) ([]string, error) {
+	events, err := r.DB.EventsFromIDs(ctx, roomInfo, extremities)
+	if err != nil {
+		return nil, fmt.Errorf("r.DB.EventsFromIDs: %w", err)
+	}
+	resolved := make([]string, 0, len(events))
+	for _, event := range events {
+		local := event.Type() == stateDownloadEventType
+		if !local {
+			if local, err = r.DB.IsEventRejected(ctx, roomInfo.RoomNID, event.EventID()); err != nil {
+				return nil, fmt.Errorf("r.DB.IsEventRejected: %w", err)
+			}
+		}
+		if local {
+			resolved = append(resolved, event.PrevEventIDs()...)
 		} else {
-			tuples[add.StateKeyTuple] = stateChange{StateKeyTuple: add.StateKeyTuple, addedEventNID: add.EventNID}
+			resolved = append(resolved, event.EventID())
 		}
 	}
-
-	for _, remove := range removed {
-		if change, ok := tuples[remove.StateKeyTuple]; ok {
-			change.removedEventNID = remove.EventNID
-			tuples[remove.StateKeyTuple] = change
-		} else {
-			tuples[remove.StateKeyTuple] = stateChange{StateKeyTuple: remove.StateKeyTuple, removedEventNID: remove.EventNID}
-		}
+	if len(resolved) == 0 {
+		return nil, fmt.Errorf("no usable latest events found in room %d", roomInfo.RoomNID)
 	}
-
-	for _, change := range tuples {
-		changes = append(changes, change)
-	}
-
-	return changes
+	slices.Sort(resolved)
+	return slices.Compact(resolved), nil
 }
 
-func diffStateEntries(oldEntries, newEntries []types.StateEntry) (removed, added []types.StateEntry) {
-	oldMap := make(map[types.StateKeyTuple]types.StateEntry, len(oldEntries))
-	for _, entry := range oldEntries {
-		oldMap[entry.StateKeyTuple] = entry
-	}
-	newMap := make(map[types.StateKeyTuple]types.StateEntry, len(newEntries))
-	for _, entry := range newEntries {
-		newMap[entry.StateKeyTuple] = entry
-	}
-
-	for key, oldEntry := range oldMap {
-		newEntry, ok := newMap[key]
-		if !ok {
-			removed = append(removed, oldEntry)
-			continue
-		}
-		if oldEntry.EventNID != newEntry.EventNID {
-			removed = append(removed, oldEntry)
-			added = append(added, newEntry)
-		}
-	}
-	for key, newEntry := range newMap {
-		if _, ok := oldMap[key]; !ok {
-			added = append(added, newEntry)
-		}
-	}
-	return
-}
-
-type stateChange struct {
-	types.StateKeyTuple
-	removedEventNID types.EventNID
-	addedEventNID   types.EventNID
-}
-
-func membershipStateForEvent(event types.Event) (tables.MembershipState, error) {
-	membership, err := event.Membership()
-	if err != nil {
-		return 0, err
-	}
-	switch membership {
-	case spec.Join:
-		return tables.MembershipStateJoin, nil
-	case spec.Invite:
-		return tables.MembershipStateInvite, nil
-	case spec.Leave, spec.Ban:
-		return tables.MembershipStateLeaveOrBan, nil
-	case spec.Knock:
-		return tables.MembershipStateKnock, nil
-	default:
-		return 0, fmt.Errorf("unsupported membership state %q", membership)
-	}
-}
-
-// fetchStateToInstall fetches the room's state from serverName at each of
-// the given forward extremities, verifies signatures, and merges it with
-// den's own local state (localStateEvents), preferring *local* wherever
-// local has an entry for a given (type, state_key) tuple and only falling
-// back to the remote-fetched value for tuples local doesn't have at all.
-//
-// That priority matters because GET /state returns the room's state as of
-// *before* the queried event. If a forward extremity is itself a recent
-// membership change - e.g. the admin operation's own requester having only
-// just joined - the remote server's response reflects the state *before*
-// that join, i.e. it can still show the requester as merely invited, not
-// joined. Preferring remote there would silently regress the requester's
-// own membership and make the corrective event fail its own auth check
-// before it can apply anything.
-//
-// An earlier version of this fix only filled gaps missing from remote, so
-// the failure ("eventauth: sender not in room") survived it.
-// Remote wasn't missing that tuple; it had a stale (pre-join) value for it.
-// Local is always at least as fresh as remote for anything den has already
-// legitimately processed, so local should win on conflicts; remote
-// is only needed to fill in tuples (like other users' memberships den never
-// received) that local doesn't have at all.
-func (r *Admin) fetchStateToInstall(
+// fetchRemoteState fetches the room's state from serverName at each of the given
+// latest events. It returns the auth events and the state events whose signatures
+// are valid.
+func (r *Admin) fetchRemoteState(
 	ctx context.Context,
 	roomID string,
 	serverName spec.ServerName,
 	roomInfo *types.RoomInfo,
-	fwdExtremities []string,
-	localStateEvents []*types.HeaderedEvent,
-) (authEvents, stateEvents []*types.HeaderedEvent, stateIDs []string, err error) {
-	// Keyed by "type\x00state_key". stateEventMap is seeded from local state
-	// first so local always wins ties; remote-fetched events below only fill
-	// in tuples this map doesn't already have a state_key entry for.
-	stateTupleOf := make(map[string]string) // "type\x00state_key" -> event ID, for events currently in stateEventMap
-	authEventMap := map[string]gomatrixserverlib.PDU{}
-	stateEventMap := map[string]gomatrixserverlib.PDU{}
-
-	for _, ev := range localStateEvents {
-		stateEventMap[ev.EventID()] = ev.PDU
-		if sk := ev.StateKey(); sk != nil {
-			stateTupleOf[ev.Type()+"\x00"+*sk] = ev.EventID()
-		}
-	}
-
-	for _, fwdExtremity := range fwdExtremities {
-		var state gomatrixserverlib.StateResponse
-		state, err = r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, fwdExtremity, roomInfo.RoomVersion)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", fwdExtremity, err)
-		}
-		for _, authEvent := range state.GetAuthEvents().UntrustedEvents(roomInfo.RoomVersion) {
-			if err = gomatrixserverlib.VerifyEventSignatures(ctx, authEvent, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	latestEvents []string,
+) (authEvents, stateEvents []*types.HeaderedEvent, byEvent []api.DownloadedState, err error) {
+	verify := func(events []gomatrixserverlib.PDU, seen map[string]struct{}) (valid []*types.HeaderedEvent) {
+		for _, event := range events {
+			if event.RoomID().String() != roomID {
+				continue
+			}
+			if _, ok := seen[event.EventID()]; ok {
+				continue
+			}
+			if verifyErr := gomatrixserverlib.VerifyEventSignatures(ctx, event, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
 				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
-			}); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
+			}); verifyErr != nil {
+				logrus.WithError(verifyErr).WithFields(logrus.Fields{
 					"room_id":  roomID,
-					"event_id": authEvent.EventID(),
-					"type":     authEvent.Type(),
-				}).Warn("downloadState: skipping auth event that failed signature verification")
+					"event_id": event.EventID(),
+					"type":     event.Type(),
+				}).Warn("downloadState: skipping event that failed signature verification")
 				continue
 			}
-			authEventMap[authEvent.EventID()] = authEvent
+			seen[event.EventID()] = struct{}{}
+			valid = append(valid, &types.HeaderedEvent{PDU: event})
 		}
-		for _, stateEvent := range state.GetStateEvents().UntrustedEvents(roomInfo.RoomVersion) {
-			if err = gomatrixserverlib.VerifyEventSignatures(ctx, stateEvent, r.Inputer.KeyRing, func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
-				return r.Queryer.QueryUserIDForSender(ctx, roomID, senderID)
-			}); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"room_id":  roomID,
-					"event_id": stateEvent.EventID(),
-					"type":     stateEvent.Type(),
-				}).Warn("downloadState: skipping state event that failed signature verification")
-				continue
-			}
-			sk := stateEvent.StateKey()
-			if sk == nil {
-				stateEventMap[stateEvent.EventID()] = stateEvent
-				continue
-			}
-			tuple := stateEvent.Type() + "\x00" + *sk
-			if _, haveLocal := stateTupleOf[tuple]; haveLocal {
-				// Local already covers this slot - it wins, per the
-				// function comment. Don't add the remote version at all.
-				continue
-			}
-			stateEventMap[stateEvent.EventID()] = stateEvent
-			stateTupleOf[tuple] = stateEvent.EventID()
+		return valid
+	}
+
+	seenAuth, seenState := make(map[string]struct{}), make(map[string]struct{})
+	byEvent = make([]api.DownloadedState, 0, len(latestEvents))
+	for _, latest := range latestEvents {
+		remote, lookupErr := r.Inputer.FSAPI.LookupState(ctx, r.Inputer.ServerName, serverName, roomID, latest, roomInfo.RoomVersion)
+		if lookupErr != nil {
+			return nil, nil, nil, fmt.Errorf("r.Inputer.FSAPI.LookupState (%q): %w", latest, lookupErr)
 		}
+		authEvents = append(authEvents, verify(remote.GetAuthEvents().UntrustedEvents(roomInfo.RoomVersion), seenAuth)...)
+		state := slices.DeleteFunc(remote.GetStateEvents().UntrustedEvents(roomInfo.RoomVersion), func(event gomatrixserverlib.PDU) bool {
+			return event.StateKey() == nil
+		})
+		// Keep each verified response tied to the event it describes.
+		response := api.DownloadedState{Anchor: latest}
+		for _, event := range verify(state, make(map[string]struct{})) {
+			response.EventIDs = append(response.EventIDs, event.EventID())
+			if _, known := seenState[event.EventID()]; !known {
+				seenState[event.EventID()] = struct{}{}
+				stateEvents = append(stateEvents, event)
+			}
+		}
+		byEvent = append(byEvent, response)
 	}
-
-	authEvents = make([]*types.HeaderedEvent, 0, len(authEventMap))
-	stateEvents = make([]*types.HeaderedEvent, 0, len(stateEventMap))
-	stateIDs = make([]string, 0, len(stateEventMap))
-
-	for _, authEvent := range authEventMap {
-		authEvents = append(authEvents, &types.HeaderedEvent{PDU: authEvent})
-	}
-	for _, stateEvent := range stateEventMap {
-		stateEvents = append(stateEvents, &types.HeaderedEvent{PDU: stateEvent})
-		stateIDs = append(stateIDs, stateEvent.EventID())
-	}
-
-	return authEvents, stateEvents, stateIDs, nil
+	return authEvents, stateEvents, byEvent, nil
 }
 
 // PerformAdminBridgeState submits an ordinary new event from userID whose
@@ -762,7 +567,7 @@ func (r *Admin) PerformAdminBridgeState(
 	}
 
 	// Custom, non-message type (matching PerformAdminDownloadState's
-	// org.matrix.dendrite.state_download below) - ordinary clients don't
+	// state_download event above) - ordinary clients don't
 	// recognize it and won't render it in the timeline. Nothing about the
 	// bridging mechanism requires a message specifically; only that this be
 	// an ordinary, non-state KindNew event (see the function doc comment).

@@ -547,6 +547,18 @@ func QueryLatestEventsAndState(
 	if err != nil {
 		return err
 	}
+	if request.AfterPendingUpdate && roomInfo != nil {
+		updater, updaterErr := db.GetRoomUpdater(ctx, roomInfo)
+		if updaterErr != nil {
+			return fmt.Errorf("db.GetRoomUpdater: %w", updaterErr)
+		}
+		if err = updater.Rollback(); err != nil {
+			return fmt.Errorf("updater.Rollback: %w", err)
+		}
+		if roomInfo, err = db.RoomInfo(ctx, request.RoomID); err != nil {
+			return err
+		}
+	}
 	if roomInfo == nil || roomInfo.IsStub() {
 		response.RoomExists = false
 		return nil

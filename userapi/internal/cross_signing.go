@@ -282,6 +282,16 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 		for keyID, keyOrDevice := range forUserID {
 			switch key := keyOrDevice.CrossSigningBody.(type) {
 			case *fclient.CrossSigningKey:
+				if key.UserID != userID {
+					res.Error = &api.KeyError{
+						Err: fmt.Sprintf(
+							"cross-signing key user %q does not match target user %q",
+							key.UserID, userID,
+						),
+						IsInvalidParam: true,
+					}
+					return
+				}
 				if key.UserID == req.UserID {
 					if _, ok := selfSignatures[userID]; !ok {
 						selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
@@ -295,17 +305,23 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 				}
 
 			case *fclient.DeviceKeys:
-				if key.UserID == req.UserID {
-					if _, ok := selfSignatures[userID]; !ok {
-						selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
+				// Device signatures are self-signatures: only the user who owns
+				// the device may upload them. Otherwise a local user could
+				// overwrite another user's device signature with garbage.
+				if userID != req.UserID || key.UserID != req.UserID || string(keyID) != key.DeviceID {
+					res.Error = &api.KeyError{
+						Err: fmt.Sprintf(
+							"user %q cannot upload a signature for device %q of user %q under key %q",
+							req.UserID, key.DeviceID, userID, keyID,
+						),
+						IsInvalidParam: true,
 					}
-					selfSignatures[userID][keyID] = keyOrDevice
-				} else {
-					if _, ok := otherSignatures[userID]; !ok {
-						otherSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
-					}
-					otherSignatures[userID][keyID] = keyOrDevice
+					return
 				}
+				if _, ok := selfSignatures[userID]; !ok {
+					selfSignatures[userID] = map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice{}
+				}
+				selfSignatures[userID][keyID] = keyOrDevice
 
 			default:
 				continue
@@ -327,6 +343,13 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 		return
 	}
 
+	if err := a.announceSignedDevices(ctx, req.UserID, selfSignatures[req.UserID]); err != nil {
+		res.Error = &api.KeyError{
+			Err: fmt.Sprintf("a.announceSignedDevices: %s", err),
+		}
+		return
+	}
+
 	// Finally, generate a notification that we updated the signatures.
 	for userID := range req.Signatures {
 		masterKey := queryRes.MasterKeys[userID]
@@ -343,6 +366,45 @@ func (a *UserInternalAPI) PerformUploadDeviceSignatures(ctx context.Context, req
 			return
 		}
 	}
+}
+
+// announceSignedDevices announces those of the user's own devices that are among the
+// newly signed keys. Signing a device does not change the user's cross-signing keys, so
+// other servers ignore the signing key update and only learn of it from a device update.
+func (a *UserInternalAPI) announceSignedDevices(
+	ctx context.Context, userID string,
+	signatures map[gomatrixserverlib.KeyID]fclient.CrossSigningForKeyOrDevice,
+) error {
+	var deviceIDs []string
+	for keyID, signature := range signatures {
+		if _, ok := signature.CrossSigningBody.(*fclient.DeviceKeys); ok {
+			deviceIDs = append(deviceIDs, string(keyID))
+		}
+	}
+	if len(deviceIDs) == 0 {
+		return nil // asking for no device IDs would return all devices
+	}
+	defer a.lockLocalDeviceKeys(userID)()
+	// Give the existing keys new stream IDs, which is how other servers tell whether
+	// they have missed an update. The keys are read and updated atomically so that a
+	// device deleted or changed concurrently is not overwritten by an older snapshot.
+	keys, err := a.KeyDatabase.RefreshLocalDeviceKeys(ctx, userID, deviceIDs)
+	if err != nil {
+		return fmt.Errorf("a.KeyDatabase.RefreshLocalDeviceKeys: %w", err)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if a.Updater != nil {
+		if err := a.Updater.NoteLocalDeviceChange(ctx, userID); err != nil {
+			logrus.WithContext(ctx).WithError(err).WithField("user_id", userID).
+				Warn("Failed to note local device list change in partial-state rooms")
+		}
+	}
+	if err = a.KeyChangeProducer.ProduceKeyChanges(keys); err != nil { //nolint:contextcheck
+		return fmt.Errorf("a.KeyChangeProducer.ProduceKeyChanges: %w", err)
+	}
+	return nil
 }
 
 func (a *UserInternalAPI) processSelfSignatures(

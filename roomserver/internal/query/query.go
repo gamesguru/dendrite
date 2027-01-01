@@ -7,12 +7,15 @@
 package query
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -98,33 +101,14 @@ func (r *Queryer) QueryStateAfterEvents(
 	if err != nil {
 		return err
 	}
-	if info == nil || info.IsStub() {
+	if info == nil || (info.IsStub() && !request.AllowStubRoom) {
 		return nil
 	}
 
 	roomState := state.NewStateResolution(r.DB, info, r)
 	response.RoomExists = true
 	response.RoomVersion = info.RoomVersion
-	// A partial-state room (MSC3706) can answer from an incomplete state set,
-	// and the durable marker records rooms that left partial state without
-	// repairing every stored snapshot. Treat an unreadable flag as incomplete
-	// so callers do not persist state derived from a snapshot that is not
-	// provably complete.
-	partial, partialErr := r.DB.IsRoomPartialState(ctx, info.RoomNID)
-	if partialErr != nil {
-		util.GetLogger(ctx).WithError(partialErr).Error("IsRoomPartialState failed; treating state as incomplete")
-	}
-	if partialErr != nil || partial {
-		response.StateIncomplete = true
-	} else {
-		incomplete, incompleteErr := r.DB.StateSnapshotsIncomplete(ctx, info.RoomNID)
-		if incompleteErr != nil {
-			util.GetLogger(ctx).WithError(incompleteErr).Error("StateSnapshotsIncomplete failed; treating state as incomplete")
-		}
-		if incompleteErr != nil || incomplete {
-			response.StateIncomplete = true
-		}
-	}
+	response.StateIncomplete = r.stateIncomplete(ctx, info)
 
 	prevStates, err := r.DB.StateAtEventIDs(ctx, request.PrevEventIDs)
 	if err != nil {
@@ -892,7 +876,11 @@ func (r *Queryer) QueryStateAndAuthChain(
 	}
 
 	var stateEvents []gomatrixserverlib.PDU
-	stateEvents, rejected, stateMissing, err := r.loadStateAtEventIDs(ctx, info, request.PrevEventIDs)
+	eventIDs, before := request.PrevEventIDs, request.BeforeEventID != ""
+	if before {
+		eventIDs = []string{request.BeforeEventID}
+	}
+	stateEvents, rejected, stateMissing, err := r.loadStateAtEventIDs(ctx, info, eventIDs, before)
 	if err != nil {
 		return err
 	}
@@ -944,7 +932,9 @@ func (r *Queryer) QueryStateAndAuthChain(
 }
 
 // first bool: is rejected, second bool: state missing.
-func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]gomatrixserverlib.PDU, bool, bool, error) {
+// Loads the combined state after the given events or, if
+// before is set, the state before the only one.
+func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string, before bool) ([]gomatrixserverlib.PDU, bool, bool, error) {
 	roomState := state.NewStateResolution(r.DB, roomInfo, r)
 	prevStates, err := r.DB.StateAtEventIDs(ctx, eventIDs)
 	if err != nil {
@@ -964,10 +954,16 @@ func (r *Queryer) loadStateAtEventIDs(ctx context.Context, roomInfo *types.RoomI
 		}
 	}
 
-	// Look up the currrent state for the requested tuples.
-	stateEntries, err := roomState.LoadCombinedStateAfterEvents(
-		ctx, prevStates,
-	)
+	var stateEntries []types.StateEntry
+	switch {
+	case !before:
+		stateEntries, err = roomState.LoadCombinedStateAfterEvents(ctx, prevStates)
+	case prevStates[0].BeforeStateSnapshotNID == 0:
+		// Only a create event has no snapshot here: the state before it is empty.
+		return nil, rejected, false, nil
+	default:
+		stateEntries, err = roomState.LoadStateAtSnapshot(ctx, prevStates[0].BeforeStateSnapshotNID)
+	}
 	if err != nil {
 		return nil, rejected, false, err
 	}
@@ -1136,6 +1132,263 @@ func (r *Queryer) QueryRoomsForUser(ctx context.Context, userID spec.UserID, des
 		roomIDs[i] = *roomID
 	}
 	return roomIDs, nil
+}
+
+// QueryMediaReferences returns the rooms UserID is joined to which contain an
+// event referencing MediaURI exactly and which the user can see under the
+// event's history visibility rules. This is the room-scoped authorisation for
+// room-aware remote media fallback.
+//
+// The lookup scans the newest locally persisted events of each room, newest
+// first, within a fixed total budget. A production implementation should
+// index media references at ingest time instead.
+func (r *Queryer) QueryMediaReferences(
+	ctx context.Context,
+	req *api.QueryMediaReferencesRequest,
+	res *api.QueryMediaReferencesResponse,
+) error {
+	const (
+		maxEventsScanned = 50_000
+		eventsChunkSize  = 500 // stays well under SQLite's bound-variable limit
+	)
+
+	if req.MediaURI == "" || req.UserID == "" {
+		return nil
+	}
+	mediaMatcher := newMediaURIReferenceMatcher(req.MediaURI)
+	userID, err := spec.NewUserID(req.UserID, true)
+	if err != nil {
+		return nil
+	}
+	roomIDs, err := r.DB.GetRoomsByMembership(ctx, *userID, "join")
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(roomIDs))
+	scanned := 0
+	for _, roomID := range roomIDs {
+		if ctx.Err() != nil || scanned >= maxEventsScanned {
+			break
+		}
+		roomInfo, err := r.DB.RoomInfo(ctx, roomID)
+		if err != nil {
+			util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to load room")
+			continue
+		}
+		if roomInfo == nil {
+			continue
+		}
+		eventIDs, err := r.DB.LatestEventIDsInRoom(ctx, roomInfo.RoomNID, maxEventsScanned-scanned)
+		if err != nil {
+			util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to list room events")
+			continue
+		}
+		scanned += len(eventIDs)
+	chunks:
+		for start := 0; start < len(eventIDs); start += eventsChunkSize {
+			end := min(start+eventsChunkSize, len(eventIDs))
+			eventJSONs, err := r.DB.EventJSONsFromIDs(ctx, eventIDs[start:end])
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to load room events")
+				break
+			}
+			var matchingEventIDs []string
+			for _, eventID := range eventIDs[start:end] {
+				if mediaMatcher.references(eventJSONs[eventID]) {
+					matchingEventIDs = append(matchingEventIDs, eventID)
+				}
+			}
+			if len(matchingEventIDs) == 0 {
+				continue
+			}
+			visible, err := r.mediaReferencesVisibleToUser(ctx, roomInfo, roomID, *userID, matchingEventIDs, eventJSONs)
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to check event visibility")
+				continue
+			}
+			if visible {
+				if _, ok := seen[roomID]; !ok {
+					seen[roomID] = struct{}{}
+					res.RoomIDs = append(res.RoomIDs, roomID)
+				}
+				break chunks
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Queryer) stateIncomplete(ctx context.Context, info *types.RoomInfo) bool {
+	// A partial-state room (MSC3706) can answer from an incomplete state set,
+	// and the durable marker records rooms that left partial state without
+	// repairing every stored snapshot. Treat an unreadable flag as incomplete
+	// so callers do not persist state derived from a snapshot that is not
+	// provably complete.
+	partial, partialErr := r.DB.IsRoomPartialState(ctx, info.RoomNID)
+	if partialErr != nil {
+		util.GetLogger(ctx).WithError(partialErr).Error("IsRoomPartialState failed; treating state as incomplete")
+	}
+	if partialErr != nil || partial {
+		return true
+	}
+	incomplete, incompleteErr := r.DB.StateSnapshotsIncomplete(ctx, info.RoomNID)
+	if incompleteErr != nil {
+		util.GetLogger(ctx).WithError(incompleteErr).Error("StateSnapshotsIncomplete failed; treating state as incomplete")
+	}
+	if incompleteErr != nil || incomplete {
+		return true
+	}
+	return false
+}
+
+// mediaReferencesVisibleToUser applies the history visibility rules to exact
+// media-reference events. QueryMediaReferences has already established that
+// the user is currently joined to the room.
+func (r *Queryer) mediaReferencesVisibleToUser(
+	ctx context.Context, roomInfo *types.RoomInfo, roomID string, userID spec.UserID, eventIDs []string,
+	eventJSONs map[string][]byte,
+) (bool, error) {
+	parsedRoomID, err := spec.NewRoomID(roomID)
+	if err != nil {
+		return false, err
+	}
+	senderID, err := r.QuerySenderIDForUser(ctx, *parsedRoomID, userID)
+	if err != nil {
+		return false, err
+	}
+	if senderID == nil {
+		return false, nil
+	}
+	memberships, err := r.QueryMembershipAtEvent(ctx, *parsedRoomID, eventIDs, *senderID)
+	if err != nil {
+		return false, err
+	}
+	// Events sharing a state snapshot share the same history visibility, so
+	// read the state once per distinct snapshot rather than once per event.
+	snapshots, err := r.DB.BulkSelectSnapshotsFromEventIDs(ctx, eventIDs)
+	if err != nil {
+		return false, err
+	}
+	snapshotOf := make(map[string]types.StateSnapshotNID, len(eventIDs))
+	for nid, ids := range snapshots {
+		for _, id := range ids {
+			snapshotOf[id] = nid
+		}
+	}
+	incomplete := r.stateIncomplete(ctx, roomInfo)
+	visibilityBySnapshot := make(map[types.StateSnapshotNID]gomatrixserverlib.HistoryVisibility, len(snapshots))
+	for _, eventID := range eventIDs {
+		nid, haveSnapshot := snapshotOf[eventID]
+		visibility, cached := visibilityBySnapshot[nid]
+		if !haveSnapshot || nid == 0 || !cached {
+			// Only complete before-state can establish that the room used
+			// the default shared visibility. A create event legitimately has
+			// no before-state snapshot and used the shared default itself.
+			visibility = gomatrixserverlib.HistoryVisibilityJoined
+			if isCreateEvent(eventJSONs[eventID]) || (!incomplete && haveSnapshot && nid != 0) {
+				visibility = gomatrixserverlib.HistoryVisibilityShared
+			}
+			state, err := r.DB.GetHistoryVisibilityState(ctx, roomInfo, eventID, string(userID.Domain()))
+			if err != nil {
+				return false, err
+			}
+			for _, stateEvent := range state {
+				if stateEvent.Type() == spec.MRoomHistoryVisibility {
+					visibility, err = stateEvent.HistoryVisibility()
+					if err != nil {
+						return false, err
+					}
+					break
+				}
+			}
+			if haveSnapshot && nid != 0 {
+				visibilityBySnapshot[nid] = visibility
+			}
+		}
+		membership := spec.Leave
+		if membershipEvent := memberships[eventID]; membershipEvent != nil && membershipEvent.PDU != nil {
+			membership, err = membershipEvent.Membership()
+			if err != nil {
+				return false, err
+			}
+		}
+		switch visibility {
+		case gomatrixserverlib.HistoryVisibilityWorldReadable, gomatrixserverlib.HistoryVisibilityShared:
+			return true, nil
+		case gomatrixserverlib.HistoryVisibilityJoined:
+			if membership == spec.Join {
+				return true, nil
+			}
+		case gomatrixserverlib.HistoryVisibilityInvited:
+			if membership == spec.Join || membership == spec.Invite {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func isCreateEvent(eventJSON []byte) bool {
+	var header struct {
+		Type     string  `json:"type"`
+		StateKey *string `json:"state_key"`
+	}
+	if err := json.Unmarshal(eventJSON, &header); err != nil {
+		return false
+	}
+	return header.Type == spec.MRoomCreate && header.StateKey != nil && *header.StateKey == ""
+}
+
+type mediaURIReferenceMatcher struct {
+	uri                 string
+	literal             []byte
+	mayNeedOtherEscapes bool
+}
+
+func newMediaURIReferenceMatcher(mediaURI string) mediaURIReferenceMatcher {
+	return mediaURIReferenceMatcher{
+		uri:                 mediaURI,
+		literal:             []byte(mediaURI),
+		mayNeedOtherEscapes: strings.ContainsAny(mediaURI, "\"\\\b\f\n\r\t"),
+	}
+}
+
+func (m mediaURIReferenceMatcher) references(eventJSON []byte) bool {
+	// A valid MXC URI can contain escaped slashes or Unicode escapes. Other
+	// short JSON escapes only matter if those characters occur in the target.
+	if !bytes.Contains(eventJSON, m.literal) {
+		if bytes.IndexByte(eventJSON, '\\') == -1 {
+			return false
+		}
+		if !m.mayNeedOtherEscapes && !bytes.Contains(eventJSON, []byte(`\/`)) && !bytes.Contains(eventJSON, []byte(`\u`)) {
+			return false
+		}
+	}
+	var content any
+	if err := json.Unmarshal(eventJSON, &content); err != nil {
+		return false
+	}
+	return valueReferencesMediaURI(content, m.uri)
+}
+
+func valueReferencesMediaURI(value any, mediaURI string) bool {
+	switch v := value.(type) {
+	case string:
+		return v == mediaURI
+	case []any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if valueReferencesMediaURI(item, mediaURI) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Queryer) QueryKnownUsers(ctx context.Context, req *api.QueryKnownUsersRequest, res *api.QueryKnownUsersResponse) error {

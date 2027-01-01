@@ -61,7 +61,12 @@ func CreateIdentityClient(cfg *config.Zendrite) *fclient.Client {
 	return createClient(cfg, nil, false)
 }
 
-func createClient(cfg *config.Zendrite, dnsCache *fclient.DNSCache, federationDiscovery bool) *fclient.Client {
+// CreateMediaFallbackClient leaves the transfer deadline to the incoming request.
+func CreateMediaFallbackClient(cfg *config.Zendrite, dnsCache *fclient.DNSCache) *fclient.Client {
+	return createClient(cfg, dnsCache, true, fclient.WithTimeout(0))
+}
+
+func createClient(cfg *config.Zendrite, dnsCache *fclient.DNSCache, federationDiscovery bool, options ...fclient.ClientOption) *fclient.Client {
 	if cfg.Global.DisableFederation {
 		return fclient.NewClient(
 			fclient.WithTransport(noOpHTTPTransport),
@@ -74,7 +79,7 @@ func createClient(cfg *config.Zendrite, dnsCache *fclient.DNSCache, federationDi
 	if cfg.Global.DNSCache.Enabled && dnsCache != nil {
 		opts = append(opts, fclient.WithDNSCache(dnsCache))
 	}
-	client := fclient.NewClient(opts...)
+	client := fclient.NewClient(append(opts, options...)...)
 	client.SetUserAgent(fmt.Sprintf("Dendrite/%s", internal.VersionString()))
 	return client
 }
@@ -111,11 +116,14 @@ func ConfigureAdminEndpoints(processContext *process.ProcessContext, routers htt
 	routers.ZendriteAdmin.HandleFunc("/monitor/health", func(w http.ResponseWriter, r *http.Request) {
 		if isDegraded, reasons := processContext.IsDegraded(); isDegraded {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(struct {
+			if err := json.NewEncoder(w).Encode(struct {
 				Warnings []string `json:"warnings"`
 			}{
 				Warnings: reasons,
-			})
+			}); err != nil {
+				// A failed write is usually a probe that disconnected, not a server fault.
+				logrus.WithError(err).Debug("Failed to write health response")
+			}
 			return
 		}
 		w.WriteHeader(http.StatusOK)

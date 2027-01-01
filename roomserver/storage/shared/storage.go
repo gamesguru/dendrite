@@ -64,6 +64,8 @@ type Database struct {
 	ErasedUsersTable tables.ErasedUsers
 	// ReportedRoomsTable stores room reports (MSC4151).
 	ReportedRoomsTable tables.ReportedRooms
+	// ReportedUsersTable stores user reports (MSC4260).
+	ReportedUsersTable tables.ReportedUsers
 	// ClientTransactionsTable maps client transaction IDs to their events.
 	ClientTransactionsTable tables.ClientTransactions
 	GetRoomUpdaterFn        func(ctx context.Context, roomInfo *types.RoomInfo) (*RoomUpdater, error)
@@ -251,6 +253,12 @@ func (d *EventDatabase) eventTypeNIDs(
 func (d *EventDatabase) EventStateKeys(
 	ctx context.Context, eventStateKeyNIDs []types.EventStateKeyNID,
 ) (map[types.EventStateKeyNID]string, error) {
+	return d.eventStateKeys(ctx, nil, eventStateKeyNIDs)
+}
+
+func (d *EventDatabase) eventStateKeys(
+	ctx context.Context, txn *sql.Tx, eventStateKeyNIDs []types.EventStateKeyNID,
+) (map[types.EventStateKeyNID]string, error) {
 	result := make(map[types.EventStateKeyNID]string, len(eventStateKeyNIDs))
 	fetch := make([]types.EventStateKeyNID, 0, len(eventStateKeyNIDs))
 	for _, nid := range eventStateKeyNIDs {
@@ -261,7 +269,7 @@ func (d *EventDatabase) EventStateKeys(
 		}
 	}
 	if len(fetch) > 0 {
-		fromDB, err := d.EventStateKeysTable.BulkSelectEventStateKey(ctx, nil, fetch)
+		fromDB, err := d.EventStateKeysTable.BulkSelectEventStateKey(ctx, txn, fetch)
 		if err != nil {
 			return nil, err
 		}
@@ -417,12 +425,25 @@ func (d *Database) AddStateDelta(
 	return d.addStateDelta(ctx, nil, roomNID, parent, changed)
 }
 
+// writeRetryingBusy runs a write which reads before it writes. SQLite can refuse
+// to upgrade the lock of such a transaction at once, ignoring the busy timeout,
+// when another connection commits in between. Without a transaction of the
+// caller's, it is safe to retry the whole write.
+func (d *Database) writeRetryingBusy(ctx context.Context, txn *sql.Tx, f func(txn *sql.Tx) error) error {
+	if txn != nil {
+		return d.Writer.Do(d.DB, txn, f)
+	}
+	return sqlutil.RetrySQLiteBusy(ctx, sqlutil.SQLiteLockRetryPolicy, func() error {
+		return d.Writer.Do(d.DB, nil, f)
+	})
+}
+
 func (d *Database) addState(
 	ctx context.Context, txn *sql.Tx,
 	roomNID types.RoomNID,
 	state []types.StateEntry,
 ) (stateNID types.StateSnapshotNID, err error) {
-	err = d.Writer.Do(d.DB, txn, func(txn *sql.Tx) error {
+	err = d.writeRetryingBusy(ctx, txn, func(txn *sql.Tx) error {
 		// The HAMT root is the snapshot's identity as well as its content:
 		// identical state produces identical roots and therefore one row.
 		persisted, err := d.buildStateHAMT(ctx, txn, roomNID, state)
@@ -451,6 +472,32 @@ func (d *EventDatabase) EventNIDs(
 	ctx context.Context, eventIDs []string,
 ) (map[string]types.EventMetadata, error) {
 	return d.eventNIDs(ctx, nil, eventIDs, NoFilter)
+}
+
+func (d *EventDatabase) EventJSONsFromIDs(ctx context.Context, eventIDs []string) (map[string][]byte, error) {
+	metadata, err := d.EventNIDs(ctx, eventIDs)
+	if err != nil {
+		return nil, err
+	}
+	eventNIDs := make([]types.EventNID, 0, len(eventIDs))
+	eventIDByNID := make(map[types.EventNID]string, len(eventIDs))
+	for _, eventID := range eventIDs {
+		if event, ok := metadata[eventID]; ok {
+			eventNIDs = append(eventNIDs, event.EventNID)
+			eventIDByNID[event.EventNID] = eventID
+		}
+	}
+	pairs, err := d.EventJSONTable.BulkSelectEventJSON(ctx, nil, eventNIDs)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string][]byte, len(pairs))
+	for _, pair := range pairs {
+		if eventID, ok := eventIDByNID[pair.EventNID]; ok {
+			result[eventID] = pair.EventJSON
+		}
+	}
+	return result, nil
 }
 
 type UnsentFilter bool
@@ -516,6 +563,10 @@ func (d *EventDatabase) EventIDs(
 
 func (d *EventDatabase) EventIDsInRoom(ctx context.Context, roomNID types.RoomNID) ([]string, error) {
 	return d.EventsTable.SelectEventIDsInRoom(ctx, nil, roomNID)
+}
+
+func (d *EventDatabase) LatestEventIDsInRoom(ctx context.Context, roomNID types.RoomNID, limit int) ([]string, error) {
+	return d.EventsTable.SelectLatestEventIDsInRoom(ctx, nil, roomNID, limit)
 }
 
 func (d *EventDatabase) EventsFromIDs(ctx context.Context, roomInfo *types.RoomInfo, eventIDs []string) ([]types.Event, error) {
@@ -794,7 +845,15 @@ func (d *Database) GetRoomUpdater(
 	if d.GetRoomUpdaterFn != nil {
 		return d.GetRoomUpdaterFn(ctx, roomInfo)
 	}
-	txn, err := d.DB.Begin()
+	var (
+		txn *sql.Tx
+		err error
+	)
+	if ctx == nil {
+		txn, err = d.DB.Begin()
+	} else {
+		txn, err = d.DB.BeginTx(ctx, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2500,6 +2559,10 @@ func (d *Database) SelectUserRoomPublicKey(ctx context.Context, userID spec.User
 
 // SelectUserIDsForPublicKeys returns a map from roomID -> map from senderKey -> userID.
 func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys map[spec.RoomID][]ed25519.PublicKey) (result map[spec.RoomID]map[string]string, err error) {
+	return d.selectUserIDsForPublicKeys(ctx, nil, publicKeys)
+}
+
+func (d *Database) selectUserIDsForPublicKeys(ctx context.Context, txn *sql.Tx, publicKeys map[spec.RoomID][]ed25519.PublicKey) (result map[spec.RoomID]map[string]string, err error) {
 	result = make(map[spec.RoomID]map[string]string, len(publicKeys))
 
 	// map all roomIDs to roomNIDs
@@ -2508,7 +2571,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 	for roomID, keys := range publicKeys {
 		roomNID, ok := d.Cache.GetRoomServerRoomNID(roomID.String())
 		if !ok {
-			roomInfo, rErr := d.roomInfo(ctx, nil, roomID.String())
+			roomInfo, rErr := d.roomInfo(ctx, txn, roomID.String())
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -2524,7 +2587,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 	}
 
 	// get the user room key pars
-	userRoomKeyPairMap, sErr := d.UserRoomKeyTable.BulkSelectUserNIDs(ctx, nil, query)
+	userRoomKeyPairMap, sErr := d.UserRoomKeyTable.BulkSelectUserNIDs(ctx, txn, query)
 	if sErr != nil {
 		return nil, sErr
 	}
@@ -2533,7 +2596,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 		nids = append(nids, nid.EventStateKeyNID)
 	}
 	// get the userIDs
-	nidMap, seErr := d.EventStateKeys(ctx, nids)
+	nidMap, seErr := d.eventStateKeys(ctx, txn, nids)
 	if seErr != nil {
 		return nil, seErr
 	}
@@ -2809,6 +2872,22 @@ func (d *Database) QueryAdminRoomReports(
 	return reports, count, nil
 }
 
+// InsertReportedUser stores a user report (MSC4260).
+func (d *Database) InsertReportedUser(ctx context.Context, targetUserID, userID, reason string) (reportID int64, err error) {
+	err = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		reportID, err = d.ReportedUsersTable.InsertReportedUser(ctx, txn, targetUserID, userID, reason)
+		return err
+	})
+	return
+}
+
+// QueryAdminUserReports lists user reports, newest first when backwards.
+func (d *Database) QueryAdminUserReports(
+	ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string,
+) ([]api.QueryAdminUserReportsResponse, int64, error) {
+	return d.ReportedUsersTable.SelectReportedUsers(ctx, nil, from, limit, backwards, userID, targetUserID)
+}
+
 func (d *Database) AdminDeleteEventReport(ctx context.Context, reportID uint64) error {
 	return d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
 		return d.ReportedEventsTable.DeleteReportedEvent(ctx, txn, reportID)
@@ -2956,6 +3035,12 @@ func (d *Database) ClearRoomPartialState(ctx context.Context, roomNID types.Room
 // GetPartialStateDeviceListStreamID returns the device list stream ID for a partial state room.
 func (d *Database) GetPartialStateDeviceListStreamID(ctx context.Context, roomNID types.RoomNID) (int64, error) {
 	return d.PartialStateTable.SelectDeviceListStreamID(ctx, nil, roomNID)
+}
+
+// ResyncRepairPendingRooms returns the rooms whose forward extremities still
+// need repairing after a partial state resync.
+func (d *Database) ResyncRepairPendingRooms(ctx context.Context) ([]types.RoomNID, error) {
+	return d.RoomsTable.SelectResyncRepairPending(ctx, nil)
 }
 
 // GetAllPartialStateRooms returns all rooms that currently have partial state.

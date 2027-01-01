@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -48,6 +49,8 @@ import (
 // unread badge after the client marks it read.
 const notificationRefreshTimeout = 10 * time.Second
 
+const deviceRenameTimeout = 30 * time.Second
+
 type UserInternalAPI struct {
 	DB                storage.UserDatabase
 	KeyDatabase       storage.KeyDatabase
@@ -65,6 +68,12 @@ type UserInternalAPI struct {
 	Updater     *DeviceListUpdater
 
 	keyQueryBackoff remoteKeyBackoff
+
+	// localDeviceKeys has a lock for each local user, see lockLocalDeviceKeys.
+	localDeviceKeys sync.Map
+
+	postCommitRetryMu sync.Mutex
+	postCommitRetries map[string]uint64
 
 	RegisteredUsersGauge prometheus.Gauge
 }
@@ -536,34 +545,56 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 	}
 	res.DeviceExists = true
 
-	err = a.DB.UpdateDevice(ctx, localpart, domain, req.DeviceID, req.DisplayName)
-	if err != nil {
+	if req.DisplayName != nil {
+		updateKeys := dev.DisplayName != *req.DisplayName
+		if !updateKeys {
+			// The key database may already lag behind the device row after a
+			// partial rename. Check the stored key names too, so retrying the
+			// same rename completes that update rather than skipping it.
+			keys, keyErr := a.KeyDatabase.DeviceKeysForUser(ctx, req.RequestingUserID, []string{req.DeviceID}, true)
+			if keyErr != nil {
+				return fmt.Errorf("querying device keys for rename: %w", keyErr)
+			}
+			for _, key := range keys {
+				if key.DeviceID == req.DeviceID && key.DisplayName != *req.DisplayName {
+					updateKeys = true
+					break
+				}
+			}
+		}
+		if updateKeys {
+			// Display name has changed: update the device key before the device row,
+			// so a failed key lookup leaves the old name and the rename can be retried.
+			var uploadRes api.PerformUploadKeysResponse
+			if err := a.PerformUploadKeys(context.Background(), &api.PerformUploadKeysRequest{ //nolint:contextcheck
+				UserID: req.RequestingUserID,
+				DeviceKeys: []api.DeviceKeys{
+					{
+						DeviceID:    dev.ID,
+						DisplayName: *req.DisplayName,
+						KeyJSON:     nil,
+						UserID:      dev.UserID,
+					},
+				},
+				OnlyDisplayNameUpdates: true,
+			}, &uploadRes); err != nil {
+				return err
+			}
+			if uploadRes.Error != nil {
+				return fmt.Errorf("failed to update device key display name: %w", uploadRes.Error)
+			}
+			if len(uploadRes.KeyErrors) > 0 {
+				return fmt.Errorf("failed to update device key display name, key errors: %+v", uploadRes.KeyErrors)
+			}
+		}
+	}
+	// Other servers may already have been told the new name, so finish the rename
+	// even if the client disconnected.
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceRenameTimeout)
+	defer cancel()
+	if err = a.DB.UpdateDevice(updateCtx, localpart, domain, req.DeviceID, req.DisplayName); err != nil {
 		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")
 		return err
-	}
-	if req.DisplayName != nil && dev.DisplayName != *req.DisplayName {
-		// display name has changed: update the device key
-		var uploadRes api.PerformUploadKeysResponse
-		if err := a.PerformUploadKeys(context.Background(), &api.PerformUploadKeysRequest{ //nolint:contextcheck
-			UserID: req.RequestingUserID,
-			DeviceKeys: []api.DeviceKeys{
-				{
-					DeviceID:    dev.ID,
-					DisplayName: *req.DisplayName,
-					KeyJSON:     nil,
-					UserID:      dev.UserID,
-				},
-			},
-			OnlyDisplayNameUpdates: true,
-		}, &uploadRes); err != nil {
-			return err
-		}
-		if uploadRes.Error != nil {
-			return fmt.Errorf("failed to update device key display name: %w", uploadRes.Error)
-		}
-		if len(uploadRes.KeyErrors) > 0 {
-			return fmt.Errorf("failed to update device key display name, key errors: %+v", uploadRes.KeyErrors)
-		}
 	}
 	return nil
 }

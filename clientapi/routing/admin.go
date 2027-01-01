@@ -28,7 +28,21 @@ import (
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
-var validRegistrationTokenRegex = regexp.MustCompile("^[[:ascii:][:digit:]_]*$")
+var validRegistrationTokenRegex = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,64}$`)
+
+const maxAdminReportPagination = uint64(1<<63 - 1)
+
+func nextAdminReportToken(from uint64, pageLength int, total int64) (uint64, bool) {
+	if total <= 0 || from >= uint64(total) || pageLength <= 0 {
+		return 0, false
+	}
+	next := from + uint64(pageLength)
+	return next, next < uint64(total)
+}
+
+func invalidAdminReportPagination(from, limit uint64) bool {
+	return from > maxAdminReportPagination || limit > maxAdminReportPagination
+}
 
 func AdminCreateNewRegistrationToken(req *http.Request, cfg *config.ClientAPI, userAPI userapi.ClientUserAPI) util.JSONResponse {
 	if !cfg.RegistrationRequiresToken {
@@ -83,7 +97,7 @@ func AdminCreateNewRegistrationToken(req *http.Request, cfg *config.ClientAPI, u
 	if !isTokenValid {
 		return util.JSONResponse{
 			Code: http.StatusBadRequest,
-			JSON: spec.BadJSON("token must consist only of characters matched by the regex [A-Za-z0-9-_]"),
+			JSON: spec.BadJSON("token must consist only of characters matched by the regex [A-Za-z0-9._~-]{1,64}"),
 		}
 	}
 	// At this point, we have a valid token, either through request body or through random generation.
@@ -563,6 +577,9 @@ func GetEventReports(
 	backwards bool,
 	userID, roomID string,
 ) util.JSONResponse {
+	if invalidAdminReportPagination(from, limit) {
+		return util.JSONResponse{Code: http.StatusBadRequest, JSON: spec.InvalidParam("from and limit must fit in a signed 64-bit integer")}
+	}
 	eventReports, count, err := rsAPI.QueryAdminEventReports(req.Context(), from, limit, backwards, userID, roomID)
 	if err != nil {
 		logrus.WithError(err).Error("failed to query event reports")
@@ -578,8 +595,8 @@ func GetEventReports(
 	}
 
 	// Add a next_token if there are still reports
-	if int64(from+limit) < count {
-		resp["next_token"] = int(from) + len(eventReports)
+	if next, ok := nextAdminReportToken(from, len(eventReports), count); ok {
+		resp["next_token"] = next
 	}
 
 	return util.JSONResponse{
@@ -597,6 +614,9 @@ func GetRoomReports(
 	backwards bool,
 	userID, roomID string,
 ) util.JSONResponse {
+	if invalidAdminReportPagination(from, limit) {
+		return util.JSONResponse{Code: http.StatusBadRequest, JSON: spec.InvalidParam("from and limit must fit in a signed 64-bit integer")}
+	}
 	reports, count, err := rsAPI.QueryAdminRoomReports(req.Context(), from, limit, backwards, userID, roomID)
 	if err != nil {
 		logrus.WithError(err).Error("failed to query room reports")
@@ -609,8 +629,38 @@ func GetRoomReports(
 		"room_reports": reports,
 		"total":        count,
 	}
-	if int64(from+limit) < count {
-		resp["next_token"] = int(from) + len(reports)
+	if next, ok := nextAdminReportToken(from, len(reports), count); ok {
+		resp["next_token"] = next
+	}
+	return util.JSONResponse{Code: http.StatusOK, JSON: resp}
+}
+
+// GetUserReports implements GET /_synapse/admin/v1/user_reports, which lists
+// user reports (MSC4260) like the room reports.
+func GetUserReports(
+	req *http.Request,
+	rsAPI roomserverAPI.ClientRoomserverAPI,
+	from, limit uint64,
+	backwards bool,
+	userID, targetUserID string,
+) util.JSONResponse {
+	if invalidAdminReportPagination(from, limit) {
+		return util.JSONResponse{Code: http.StatusBadRequest, JSON: spec.InvalidParam("from and limit must fit in a signed 64-bit integer")}
+	}
+	reports, count, err := rsAPI.QueryAdminUserReports(req.Context(), from, limit, backwards, userID, targetUserID)
+	if err != nil {
+		logrus.WithError(err).Error("failed to query user reports")
+		return util.JSONResponse{
+			Code: http.StatusInternalServerError,
+			JSON: spec.InternalServerError{},
+		}
+	}
+	resp := map[string]any{
+		"user_reports": reports,
+		"total":        count,
+	}
+	if next, ok := nextAdminReportToken(from, len(reports), count); ok {
+		resp["next_token"] = next
 	}
 	return util.JSONResponse{Code: http.StatusOK, JSON: resp}
 }

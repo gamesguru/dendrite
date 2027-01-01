@@ -141,6 +141,9 @@ func (d *Database) create(ctx context.Context, db *sql.DB) error {
 	if err := CreateReportedRoomsTable(db); err != nil {
 		return err
 	}
+	if err := CreateReportedUsersTable(db); err != nil {
+		return err
+	}
 	// Last, as its migration reads the events tables.
 	if err := CreateAnnotationsTable(ctx, db); err != nil {
 		return err
@@ -238,6 +241,10 @@ func (d *Database) prepare(db *sql.DB, writer sqlutil.Writer, cache caching.Room
 	if err != nil {
 		return err
 	}
+	reportedUsers, err := PrepareReportedUsersTable(db)
+	if err != nil {
+		return err
+	}
 
 	d.Database = shared.Database{
 		DB: db,
@@ -268,6 +275,7 @@ func (d *Database) prepare(db *sql.DB, writer sqlutil.Writer, cache caching.Room
 		UserRoomKeyTable:        userRoomKeys,
 		ErasedUsersTable:        erasedUsers,
 		ReportedRoomsTable:      reportedRooms,
+		ReportedUsersTable:      reportedUsers,
 		PartialStateTable:       partialState,
 		ClientTransactionsTable: clientTransactions,
 	}

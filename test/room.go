@@ -41,6 +41,7 @@ type Room struct {
 	preset        Preset
 	guestCanJoin  bool
 	noPowerLevels bool
+	noVisibility  bool
 	roomType      string
 	visibility    gomatrixserverlib.HistoryVisibility
 	creator       *User
@@ -141,7 +142,9 @@ func (r *Room) insertCreateEvents(t *testing.T) {
 		r.CreateAndInsert(t, r.creator, spec.MRoomPowerLevels, plContent, WithStateKey(""))
 	}
 	r.CreateAndInsert(t, r.creator, spec.MRoomJoinRules, joinRule, WithStateKey(""))
-	r.CreateAndInsert(t, r.creator, spec.MRoomHistoryVisibility, hisVis, WithStateKey(""))
+	if !r.noVisibility {
+		r.CreateAndInsert(t, r.creator, spec.MRoomHistoryVisibility, hisVis, WithStateKey(""))
+	}
 	if r.guestCanJoin {
 		r.CreateAndInsert(t, r.creator, spec.MRoomGuestAccess, map[string]string{
 			"guest_access": "can_join",
@@ -334,5 +337,13 @@ func GuestsCanJoin(canJoin bool) RoomModifier {
 func WithoutPowerLevels() RoomModifier {
 	return func(t *testing.T, r *Room) {
 		r.noPowerLevels = true
+	}
+}
+
+// WithoutHistoryVisibility suppresses the initial m.room.history_visibility
+// event during room construction. Such a room uses the default visibility.
+func WithoutHistoryVisibility() RoomModifier {
+	return func(t *testing.T, r *Room) {
+		r.noVisibility = true
 	}
 }

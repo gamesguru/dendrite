@@ -57,7 +57,7 @@ type Contract struct {
 var release = Contract{
 	Protocol:    1,
 	Level:       releaseLevel,
-	UpgradeFrom: 1,
+	UpgradeFrom: upgradeFromLevel,
 	RollbackTo:  rollbackToLevel,
 }
 
@@ -101,11 +101,43 @@ var release = Contract{
 // Level 32 marks unfinished sliding-sync positions so cleanup can remove only
 // those. Older builds ignore both changes. Level 33 indexes notary payloads by
 // server and records the server-key migrations; older builds ignore both.
+// Level 34 adds the roomserver_rooms.resync_repair_pending marker and the
+// roomserver_reported_users table; older builds ignore both. Level 35 records
+// whether a delayed event was scheduled through the stable MSC4140 endpoint.
+// An older build ignores the flag and lets anyone holding a delay ID manage
+// any event through the unstable endpoints, including stable ones, so level
+// 35 only rolls back to itself. Level 36 adds the
+// federationsender_removed_state_events table so a redelivered event cannot
+// restore a membership event already removed; older builds ignore it. Level 37
+// indexes syncapi memberships by stream position; older builds ignore it.
+// Level 38 commits repair output in a durable outbox. Older writers cannot
+// drain it before later room output, so rollback stops at level 38. Level 39
+// records pending server-ACL reconciliation alongside repair output; older
+// builds ignore the table, so it rolls back to level 38. Level 40 removes the
+// state repairs which levels 38 and 39 stored output for. It neither creates nor
+// reads their two tables, nor the level 37 index, and leaves existing ones in
+// place. Deployments with the legacy repair outbox need an offline handover
+// because JetStream may still hold repaired_state messages. The floor also
+// prevents older writers from resuming delivery out of order. Level 41 records
+// the roomserver output stream sequence which consumed each join addition, so
+// a retried leave preserves only joins restored by an already consumed output.
+// Queued downloaded state uses a format older builds cannot read, so rollback
+// stops at level 41. Level 42 records the OutputRoomEvent stream incarnation
+// with each room's consumed sequence, so progress from an earlier incarnation
+// cannot suppress removals after stream recreation. Upgrading from level 41 or
+// earlier requires an offline upgrade after draining OutputRoomEvent, because
+// those builds may have restored joins before progress existed. A level-41
+// writer does not update the incarnation record, so rollback stops at level
+// 42 as well. Level 43 indexes presence by last activity; older builds ignore
+// it, so it upgrades from and rolls back to level 42.
 const (
-	releaseLevel           = 33
-	rollbackToLevel        = 27
-	membershipHistoryLevel = 19
-	topologyLiftLevel      = 22
+	repairOutboxRemovalLevel = 40
+	joinProgressLevel        = 41
+	joinIncarnationLevel     = 42
+	presenceIndexLevel       = 43
+	releaseLevel             = presenceIndexLevel
+	upgradeFromLevel         = joinIncarnationLevel
+	rollbackToLevel          = joinIncarnationLevel
 )
 
 // contractOverride replaces the release contract in qualification builds,
@@ -178,6 +210,8 @@ var ErrIncompatibleBuild = errors.New("HA upgrade contract does not admit this b
 // Recorded is the deployment's compatibility record, written by every
 // activation before it runs a migration.
 type Recorded struct {
+	// The table can outlive its last row and a rollback to an earlier writer.
+	legacyRepairOutbox bool
 	// Fingerprint is the deployment identity. An empty fingerprint means no
 	// activation has written a record yet.
 	Fingerprint string
@@ -203,6 +237,9 @@ func (r Recorded) Empty() bool { return r.Fingerprint == "" }
 // covers every schema change made so far. A build at the recorded level or
 // between the floor and it is a rollback that the recorded builds allow.
 func (c Contract) Admit(fingerprint string, recorded Recorded) error {
+	if c.Level >= repairOutboxRemovalLevel && recorded.legacyRepairOutbox && recorded.Floor < repairOutboxRemovalLevel {
+		return fmt.Errorf("%w: legacy room repair outbox found, drain repair output, reconcile invites and then drop roomserver_repair_output before upgrading", ErrIncompatibleBuild)
+	}
 	if recorded.Empty() {
 		return nil
 	}

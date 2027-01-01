@@ -9,6 +9,7 @@ package producers
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
@@ -25,8 +26,22 @@ type KeyChange struct {
 	DB        storage.KeyChangeDatabase
 }
 
-// ProduceKeyChanges creates new change events for each key.
+// ProduceKeyChanges creates new change events for each key. The federation sender
+// passes the keys on as they are and other servers replace their copy with them, so
+// they must include the cross-signing signatures.
 func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
+	keys, err := p.DB.WithDeviceSignatures(context.Background(), keys)
+	if err != nil {
+		return err
+	}
+	return p.ProduceSignedKeyChanges(context.Background(), keys)
+}
+
+// storeKeyChangeTimeout bounds storing one key change before it is published.
+const storeKeyChangeTimeout = 10 * time.Second
+
+// ProduceSignedKeyChanges publishes keys already prepared by WithDeviceSignatures.
+func (p *KeyChange) ProduceSignedKeyChanges(ctx context.Context, keys []api.DeviceMessage) error {
 	userToDeviceCount := make(map[string]int)
 	// The change ID and the update's stream ID link this notification to the
 	// device-list update that caused it. /sync logs the key-change range it read,
@@ -35,7 +50,11 @@ func (p *KeyChange) ProduceKeyChanges(keys []api.DeviceMessage) error {
 	streamIDs := make(map[string][]int64)
 	trace := logrus.IsLevelEnabled(logrus.TraceLevel)
 	for _, key := range keys {
-		id, err := p.DB.StoreKeyChange(context.Background(), key.UserID)
+		// Each committed key change must get its own bounded chance to publish,
+		// independent of a disconnected request and without a batch-wide deadline.
+		announceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeKeyChangeTimeout)
+		id, err := p.DB.StoreKeyChange(announceCtx, key.UserID)
+		cancel()
 		if err != nil {
 			return err
 		}

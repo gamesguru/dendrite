@@ -7,6 +7,7 @@
 package routing
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,16 +30,77 @@ import (
 	"github.com/matrix-org/util"
 	log "github.com/sirupsen/logrus"
 
+	"codefloe.com/pat-s/zendrite/clientapi/auth"
+	fsAPI "codefloe.com/pat-s/zendrite/federationapi/api"
 	"codefloe.com/pat-s/zendrite/internal/httputil"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage"
 	"codefloe.com/pat-s/zendrite/mediaapi/storage/filestore"
 	"codefloe.com/pat-s/zendrite/mediaapi/thumbnailer"
 	"codefloe.com/pat-s/zendrite/mediaapi/types"
+	rsAPI "codefloe.com/pat-s/zendrite/roomserver/api"
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
-const mediaIDCharacters = "A-Za-z0-9_=-"
+const (
+	mediaIDCharacters = "A-Za-z0-9_=-"
+
+	// The number of room peers a failed origin fetch may consult is capped by
+	// mediaFallbackMaxCandidates.
+	mediaFallbackMaxCandidates = 5
+	// The shared time allowed to receive response headers across all peers.
+	mediaFallbackTimeout = 10 * time.Second
+	// The time allowed to find which rooms reference the media.
+	mediaFallbackLookupTimeout = 20 * time.Second
+	// The time allowed to find the joined servers in the referencing rooms.
+	mediaFallbackHostLookupTimeout = 5 * time.Second
+)
+
+// The time a fallback peer body may stall without delivering any bytes. A
+// transfer that keeps making progress may run longer than the header budget.
+var mediaFallbackBodyIdleTimeout = 30 * time.Second
+
+var errFallbackBodyIdle = errors.New("fallback media body idle timeout")
+
+// fallbackIdleReader only counts time waiting for the peer, excluding downstream writes.
+type fallbackIdleReader struct {
+	reader  io.Reader
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+
+	mu         sync.Mutex
+	generation uint64
+	active     bool
+}
+
+func (r *fallbackIdleReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.generation++
+	gen := r.generation
+	r.active = true
+	timer := time.AfterFunc(r.timeout, func() {
+		r.mu.Lock()
+		if !r.active || r.generation != gen {
+			r.mu.Unlock()
+			return
+		}
+		r.active = false
+		r.cancel(errFallbackBodyIdle)
+		r.mu.Unlock()
+	})
+	r.mu.Unlock()
+
+	n, err := r.reader.Read(p)
+
+	r.mu.Lock()
+	if r.generation == gen {
+		r.active = false
+	}
+	r.mu.Unlock()
+	timer.Stop()
+	return n, err
+}
 
 // Note: unfortunately regex.MustCompile() cannot be assigned to a const.
 var mediaIDRegex = regexp.MustCompile("^[" + mediaIDCharacters + "]+$")
@@ -61,6 +123,7 @@ type downloadRequest struct {
 	Logger            *log.Entry
 	DownloadFilename  string
 	multipartResponse bool // whether we need to return a multipart/mixed response (for requests coming in over federation)
+	responseStarted   bool
 	fedClient         fclient.FederationClient
 	origin            spec.ServerName
 	// pendingTimeout is how long to wait for media created with POST /create
@@ -107,6 +170,13 @@ var allowInlineTypes = map[types.ContentType]struct{}{
 // uploads before spec v1.12 and non-compliant remote servers did (MSC2701).
 const defaultContentType types.ContentType = "application/octet-stream"
 
+// DownloadClients keeps origin fetches bounded while peer transfers use the
+// incoming request's lifetime after the peer has returned its headers.
+type DownloadClients struct {
+	Origin *fclient.Client
+	Peer   *fclient.Client
+}
+
 // Download implements GET /download and GET /thumbnail
 // Files from this server (i.e. origin == cfg.ServerName) are served directly
 // Files from remote servers (i.e. origin != cfg.ServerName) are cached locally.
@@ -121,7 +191,7 @@ func Download(
 	cfg *config.MediaAPI,
 	db storage.Database,
 	fileStore filestore.FileStore,
-	client *fclient.Client,
+	clients DownloadClients,
 	fedClient fclient.FederationClient,
 	activeRemoteRequests *types.ActiveRemoteRequests,
 	activeThumbnailGeneration *types.ActiveThumbnailGeneration,
@@ -129,6 +199,9 @@ func Download(
 	isThumbnailRequest bool,
 	customFilename string,
 	federationRequest bool,
+	roomserverAPI rsAPI.ClientRoomserverAPI,
+	federationAPI fsAPI.FederationInternalAPI,
+	userAPI userapi.MediaUserAPI,
 ) {
 	// This happens if we call Download for a federation request
 	if federationRequest && origin == "" {
@@ -180,11 +253,24 @@ func Download(
 		return
 	}
 
+	allowRemote := !strings.EqualFold(req.URL.Query().Get("allow_remote"), "false")
 	metadata, err := dReq.doDownload(
 		req.Context(), w, cfg, db, fileStore,
-		client, activeRemoteRequests, activeThumbnailGeneration,
+		clients.Origin, activeRemoteRequests, activeThumbnailGeneration, allowRemote,
 	)
 	if err != nil {
+		if dReq.responseStarted {
+			// A failed copy may already have committed headers and media bytes.
+			// The response is already committed, so do not attempt a fallback
+			// or append a JSON error to the partial body.
+			dReq.Logger.WithError(err).Warn("Media response interrupted")
+			if dReq.multipartResponse {
+				// Multipart responses have no Content-Length, so returning would
+				// end a truncated one like a complete one: abort the connection.
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 		if errors.Is(err, errNotYetUploaded) {
 			// The content may still arrive, so this must not be cached.
 			w.Header().Set("Cache-Control", "no-store")
@@ -198,6 +284,12 @@ func Download(
 			dReq.jsonErrorResponse(w, httputil.LimitExceededResponse("Too many thumbnails are being generated", time.Second))
 			return
 		}
+		if dReq.tryRoomMediaFallback(req, w, cfg, clients.Peer, roomserverAPI, federationAPI, userAPI) {
+			return
+		}
+		// Whether the fallback can help depends on who asks, so this failure must
+		// not be cached for others.
+		w.Header().Set("Cache-Control", "no-store")
 		// If the file is not found, don't send the details to the client, be more generic.
 		if errors.Is(err, filestore.ErrNotFound) {
 			dReq.Logger.WithError(err).Error("failed to open file")
@@ -207,7 +299,6 @@ func Download(
 			})
 			return
 		}
-		// TODO: Handle the fact we might have started writing the response
 		dReq.jsonErrorResponse(w, util.JSONResponse{
 			Code: http.StatusNotFound,
 			JSON: spec.NotFound("Failed to download: " + err.Error()),
@@ -222,6 +313,224 @@ func Download(
 		})
 		return
 	}
+}
+
+// mediaContentSecurityPolicy is sent with every media response so that
+// uploaded content cannot run script on the homeserver origin.
+const mediaContentSecurityPolicy = "default-src 'none';" +
+	" script-src 'none';" +
+	" plugin-types application/pdf;" +
+	" style-src 'unsafe-inline';" +
+	" object-src 'self';"
+
+// tryRoomMediaFallback tries to serve a failed remote download from a server
+// which was in a room where the requesting user can see the exact mxc URI.
+// It returns true when the response has been written.
+func (r *downloadRequest) tryRoomMediaFallback(
+	req *http.Request,
+	w http.ResponseWriter,
+	cfg *config.MediaAPI,
+	client *fclient.Client,
+	roomserverAPI rsAPI.ClientRoomserverAPI,
+	federationAPI fsAPI.FederationInternalAPI,
+	userAPI userapi.MediaUserAPI,
+) bool {
+	if r.IsThumbnailRequest || roomserverAPI == nil || federationAPI == nil || userAPI == nil || client == nil {
+		return false
+	}
+	if r.origin == r.MediaMetadata.Origin {
+		return false
+	}
+	if strings.EqualFold(req.URL.Query().Get("allow_remote"), "false") {
+		return false
+	}
+
+	// Fallback is only authorized for a user who can see a room containing
+	// the reference; an unauthenticated request has no such user. The legacy
+	// route doesn't check for locked accounts, which have no access to rooms.
+	device, jsonErr := auth.VerifyUserFromRequest(req, userAPI)
+	if jsonErr != nil || device == nil || device.Locked {
+		return false
+	}
+
+	// Finding the referencing rooms scans local history and can be slow on a
+	// busy server, so it gets its own budget. The peer deadline below starts
+	// only once there are candidates to ask.
+	lookupCtx, cancelLookup := context.WithTimeout(req.Context(), mediaFallbackLookupTimeout)
+	mediaURI := fmt.Sprintf("mxc://%s/%s", r.MediaMetadata.Origin, r.MediaMetadata.MediaID)
+	var references rsAPI.QueryMediaReferencesResponse
+	err := roomserverAPI.QueryMediaReferences(lookupCtx, &rsAPI.QueryMediaReferencesRequest{
+		MediaURI: mediaURI,
+		UserID:   device.UserID,
+	}, &references)
+	cancelLookup()
+	if err != nil {
+		r.Logger.WithError(err).Warn("Failed to query rooms referencing media")
+		return false
+	}
+
+	// The reference scan can return partial results when its budget expires.
+	// Allow those rooms' joined hosts to be looked up under a fresh deadline.
+	hostCtx, cancelHosts := context.WithTimeout(req.Context(), mediaFallbackHostLookupTimeout)
+	candidates := make([]spec.ServerName, 0, mediaFallbackMaxCandidates)
+	seen := make(map[spec.ServerName]struct{})
+	for _, roomID := range references.RoomIDs {
+		if hostCtx.Err() != nil {
+			break
+		}
+		var joined fsAPI.QueryJoinedHostServerNamesInRoomResponse
+		if err := federationAPI.QueryJoinedHostServerNamesInRoom(hostCtx, &fsAPI.QueryJoinedHostServerNamesInRoomRequest{
+			RoomID: roomID,
+		}, &joined); err != nil {
+			continue
+		}
+		for _, candidate := range joined.ServerNames {
+			if candidate == r.origin || candidate == r.MediaMetadata.Origin {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			candidates = append(candidates, candidate)
+			if len(candidates) >= mediaFallbackMaxCandidates {
+				break
+			}
+		}
+		if len(candidates) >= mediaFallbackMaxCandidates {
+			break
+		}
+	}
+	cancelHosts()
+
+	// The deadline bounds finding a peer that answers, not the transfer.
+	ctx, cancel := context.WithTimeout(req.Context(), mediaFallbackTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for i, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		downloadURL := fmt.Sprintf(
+			"matrix://%s/_matrix/media/v3/download/%s/%s?allow_remote=false",
+			candidate,
+			url.PathEscape(string(r.MediaMetadata.Origin)),
+			url.PathEscape(string(r.MediaMetadata.MediaID)),
+		)
+		// The fallback deadline bounds finding a peer that answers, not the
+		// transfer: once headers arrive the body streams under the request's
+		// own context, so a slow but healthy copy is not truncated.
+		peerCtx, peerCancelCause := context.WithCancelCause(req.Context())
+		peerCancel := func() { peerCancelCause(nil) }
+		// Give each remaining peer a share of the remaining header budget.
+		// A peer that fails quickly leaves more time for the next attempt.
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(candidates)-i))
+		stopAttempt := context.AfterFunc(attemptCtx, peerCancel)
+		stopDeadline := func() bool {
+			stopped := stopAttempt()
+			cancelAttempt()
+			return stopped
+		}
+		peerReq, err := http.NewRequestWithContext(peerCtx, http.MethodGet, downloadURL, nil)
+		if err != nil {
+			stopDeadline()
+			peerCancel()
+			continue
+		}
+		resp, err := client.DoHTTPRequest(peerCtx, peerReq)
+		if err != nil || resp == nil {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			stopDeadline()
+			peerCancel()
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			stopDeadline()
+			peerCancel()
+			continue
+		}
+		maxSize := int64(0)
+		if cfg != nil {
+			maxSize = int64(cfg.MaxFileSizeBytes)
+			if maxSize > 0 && maxSize+1 <= 0 {
+				// Leave room for the extra byte used to detect an overrun.
+				maxSize = int64(config.DefaultMaxFileSizeBytes)
+			}
+		}
+		if maxSize > 0 && resp.ContentLength > maxSize {
+			r.Logger.Warnf("Fallback media from %s is %d bytes, over the %d byte limit", candidate, resp.ContentLength, maxSize)
+			_ = resp.Body.Close()
+			stopDeadline()
+			peerCancel()
+			continue
+		}
+		if !stopDeadline() {
+			// The peer deadline expired as the headers arrived, so the
+			// body is already canceled. Don't start a truncated response.
+			_ = resp.Body.Close()
+			peerCancel()
+			continue
+		}
+
+		r.writeFallbackHeaders(w, resp)
+		w.WriteHeader(http.StatusOK)
+		var body io.Reader = resp.Body
+		if maxSize > 0 {
+			// Read one byte past the limit so an overrun is detectable.
+			body = io.LimitReader(resp.Body, maxSize+1)
+		}
+		idleTimeout := mediaFallbackBodyIdleTimeout
+		body = &fallbackIdleReader{reader: body, timeout: idleTimeout, cancel: peerCancelCause}
+		n, err := io.Copy(w, body)
+		_ = resp.Body.Close()
+		peerCancel()
+		if err != nil {
+			if errors.Is(context.Cause(peerCtx), errFallbackBodyIdle) {
+				r.Logger.WithError(err).WithField("idle_timeout", idleTimeout).
+					Warn("Fallback media body stalled")
+			} else {
+				r.Logger.WithError(err).Warn("Failed to copy fallback media to client")
+			}
+			// Headers are already sent, so a mid-transfer failure must not
+			// look like a complete 200 response: abort the connection.
+			panic(http.ErrAbortHandler)
+		}
+		if maxSize > 0 && n > maxSize {
+			// Headers are already sent; abort the connection so the client
+			// sees a failed transfer instead of an oversized "success".
+			r.Logger.Warnf("Fallback media from %s exceeded the %d byte limit", candidate, maxSize)
+			panic(http.ErrAbortHandler)
+		}
+		return true
+	}
+	return false
+}
+
+// writeFallbackHeaders sets the response headers for media relayed from a
+// room peer. The peer is not trusted to choose how a browser treats the
+// bytes, so this applies the same policy as media served from our own store:
+// a default content type, a disposition derived from that type, the caller's
+// requested filename, and the restrictive Content-Security-Policy. The
+// response is private because it was authorized by the requester's room
+// membership and must not be reused by a shared cache for other users.
+func (r *downloadRequest) writeFallbackHeaders(w http.ResponseWriter, resp *http.Response) {
+	contentType := defaultContentType
+	if parsed, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil {
+		contentType = types.ContentType(parsed)
+	}
+	metadata := &types.MediaMetadata{ContentType: contentType}
+	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil {
+		metadata.UploadName = types.Filename(params["filename"])
+	}
+	w.Header().Set("Content-Type", string(responseContentType(metadata)))
+	if err := r.addDownloadFilenameToHeaders(w, metadata); err != nil {
+		w.Header().Set("Content-Disposition", contentDispositionFor(metadata.ContentType))
+	}
+	w.Header().Set("Content-Security-Policy", mediaContentSecurityPolicy)
+	w.Header().Set("Cache-Control", "private, no-store")
 }
 
 func (r *downloadRequest) jsonErrorResponse(w http.ResponseWriter, res util.JSONResponse) {
@@ -296,6 +605,7 @@ func (r *downloadRequest) doDownload(
 	client *fclient.Client,
 	activeRemoteRequests *types.ActiveRemoteRequests,
 	activeThumbnailGeneration *types.ActiveThumbnailGeneration,
+	allowRemote bool,
 ) (*types.MediaMetadata, error) {
 	// check if we have a record of the media in our database
 	mediaMetadata, err := db.GetMediaMetadata(
@@ -317,8 +627,8 @@ func (r *downloadRequest) doDownload(
 		}
 	}
 	if mediaMetadata == nil {
-		if r.MediaMetadata.Origin == cfg.Matrix.ServerName {
-			// If we do not have a record and the origin is local, the file is not found
+		if r.MediaMetadata.Origin == cfg.Matrix.ServerName || !allowRemote {
+			// Unknown locally, or a cache-only request: never fetch the origin.
 			return nil, nil
 		}
 		// If we do not have a record and the origin is remote, we need to fetch it and respond with that file
@@ -341,7 +651,10 @@ func (r *downloadRequest) doDownload(
 	// delete the stale DB record and re-fetch from the remote server.
 	// This handles the case where the media storage was wiped but the database
 	// still has stale records.
-	if errors.Is(err, filestore.ErrNotFound) && r.MediaMetadata.Origin != cfg.Matrix.ServerName {
+	if !r.responseStarted && errors.Is(err, filestore.ErrNotFound) && r.MediaMetadata.Origin != cfg.Matrix.ServerName {
+		if !allowRemote {
+			return nil, err
+		}
 		r.Logger.WithError(err).Warn("Media file missing for remote media, re-fetching from remote server")
 		if delErr := db.DeleteMediaMetadata(ctx, r.MediaMetadata.MediaID, r.MediaMetadata.Origin); delErr != nil {
 			r.Logger.WithError(delErr).Error("Failed to delete stale media metadata")
@@ -455,23 +768,28 @@ func (r *downloadRequest) respondFromStore(
 	}
 	defer responseFile.Close()
 
+	// Read the start of the file before describing it in the headers, so that an
+	// unreadable file can still be answered with a fallback or a JSON error.
+	body := bufio.NewReader(responseFile)
+	if _, err = body.Peek(1); err != nil && (!errors.Is(err, io.EOF) || responseMetadata.FileSizeBytes != 0) {
+		w.Header().Del("Content-Disposition")
+		return nil, fmt.Errorf("read media file: %w", err)
+	}
+
 	contentType := responseContentType(responseMetadata)
 	w.Header().Set("Content-Type", string(contentType))
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(responseMetadata.FileSizeBytes), 10))
-	contentSecurityPolicy := "default-src 'none';" +
-		" script-src 'none';" +
-		" plugin-types application/pdf;" +
-		" style-src 'unsafe-inline';" +
-		" object-src 'self';"
+	contentSecurityPolicy := mediaContentSecurityPolicy
+	r.responseStarted = true
 
 	if !r.multipartResponse {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
-		if _, err = io.Copy(w, responseFile); err != nil {
+		if _, err = io.Copy(w, body); err != nil {
 			return nil, fmt.Errorf("io.Copy: %w", err)
 		}
 	} else {
 		var written int64
-		written, err = multipartResponse(w, r, string(contentType), responseFile)
+		written, err = multipartResponse(w, string(contentType), body)
 		if err != nil {
 			return nil, err
 		}
@@ -480,16 +798,11 @@ func (r *downloadRequest) respondFromStore(
 	return responseMetadata, nil
 }
 
-func multipartResponse(w http.ResponseWriter, r *downloadRequest, contentType string, responseFile io.Reader) (int64, error) {
+func multipartResponse(w http.ResponseWriter, contentType string, responseFile io.Reader) (int64, error) {
 	mw := multipart.NewWriter(w)
 	// Update the header to be multipart/mixed; boundary=$randomBoundary
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
 	w.Header().Del("Content-Length") // let Go handle the content length
-	defer func() {
-		if err := mw.Close(); err != nil {
-			r.Logger.WithError(err).Error("Failed to close multipart writer")
-		}
-	}()
 
 	// JSON object part
 	jsonWriter, err := mw.CreatePart(textproto.MIMEHeader{
@@ -509,7 +822,16 @@ func multipartResponse(w http.ResponseWriter, r *downloadRequest, contentType st
 	if err != nil {
 		return 0, fmt.Errorf("failed to create media writer: %w", err)
 	}
-	return io.Copy(mediaWriter, responseFile)
+	written, err := io.Copy(mediaWriter, responseFile)
+	if err != nil {
+		// Do not close the multipart writer: that would add a valid ending
+		// boundary to a response whose media part was truncated.
+		return written, err
+	}
+	if err = mw.Close(); err != nil {
+		return written, fmt.Errorf("failed to close multipart writer: %w", err)
+	}
+	return written, nil
 }
 
 func (r *downloadRequest) addDownloadFilenameToHeaders(

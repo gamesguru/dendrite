@@ -11,8 +11,10 @@ import (
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/matrix-org/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/federationapi/storage"
+	"codefloe.com/pat-s/zendrite/federationapi/types"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/setup/config"
@@ -33,6 +35,113 @@ func mustCreateFederationDatabase(t *testing.T, dbType test.DBType) (storage.Dat
 	return db, func() {
 		dbClose()
 	}
+}
+
+func TestUpdateRoomRemovedStateEvents(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, closeDB := mustCreateFederationDatabase(t, dbType)
+		defer closeDB()
+		ctx := context.Background()
+		const roomID = "!room:test"
+		join := types.JoinedHost{MemberEventID: "$join", ServerName: "later.example"}
+
+		_, err := db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, false, 0)
+		require.NoError(t, err)
+		hosts, err := db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+
+		_, err = db.UpdateRoom(ctx, roomID, nil, []string{join.MemberEventID}, nil, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Empty(t, hosts)
+
+		// A redelivered join must not restore a state event which a later
+		// processed event has already removed.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, []string{join.MemberEventID}, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Empty(t, hosts)
+
+		// State resolution can bring the join back, which also makes a later
+		// redelivery of it add the host.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+		_, err = db.UpdateRoom(ctx, roomID, nil, []string{join.MemberEventID}, nil, false, 0)
+		require.NoError(t, err)
+
+		newJoin := types.JoinedHost{MemberEventID: "$join2", ServerName: "later.example"}
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, nil, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{newJoin}, hosts)
+
+		// A state rewrite can activate the event again and removes hosts
+		// dropped by the rewrite.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join}, nil, nil, true, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, []string{newJoin.MemberEventID}, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+
+		// A state rewrite can keep an event removed too, but an event which was
+		// not removed is still added.
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{join, newJoin}, nil, []string{join.MemberEventID, newJoin.MemberEventID}, true, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{join}, hosts)
+
+		// A purge clears removed markers too.
+		require.NoError(t, db.PurgeRoom(ctx, roomID))
+		_, err = db.UpdateRoom(ctx, roomID, []types.JoinedHost{newJoin}, nil, []string{newJoin.MemberEventID}, false, 0)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{newJoin}, hosts)
+	})
+}
+
+func TestRestoreJoinedHostsIgnoresCoveredOutput(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, closeDB := mustCreateFederationDatabase(t, dbType)
+		defer closeDB()
+		streamDB, ok := db.(interface {
+			RestoreJoinedHosts(context.Context, string, []types.JoinedHost, string, uint64) error
+			UpdateRoomFromStream(context.Context, string, []types.JoinedHost, []string, []string, bool, uint64, string) ([]types.JoinedHost, error)
+			RewriteRoomFromStream(context.Context, string, string, []types.JoinedHost, uint64, string) ([]types.JoinedHost, error)
+		})
+		require.True(t, ok)
+		ctx := t.Context()
+		const roomID = "!restore:test"
+		const incarnation = "2027-01-01T00:00:00Z"
+		restored := types.JoinedHost{MemberEventID: "$restored", ServerName: "restored.example"}
+		old := types.JoinedHost{MemberEventID: "$old", ServerName: "old.example"}
+		newer := types.JoinedHost{MemberEventID: "$new", ServerName: "new.example"}
+		require.NoError(t, streamDB.RestoreJoinedHosts(ctx, roomID, []types.JoinedHost{restored}, incarnation, 10))
+		hosts, err := streamDB.UpdateRoomFromStream(ctx, roomID, []types.JoinedHost{old}, nil, nil, false, 9, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{restored}, hosts, "covered output must still receive the current destinations")
+		hosts, err = streamDB.RewriteRoomFromStream(ctx, roomID, "$rewrite", []types.JoinedHost{old}, 10, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{restored}, hosts)
+		_, err = streamDB.UpdateRoomFromStream(ctx, roomID, []types.JoinedHost{newer}, nil, nil, false, 11, incarnation)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []types.JoinedHost{restored, newer}, hosts)
+	})
 }
 
 func TestExpireEDUs(t *testing.T) {

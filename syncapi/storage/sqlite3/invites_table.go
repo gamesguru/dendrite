@@ -299,10 +299,11 @@ func (s *inviteEventsStatements) SelectMaxInviteID(
 	return
 }
 
-// SelectRoomsWithInvitesSince returns a list of room IDs that have invite events with stream position > since.
-func (s *inviteEventsStatements) SelectRoomsWithInvitesSince(
+// SelectRoomsWithInvitesInRange returns the rooms with an invite, or a retired
+// invite, for the user in the range (r.From, r.To].
+func (s *inviteEventsStatements) SelectRoomsWithInvitesInRange(
 	ctx context.Context, txn *sql.Tx,
-	targetUserID string, roomIDs []string, since types.StreamPosition,
+	targetUserID string, roomIDs []string, r types.Range,
 ) ([]string, error) {
 	// Build a set of candidate room IDs for fast lookup
 	candidateRooms := make(map[string]bool, len(roomIDs))
@@ -313,21 +314,21 @@ func (s *inviteEventsStatements) SelectRoomsWithInvitesSince(
 	// Query for all rooms with invites for this user since the position
 	// SQLite doesn't support ANY, so we query all and filter in Go
 	query := `SELECT DISTINCT room_id FROM syncapi_invite_events
-		WHERE target_user_id = ?  AND id > ?`
+		WHERE target_user_id = ? AND id > ? AND id <= ?`
 
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if txn == nil {
-		rows, err = s.db.QueryContext(ctx, query, targetUserID, since)
+		rows, err = s.db.QueryContext(ctx, query, targetUserID, r.From, r.To)
 	} else {
-		rows, err = txn.QueryContext(ctx, query, targetUserID, since)
+		rows, err = txn.QueryContext(ctx, query, targetUserID, r.From, r.To)
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithInvitesSince: rows.close() failed")
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectRoomsWithInvitesInRange: rows.close() failed")
 
 	var result []string
 	for rows.Next() {

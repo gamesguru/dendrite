@@ -63,9 +63,6 @@ const selectLatestEventNIDsForUpdateSQL = "" +
 const updateLatestEventNIDsSQL = "" +
 	"UPDATE roomserver_rooms SET latest_event_nids = $2, last_event_sent_nid = $3, state_snapshot_nid = $4 WHERE room_nid = $1"
 
-const updateStateSnapshotNIDSQL = "" +
-	"UPDATE roomserver_rooms SET state_snapshot_nid = $2 WHERE room_nid = $1"
-
 const selectRoomVersionsForRoomNIDsSQL = "" +
 	"SELECT room_nid, room_version FROM roomserver_rooms WHERE room_nid = ANY($1)"
 
@@ -90,6 +87,12 @@ const selectStateSnapshotsIncompleteSQL = "" +
 const markStateSnapshotsIncompleteSQL = "" +
 	"UPDATE roomserver_rooms SET state_snapshots_incomplete = TRUE WHERE room_nid = $1"
 
+const selectResyncRepairPendingSQL = "" +
+	"SELECT room_nid FROM roomserver_rooms WHERE resync_repair_pending = TRUE"
+
+const clearResyncRepairPendingSQL = "" +
+	"UPDATE roomserver_rooms SET resync_repair_pending = FALSE WHERE room_nid = $1"
+
 type roomStatements struct {
 	insertRoomNIDStmt                  *sql.Stmt
 	selectRoomNIDStmt                  *sql.Stmt
@@ -97,7 +100,6 @@ type roomStatements struct {
 	selectLatestEventNIDsStmt          *sql.Stmt
 	selectLatestEventNIDsForUpdateStmt *sql.Stmt
 	updateLatestEventNIDsStmt          *sql.Stmt
-	updateStateSnapshotNIDStmt         *sql.Stmt
 	selectRoomVersionsForRoomNIDsStmt  *sql.Stmt
 	selectRoomInfoStmt                 *sql.Stmt
 	bulkSelectRoomIDsStmt              *sql.Stmt
@@ -106,6 +108,8 @@ type roomStatements struct {
 	updateResyncStateNIDStmt           *sql.Stmt
 	selectStateSnapshotsIncompleteStmt *sql.Stmt
 	markStateSnapshotsIncompleteStmt   *sql.Stmt
+	selectResyncRepairPendingStmt      *sql.Stmt
+	clearResyncRepairPendingStmt       *sql.Stmt
 }
 
 func CreateRoomsTable(ctx context.Context, db *sql.DB) error {
@@ -117,6 +121,9 @@ func CreateRoomsTable(ctx context.Context, db *sql.DB) error {
 	m.AddMigrations(sqlutil.Migration{
 		Version: "roomserver: add resync_state_nid to rooms",
 		Up:      deltas.UpResyncStateNID,
+	}, sqlutil.Migration{
+		Version: "roomserver: flag resynced rooms for extremity repair",
+		Up:      deltas.UpResyncRepairPending,
 	})
 	m.AddMigrations(sqlutil.Migration{
 		Version: "roomserver: add state_snapshots_incomplete to rooms",
@@ -136,7 +143,6 @@ func PrepareRoomsTable(db *sql.DB) (tables.Rooms, error) {
 		{&s.selectLatestEventNIDsStmt, selectLatestEventNIDsSQL},
 		{&s.selectLatestEventNIDsForUpdateStmt, selectLatestEventNIDsForUpdateSQL},
 		{&s.updateLatestEventNIDsStmt, updateLatestEventNIDsSQL},
-		{&s.updateStateSnapshotNIDStmt, updateStateSnapshotNIDSQL},
 		{&s.selectRoomVersionsForRoomNIDsStmt, selectRoomVersionsForRoomNIDsSQL},
 		{&s.selectRoomInfoStmt, selectRoomInfoSQL},
 		{&s.bulkSelectRoomIDsStmt, bulkSelectRoomIDsSQL},
@@ -145,6 +151,8 @@ func PrepareRoomsTable(db *sql.DB) (tables.Rooms, error) {
 		{&s.updateResyncStateNIDStmt, updateResyncStateNIDSQL},
 		{&s.selectStateSnapshotsIncompleteStmt, selectStateSnapshotsIncompleteSQL},
 		{&s.markStateSnapshotsIncompleteStmt, markStateSnapshotsIncompleteSQL},
+		{&s.selectResyncRepairPendingStmt, selectResyncRepairPendingSQL},
+		{&s.clearResyncRepairPendingStmt, clearResyncRepairPendingSQL},
 	}.Prepare(db)
 }
 
@@ -246,17 +254,6 @@ func (s *roomStatements) UpdateLatestEventNIDs(
 	return err
 }
 
-func (s *roomStatements) UpdateStateSnapshotNID(
-	ctx context.Context,
-	txn *sql.Tx,
-	roomNID types.RoomNID,
-	stateSnapshotNID types.StateSnapshotNID,
-) error {
-	stmt := sqlutil.TxStmt(txn, s.updateStateSnapshotNIDStmt)
-	_, err := stmt.ExecContext(ctx, roomNID, int64(stateSnapshotNID))
-	return err
-}
-
 func (s *roomStatements) SelectRoomVersionsForRoomNIDs(
 	ctx context.Context, txn *sql.Tx, roomNIDs []types.RoomNID,
 ) (map[types.RoomNID]gomatrixserverlib.RoomVersion, error) {
@@ -354,5 +351,29 @@ func (s *roomStatements) SelectStateSnapshotsIncomplete(ctx context.Context, txn
 
 func (s *roomStatements) MarkStateSnapshotsIncomplete(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) error {
 	_, err := sqlutil.TxStmt(txn, s.markStateSnapshotsIncompleteStmt).ExecContext(ctx, int64(roomNID))
+	return err
+}
+
+func (s *roomStatements) SelectResyncRepairPending(ctx context.Context, txn *sql.Tx) ([]types.RoomNID, error) {
+	stmt := sqlutil.TxStmt(txn, s.selectResyncRepairPendingStmt)
+	rows, err := stmt.QueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CloseAndLogIfError(ctx, rows, "SelectResyncRepairPending: rows.close() failed")
+	var roomNIDs []types.RoomNID
+	for rows.Next() {
+		var roomNID int64
+		if err = rows.Scan(&roomNID); err != nil {
+			return nil, err
+		}
+		roomNIDs = append(roomNIDs, types.RoomNID(roomNID))
+	}
+	return roomNIDs, rows.Err()
+}
+
+func (s *roomStatements) ClearResyncRepairPending(ctx context.Context, txn *sql.Tx, roomNID types.RoomNID) error {
+	stmt := sqlutil.TxStmt(txn, s.clearResyncRepairPendingStmt)
+	_, err := stmt.ExecContext(ctx, int64(roomNID))
 	return err
 }

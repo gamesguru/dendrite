@@ -83,7 +83,7 @@ func TestOutputEventTimestampUpgrade(t *testing.T) {
 			_, err = db.ExecContext(ctx, `DELETE FROM syncapi_output_room_events`)
 			require.NoError(t, err)
 
-			_, err = tab.InsertEvent(ctx, nil, event, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
+			_, _, err = tab.InsertEvent(ctx, nil, event, nil, nil, nil, false, gomatrixserverlib.HistoryVisibilityShared)
 			require.NoError(t, err)
 			require.NoError(t, tab.UpdateEventJSON(ctx, nil, event.EventID(), event))
 			for _, backwards := range []bool{false, true} {

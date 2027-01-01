@@ -356,6 +356,12 @@ func (r *Backfiller) backfillViaFederation(ctx context.Context, req *api.Perform
 			res.ExcludedEvents = append(res.ExcludedEvents, eventID)
 		}
 	}
+	if len(unvalidated) > 0 {
+		res.RetryableEvents = make([]string, 0, len(unvalidated))
+		for eventID := range unvalidated {
+			res.RetryableEvents = append(res.RetryableEvents, eventID)
+		}
+	}
 	inResponse := make(map[string]struct{}, len(events))
 	for _, ev := range events {
 		inResponse[ev.EventID()] = struct{}{}
@@ -663,6 +669,10 @@ func (r *Backfiller) fetchAndStoreMissingEvents(ctx context.Context, roomVer gom
 
 // backfillRequester implements gomatrixserverlib.BackfillRequester.
 type backfillRequester struct {
+	// askedForState holds the events whose before-state was requested from
+	// federation because the local state denied them.
+	askedForState map[string]bool
+
 	db                storage.Database
 	fsAPI             federationAPI.RoomserverFederationAPI
 	querier           api.QuerySenderIDAPI
@@ -717,7 +727,67 @@ func newBackfillRequester(
 func (b *backfillRequester) StateIDsBeforeEvent(
 	ctx context.Context, targetEvent gomatrixserverlib.PDU,
 ) ([]string, error) {
-	return b.stateIDsBeforeEvent(ctx, targetEvent, 0)
+	ids, err := b.stateIDsBeforeEvent(ctx, targetEvent, 0)
+	if err != nil || b.askedForState[targetEvent.EventID()] ||
+		len(missingStateIDs(ids, targetEvent.AuthEventIDs())) == 0 ||
+		!b.stateDeniesEvent(ctx, targetEvent, ids) {
+		return ids, err
+	}
+	// The locally known state does not allow the event and lacks something the
+	// event cites. A stored snapshot can be wrong without failing the check in
+	// stateIDsFromStoredEvent, when the event it belongs to does not itself cite
+	// what is missing; the error only shows at a later event. Ask federation
+	// before dropping the event. Its descendants then roll forward from the
+	// answer, so one bad snapshot normally costs one request.
+	if len(b.askedForState) >= maxDeniedStateLookups {
+		return ids, nil
+	}
+	if b.askedForState == nil {
+		b.askedForState = make(map[string]bool)
+	}
+	b.askedForState[targetEvent.EventID()] = true
+	remoteIDs, remoteErr := b.stateIDsFromFederation(ctx, targetEvent, "local-state-denies-event")
+	if remoteErr != nil || len(remoteIDs) == 0 {
+		// stateIDsFromFederation caches successful responses, including an
+		// empty one. This path is falling back to local state, so keep the
+		// original local IDs cached instead of exposing the empty result.
+		b.eventIDToBeforeStateIDs[targetEvent.EventID()] = ids
+		return ids, nil
+	}
+	return remoteIDs, nil
+}
+
+// maxDeniedStateLookups bounds how many events of one backfill can have their
+// before-state fetched because the local state denies them, so that a batch of
+// events that really are unauthorized does not cost a request each.
+const maxDeniedStateLookups = 10
+
+// knownStateProvider answers with the given state IDs instead of working them out.
+type knownStateProvider struct {
+	gomatrixserverlib.StateProvider
+	ids []string
+}
+
+func (p knownStateProvider) StateIDsBeforeEvent(context.Context, gomatrixserverlib.PDU) ([]string, error) {
+	return p.ids, nil
+}
+
+// stateDeniesEvent reports whether the event is not allowed at the given state.
+// It is false if that could not be checked.
+func (b *backfillRequester) stateDeniesEvent(
+	ctx context.Context, event gomatrixserverlib.PDU, stateIDs []string,
+) bool {
+	lookupFailed := false
+	provider := backfillStateProvider{
+		StateProvider: knownStateProvider{StateProvider: b, ids: stateIDs},
+		lookupFailed:  &lookupFailed,
+	}
+	err := gomatrixserverlib.VerifyAuthRulesAtState(ctx, provider, event, true,
+		func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+			return b.querier.QueryUserIDForSender(ctx, roomID, senderID)
+		},
+	)
+	return err != nil && !lookupFailed && ctx.Err() == nil
 }
 
 // maxStateChainDepth bounds local ancestor resolution. A parent chain longer
@@ -818,6 +888,14 @@ func (b *backfillRequester) stateIDsBeforeEvent(
 	}
 
 FederationHit:
+	return b.stateIDsFromFederation(ctx, targetEvent, reason)
+}
+
+// stateIDsFromFederation asks the servers in the room for the state before an
+// event and remembers the answer. The reason is only logged.
+func (b *backfillRequester) stateIDsFromFederation(
+	ctx context.Context, targetEvent gomatrixserverlib.PDU, reason string,
+) ([]string, error) {
 	var lastErr error
 	logrus.WithFields(logrus.Fields{
 		"event_id": targetEvent.EventID(),

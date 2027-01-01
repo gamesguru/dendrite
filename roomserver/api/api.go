@@ -146,6 +146,11 @@ type QueryBulkStateContentAPI interface {
 	QueryBulkStateContent(ctx context.Context, req *QueryBulkStateContentRequest, res *QueryBulkStateContentResponse) error
 }
 
+// QueryMediaReferences asks which joined rooms reference an exact mxc:// URI.
+type QueryMediaReferencesAPI interface {
+	QueryMediaReferences(ctx context.Context, req *QueryMediaReferencesRequest, res *QueryMediaReferencesResponse) error
+}
+
 type QueryEventsAPI interface {
 	// QueryEventsByID queries a list of events by event ID for one room. If no room is specified, it will try to determine
 	// which room to use by querying the first events roomID.
@@ -283,6 +288,7 @@ type ClientRoomserverAPI interface {
 	InputRoomEventsAPI
 	QueryLatestEventsAndStateAPI
 	QueryBulkStateContentAPI
+	QueryMediaReferencesAPI
 	QueryEventsAPI
 	QuerySenderIDAPI
 	UserRoomPrivateKeyCreator
@@ -363,6 +369,9 @@ type ClientRoomserverAPI interface {
 	// InsertReportedRoom stores a room report (MSC4151).
 	InsertReportedRoom(ctx context.Context, roomID, reportingUserID, reason string) (int64, error)
 	QueryAdminRoomReports(ctx context.Context, from, limit uint64, backwards bool, userID, roomID string) ([]QueryAdminRoomReportsResponse, int64, error)
+	// InsertReportedUser stores a user report (MSC4260).
+	InsertReportedUser(ctx context.Context, targetUserID, reportingUserID, reason string) (int64, error)
+	QueryAdminUserReports(ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string) ([]QueryAdminUserReportsResponse, int64, error)
 	// QueryAnnotationExists reports whether the sender already has an
 	// unredacted annotation of the given event type and key on the target
 	// event, which the sender may then not send again (MSC2677). An

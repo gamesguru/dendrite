@@ -79,24 +79,14 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 
 		// if this room is not a space room, skip.
 		var roomType *string
-		create := stateEvent(ctx, querier, queuedRoom.RoomID, spec.MRoomCreate, "")
-		if create != nil {
-			var createContent gomatrixserverlib.CreateContent
-			err := json.Unmarshal(create.Content(), &createContent)
-			if err != nil {
-				util.GetLogger(ctx).WithError(err).WithField("create_content", create.Content()).Warn("failed to unmarshal m.room.create event")
-			}
-			if createContent.RoomType != "" {
-				roomType = &createContent.RoomType
-			}
-		}
+		var create, encryption *types.HeaderedEvent
+		roomExists := roomExists(ctx, querier, queuedRoom.RoomID)
 
 		// Collect rooms/events to send back (either locally or fetched via federation)
 		var discoveredChildEvents []fclient.RoomHierarchyStrippedEvent
 
 		// If we know about this room and the caller is authorized (joined/world_readable) then pull
 		// events locally
-		roomExists := roomExists(ctx, querier, queuedRoom.RoomID)
 		if !roomExists {
 			// attempt to query this room over federation, as either we've never heard of it before
 			// or we've left it and hence are not authorized (but info may be exposed regardless)
@@ -111,8 +101,45 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 				roomType = &spaceType
 			}
 		} else if authorised, isJoinedOrInvited, allowedRoomIDs := authorised(ctx, querier, walker.Caller, queuedRoom.RoomID, queuedRoom.ParentRoomID); authorised { //nolint:misspell
+			createTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomCreate, StateKey: ""}
+			encryptionTuple := gomatrixserverlib.StateKeyTuple{EventType: spec.MRoomEncryption, StateKey: ""}
+			// The create event determines whether this room is a space, so it is
+			// required for traversal. Encryption is optional MSC3266 metadata.
+			stateEvents, err := currentStateEvents(ctx, querier, queuedRoom.RoomID, createTuple)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					// This room was popped but not returned. Put it back and make
+					// it eligible for the next page attempt.
+					delete(processed, queuedRoom.RoomID)
+					unvisited = append(unvisited, queuedRoom)
+					break
+				}
+				return nil, inaccessible, nil, fmt.Errorf("failed to query create event for hierarchy room %s: %w", queuedRoom.RoomID, err)
+			}
+			create = stateEvents[createTuple]
+			stateEvents, err = currentStateEvents(ctx, querier, queuedRoom.RoomID, encryptionTuple)
+			if err != nil {
+				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Warn("failed to query hierarchy encryption metadata; continuing without it")
+			} else {
+				encryption = stateEvents[encryptionTuple]
+			}
+			if create != nil {
+				var createContent gomatrixserverlib.CreateContent
+				if err = json.Unmarshal(create.Content(), &createContent); err != nil {
+					util.GetLogger(ctx).WithError(err).WithField("create_content", create.Content()).Warn("failed to unmarshal m.room.create event")
+				}
+				if createContent.RoomType != "" {
+					roomType = &createContent.RoomType
+				}
+			}
+
 			// Get all `m.space.child` state events for this room
-			events, err := childReferences(ctx, querier, walker.SuggestedOnly, queuedRoom.RoomID)
+			events, childRoomType, err := childReferences(ctx, querier, walker.SuggestedOnly, queuedRoom.RoomID)
+			if roomType == nil {
+				// The metadata query may have failed; classify the room from
+				// the create event that childReferences read.
+				roomType = childRoomType
+			}
 			if err != nil {
 				util.GetLogger(ctx).WithError(err).WithField("room_id", queuedRoom.RoomID).Error("failed to extract references for room")
 				continue
@@ -126,12 +153,20 @@ func (querier *Queryer) QueryNextRoomHierarchyPage(ctx context.Context, walker r
 				continue
 			}
 
-			discoveredRooms = append(discoveredRooms, fclient.RoomHierarchyRoom{
+			hierarchyRoom := fclient.RoomHierarchyRoom{
 				PublicRoom:     *pubRoom,
 				RoomType:       roomType,
 				ChildrenState:  events,
 				AllowedRoomIDs: allowedRoomIDs,
-			})
+			}
+			// MSC3266 adds the room version and encryption algorithm.
+			if create != nil {
+				hierarchyRoom.RoomVersion = string(create.Version())
+			}
+			if encryption != nil {
+				hierarchyRoom.Encryption = gjson.GetBytes(encryption.Content(), "algorithm").Str
+			}
+			discoveredRooms = append(discoveredRooms, hierarchyRoom)
 			// don't walk children if the user is not joined/invited to the space
 			if !isJoinedOrInvited {
 				continue
@@ -400,21 +435,18 @@ func authorisedUser(ctx context.Context, querier *Queryer, clientCaller *userapi
 	return false, false, resultAllowedRoomIDs
 }
 
-// helper function to fetch a state event.
-func stateEvent(ctx context.Context, querier *Queryer, roomID spec.RoomID, evType, stateKey string) *types.HeaderedEvent {
+// currentStateEvents fetches the requested state tuples in one room-state query.
+func currentStateEvents(
+	ctx context.Context, querier *Queryer, roomID spec.RoomID, tuples ...gomatrixserverlib.StateKeyTuple,
+) (map[gomatrixserverlib.StateKeyTuple]*types.HeaderedEvent, error) {
 	var queryRes roomserver.QueryCurrentStateResponse
-	tuple := gomatrixserverlib.StateKeyTuple{
-		EventType: evType,
-		StateKey:  stateKey,
-	}
-	err := querier.QueryCurrentState(ctx, &roomserver.QueryCurrentStateRequest{
+	if err := querier.QueryCurrentState(ctx, &roomserver.QueryCurrentStateRequest{
 		RoomID:      roomID.String(),
-		StateTuples: []gomatrixserverlib.StateKeyTuple{tuple},
-	}, &queryRes)
-	if err != nil {
-		return nil
+		StateTuples: tuples,
+	}, &queryRes); err != nil {
+		return nil, err
 	}
-	return queryRes.StateEvents[tuple]
+	return queryRes.StateEvents, nil
 }
 
 // returns true if the current server is participating in the provided room.
@@ -498,11 +530,13 @@ func federatedRoomInfo(ctx context.Context, querier *Queryer, caller types.Devic
 }
 
 // references returns all child references pointing to or from this room.
-func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, roomID spec.RoomID) ([]fclient.RoomHierarchyStrippedEvent, error) {
+// It also returns the room type from the room's create event, if any.
+func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, roomID spec.RoomID) ([]fclient.RoomHierarchyStrippedEvent, *string, error) {
 	createTuple := gomatrixserverlib.StateKeyTuple{
 		EventType: spec.MRoomCreate,
 		StateKey:  "",
 	}
+	var spaceRoomType *string
 	var res roomserver.QueryCurrentStateResponse
 	err := querier.QueryCurrentState(context.Background(), &roomserver.QueryCurrentStateRequest{ //nolint:contextcheck
 		RoomID:         roomID.String(),
@@ -515,7 +549,7 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		},
 	}, &res)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// don't return any child refs if the room is not a space room
@@ -527,8 +561,14 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		}
 		roomType := createContent.RoomType
 		if roomType != spec.MSpace {
-			return []fclient.RoomHierarchyStrippedEvent{}, nil
+			var typ *string
+			if roomType != "" {
+				typ = &roomType
+			}
+			return []fclient.RoomHierarchyStrippedEvent{}, typ, nil
 		}
+		spaceType := spec.MSpace
+		spaceRoomType = &spaceType
 	}
 	delete(res.StateEvents, createTuple)
 
@@ -556,7 +596,7 @@ func childReferences(ctx context.Context, querier *Queryer, suggestedOnly bool, 
 		return el[i].OriginServerTS < el[j].OriginServerTS
 	})
 
-	return el, nil
+	return el, spaceRoomType, nil
 }
 
 // fetch public room information for provided room.

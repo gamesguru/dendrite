@@ -205,8 +205,8 @@ func (d *DatabaseTransaction) InviteEventsInRange(ctx context.Context, targetUse
 	return d.Invites.SelectInviteEventsInRange(ctx, d.txn, targetUserID, r)
 }
 
-func (d *DatabaseTransaction) RoomsWithInvitesSince(ctx context.Context, targetUserID string, roomIDs []string, since types.StreamPosition) ([]string, error) {
-	return d.Invites.SelectRoomsWithInvitesSince(ctx, d.txn, targetUserID, roomIDs, since)
+func (d *DatabaseTransaction) RoomsWithInvitesInRange(ctx context.Context, targetUserID string, roomIDs []string, r types.Range) ([]string, error) {
+	return d.Invites.SelectRoomsWithInvitesInRange(ctx, d.txn, targetUserID, roomIDs, r)
 }
 
 func (d *DatabaseTransaction) PeeksInRange(ctx context.Context, userID, deviceID string, r types.Range) (peeks []types.Peek, err error) {
@@ -843,6 +843,12 @@ func (d *DatabaseTransaction) GetUserUnreadNotificationCountsForRooms(ctx contex
 
 func (d *DatabaseTransaction) GetPresences(ctx context.Context, userIDs []string) ([]*types.PresenceInternal, error) {
 	return d.Presence.GetPresenceForUsers(ctx, d.txn, userIDs)
+}
+
+// ActivePresenceForUser restricts a complete sync to known shared members and
+// servers participating in its partial-state rooms.
+func (d *DatabaseTransaction) ActivePresenceForUser(ctx context.Context, since spec.Timestamp, userID string, partialServers []string) (map[string]*types.PresenceInternal, error) {
+	return d.Presence.GetActivePresenceForUser(ctx, d.txn, since, userID, partialServers)
 }
 
 func (d *DatabaseTransaction) PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {

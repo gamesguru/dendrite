@@ -1,9 +1,11 @@
 package sqlutil
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"sync"
+	"time"
 )
 
 // ExclusiveWriter serializes database writes on the calling goroutines.
@@ -34,4 +36,28 @@ func (w *ExclusiveWriter) Do(db *sql.DB, txn *sql.Tx, f func(txn *sql.Tx) error)
 	default:
 		return f(nil)
 	}
+}
+
+// DoContext waits for the writer only while ctx remains live.
+func (w *ExclusiveWriter) DoContext(ctx context.Context, db *sql.DB, txn *sql.Tx, f func(*sql.Tx) error) error {
+	if !w.initialized {
+		return errors.New("not initialized")
+	}
+	for !w.mu.TryLock() {
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db != nil && txn == nil {
+		return WithTransaction(db, f)
+	}
+	return f(txn)
 }

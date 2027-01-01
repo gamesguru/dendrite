@@ -74,6 +74,20 @@ func (n *Notifier) SetCurrentPosition(currPos types.StreamingToken) {
 	n.currPos = currPos
 }
 
+// OnStateRewrite replaces the room's joined users and wakes both the old
+// and new sets. A rewrite may restore or remove memberships without a
+// membership event of its own.
+func (n *Notifier) OnStateRewrite(roomID string, joinedUsers []string, posUpdate types.StreamingToken) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.currPos.ApplyUpdates(posUpdate)
+	n._removeEmptyUserStreams()
+	previous := n._joinedUsers(roomID)
+	delete(n.roomIDToJoinedUsers, roomID)
+	n.setUsersJoinedToRooms(map[string][]string{roomID: joinedUsers})
+	n._wakeupUsers(append(previous, joinedUsers...), n._peekingDevices(roomID), n.currPos)
+}
+
 // OnNewEvent is called when a new event is received from the room server. Must only be
 // Called from a single goroutine, to avoid races between updates which could set the
 // current sync position incorrectly.
@@ -85,7 +99,7 @@ func (n *Notifier) SetCurrentPosition(currPos types.StreamingToken) {
 // Typically a consumer supplies a posUpdate with the latest sync position for the
 // event type it handles, leaving other fields as 0.
 func (n *Notifier) OnNewEvent(
-	ev *rstypes.HeaderedEvent, roomID string, userIDs []string,
+	ctx context.Context, ev *rstypes.HeaderedEvent, roomID string, userIDs []string,
 	posUpdate types.StreamingToken,
 ) {
 	// update the current position then notify relevant /sync streams.
@@ -103,7 +117,7 @@ func (n *Notifier) OnNewEvent(
 		peekingDevicesToNotify := n._peekingDevices(ev.RoomID().String())
 		// If this is an invite, also add in the invitee to this list.
 		if ev.Type() == "m.room.member" && ev.StateKey() != nil {
-			targetUserID, err := n.rsAPI.QueryUserIDForSender(context.Background(), ev.RoomID(), spec.SenderID(*ev.StateKey()))
+			targetUserID, err := n.rsAPI.QueryUserIDForSender(ctx, ev.RoomID(), spec.SenderID(*ev.StateKey()))
 			if err != nil || targetUserID == nil {
 				log.WithError(err).WithField("event_id", ev.EventID()).Errorf(
 					"Notifier.OnNewEvent: Failed to find the userID for this event",
@@ -253,6 +267,14 @@ func (n *Notifier) OnNewNotificationData(
 	n._wakeupUsers([]string{userID}, nil, n.currPos)
 }
 
+// OnPendingPresence wakes a device that still has presence snapshots waiting
+// from an earlier response, without advancing the sync position.
+func (n *Notifier) OnPendingPresence(userID, deviceID string) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n._wakeupUserDevice(userID, []string{deviceID}, n.currPos)
+}
+
 func (n *Notifier) OnNewPresence(
 	ctx context.Context, posUpdate types.StreamingToken, userID string,
 ) {
@@ -357,6 +379,29 @@ func (n *Notifier) PartialStateSharedUsersForCandidates(ctx context.Context, use
 		}
 	}
 	return shared
+}
+
+// PartialStateServersForUser returns the server domains which can share
+// presence with a user while their room's membership remains incomplete.
+func (n *Notifier) PartialStateServersForUser(ctx context.Context, userID string) []string {
+	rooms := n.partialStateRoomServers(ctx)
+	n.lock.RLock()
+	defer n.lock.RUnlock()
+	seen := make(map[string]struct{})
+	for roomID, servers := range rooms {
+		users := n.roomIDToJoinedUsers[roomID]
+		if users == nil || !users.isIn(userID) {
+			continue
+		}
+		for _, server := range servers {
+			seen[server] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(seen))
+	for server := range seen {
+		result = append(result, server)
+	}
+	return result
 }
 
 // partialStateServerQuerier is implemented by the roomserver API, which can tell

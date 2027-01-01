@@ -73,9 +73,9 @@ type DatabaseTransaction interface {
 	GetBackwardTopologyPos(ctx context.Context, events []*rstypes.HeaderedEvent) (types.TopologyToken, error)
 	PositionInTopology(ctx context.Context, eventID string) (pos types.StreamPosition, spos types.StreamPosition, err error)
 	InviteEventsInRange(ctx context.Context, targetUserID string, r types.Range) (map[string]*rstypes.HeaderedEvent, map[string]*rstypes.HeaderedEvent, types.StreamPosition, error)
-	// RoomsWithInvitesSince returns a list of room IDs that have invite events for the user with stream position > since
+	// RoomsWithInvitesInRange returns the rooms with an invite, or a retired invite, for the user in the range (r.From, r.To].
 	// Used for incremental sync to filter rooms with invite changes
-	RoomsWithInvitesSince(ctx context.Context, targetUserID string, roomIDs []string, since types.StreamPosition) ([]string, error)
+	RoomsWithInvitesInRange(ctx context.Context, targetUserID string, roomIDs []string, r types.Range) ([]string, error)
 	PeeksInRange(ctx context.Context, userID, deviceID string, r types.Range) (peeks []types.Peek, err error)
 	RoomReceiptsAfter(ctx context.Context, roomIDs []string, streamPos types.StreamPosition) (types.StreamPosition, []types.OutputReceiptEvent, error)
 	// Per-connection receipt tracking for sliding sync (MSC4186)
@@ -168,6 +168,9 @@ type DatabaseTransaction interface {
 	// A row can be rewritten with identical counts.
 	GetUserNotificationRoomsAfter(ctx context.Context, userID string, after, upTo types.StreamPosition) ([]string, error)
 	GetPresences(ctx context.Context, userID []string) ([]*types.PresenceInternal, error)
+	// ActivePresenceForUser returns the presence of users active since the given time who share
+	// a room with the user, or whose server is one of partialServers.
+	ActivePresenceForUser(ctx context.Context, since spec.Timestamp, userID string, partialServers []string) (map[string]*types.PresenceInternal, error)
 	PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error)
 	ThreadRelations(ctx context.Context, roomID string, watermark types.StreamPosition, before types.TopologyToken, limit int) ([]types.ThreadRelation, error)
 	// RelationsInTopologicalRange returns a page of a parent's children, following relations
@@ -207,6 +210,14 @@ type Database interface {
 		addStateEventIDs []string, removeStateEventIDs []string, transactionID *api.TransactionID, excludeFromSync bool,
 		historyVisibility gomatrixserverlib.HistoryVisibility, purgePrevEventIDs ...string,
 	) (types.StreamPosition, error)
+	// WriteEventWithRewrite writes an output room event whose state rewrite is
+	// compared with the current state and applied under the same room-serialized
+	// transaction. It writes nothing and returns types.ErrStateEventsNotLoaded if
+	// addStateEvents lacks an event which the rewrite adds to the current state.
+	WriteEventWithRewrite(ctx context.Context, msg *api.OutputNewRoomEvent,
+		addStateEvents []*rstypes.HeaderedEvent, excludeFromSync bool,
+		purgePrevEventIDs ...string,
+	) (types.StreamPosition, error)
 	// WriteOldEvent classifies an old event inside the transaction that stores
 	// its stream and topology positions. The classifier runs again on retries.
 	// Classification failures are wrapped with tables.ErrEventSyncClassification
@@ -243,6 +254,8 @@ type Database interface {
 	// CurrentStateEventIDs returns the event IDs of a room's current state in
 	// the sync API, which is empty if the sync API has no state for the room.
 	CurrentStateEventIDs(ctx context.Context, roomID string) ([]string, error)
+	// HasStateDelta distinguishes a committed rewrite from a timeline-only copy.
+	HasStateDelta(ctx context.Context, eventID string) (bool, error)
 	// PurgeRoom entirely eliminates a room from the sync API, timeline, state and all.
 	PurgeRoom(ctx context.Context, roomID string) error
 	// DeleteRejectedEvents drops events that the roomserver found to be rejected after it had accepted them.

@@ -1,8 +1,10 @@
 package streams
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/gamesguru/gomatrixserverlib/spec"
 
@@ -62,7 +64,7 @@ func (p *ReceiptStreamProvider) IncrementalSync(
 	}
 
 	// Group receipts by room, so we can create one ClientEvent for every room
-	receiptsByRoom := make(map[[2]string][]types.OutputReceiptEvent)
+	receiptsByRoom := make(map[string][]types.OutputReceiptEvent)
 	for _, receipt := range receipts {
 		// skip ignored user events
 		if _, ok := req.IgnoredUsers.List[receipt.UserID]; ok {
@@ -72,12 +74,10 @@ func (p *ReceiptStreamProvider) IncrementalSync(
 		if receipt.Type == "m.read.private" && req.Device.UserID != receipt.UserID {
 			continue
 		}
-		key := [2]string{receipt.RoomID, receipt.ThreadID}
-		receiptsByRoom[key] = append(receiptsByRoom[key], receipt)
+		receiptsByRoom[receipt.RoomID] = append(receiptsByRoom[receipt.RoomID], receipt)
 	}
 
-	for key, receipts := range receiptsByRoom {
-		roomID := key[0]
+	for roomID, receipts := range receiptsByRoom {
 		// For a complete sync, make sure we're only including this room if
 		// that room was present in the joined rooms.
 		if from == 0 && !req.IsRoomPresent(roomID) {
@@ -89,36 +89,60 @@ func (p *ReceiptStreamProvider) IncrementalSync(
 			jr = types.NewJoinResponse()
 		}
 
-		ev := synctypes.ClientEvent{
-			Type: spec.MReceipt,
-		}
-		// Structure: eventID -> receiptType -> userID -> {ts}
-		// This allows m.read and m.read.private to be serialized separately
-		content := make(map[string]map[string]map[string]ReceiptTS)
-		for _, receipt := range receipts {
-			eventContent, ok := content[receipt.EventID]
-			if !ok {
-				eventContent = make(map[string]map[string]ReceiptTS)
-				content[receipt.EventID] = eventContent
+		for _, content := range receiptContents(receipts) {
+			ev := synctypes.ClientEvent{
+				Type: spec.MReceipt,
 			}
-			typeContent, ok := eventContent[receipt.Type]
-			if !ok {
-				typeContent = make(map[string]ReceiptTS)
-				eventContent[receipt.Type] = typeContent
+			ev.Content, err = json.Marshal(content)
+			if err != nil {
+				req.Log.WithError(err).Error("json.Marshal failed")
+				return from
 			}
-			typeContent[receipt.UserID] = ReceiptTS{TS: receipt.Timestamp, ThreadID: receipt.ThreadID}
+			jr.Ephemeral.Events = append(jr.Ephemeral.Events, ev)
 		}
-		ev.Content, err = json.Marshal(content)
-		if err != nil {
-			req.Log.WithError(err).Error("json.Marshal failed")
-			return from
-		}
-
-		jr.Ephemeral.Events = append(jr.Ephemeral.Events, ev)
 		req.Response.Rooms.Join[roomID] = jr
 	}
 
 	return lastPos
+}
+
+// receiptContent is the content of an m.receipt event, which maps
+// eventID -> receiptType -> userID -> {ts, thread_id}.
+type receiptContent map[string]map[string]map[string]ReceiptTS
+
+// receiptContents returns the contents of the receipt events to send for a room.
+// That is a single event wherever possible, as some clients only read the first
+// one. The format has no room for a user's receipts in different threads on the
+// same event, so only those go into further events. The unthreaded receipt comes
+// first, as MSC4102 prefers it, followed by the one for the main timeline.
+func receiptContents(receipts []types.OutputReceiptEvent) []receiptContent {
+	// In ascending order of precedence. Other threads are not in the list, so
+	// their index of -1 puts them last.
+	precedence := []string{"main", ""}
+	slices.SortStableFunc(receipts, func(a, b types.OutputReceiptEvent) int {
+		return cmp.Compare(slices.Index(precedence, b.ThreadID), slices.Index(precedence, a.ThreadID))
+	})
+
+	var contents []receiptContent
+	for _, receipt := range receipts {
+		i := slices.IndexFunc(contents, func(content receiptContent) bool {
+			_, taken := content[receipt.EventID][receipt.Type][receipt.UserID]
+			return !taken
+		})
+		if i == -1 {
+			i = len(contents)
+			contents = append(contents, receiptContent{})
+		}
+		content := contents[i]
+		if content[receipt.EventID] == nil {
+			content[receipt.EventID] = make(map[string]map[string]ReceiptTS)
+		}
+		if content[receipt.EventID][receipt.Type] == nil {
+			content[receipt.EventID][receipt.Type] = make(map[string]ReceiptTS)
+		}
+		content[receipt.EventID][receipt.Type][receipt.UserID] = ReceiptTS{TS: receipt.Timestamp, ThreadID: receipt.ThreadID}
+	}
+	return contents
 }
 
 type ReceiptMRead struct {

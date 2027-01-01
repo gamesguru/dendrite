@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"codefloe.com/pat-s/zendrite/roomserver/api"
+	"codefloe.com/pat-s/zendrite/roomserver/storage"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 	"codefloe.com/pat-s/zendrite/test"
 )
@@ -28,7 +29,7 @@ func TestAuthAgainstIncompleteStateSnapshot(t *testing.T) {
 			name = "ban in the snapshot still applies"
 		}
 		t.Run(name, func(t *testing.T) {
-			withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI) {
+			withResyncRoomserver(t, func(ctx context.Context, rsAPI api.RoomserverInternalAPI, _ storage.Database) {
 				alice := test.NewUser(t)
 				bob := test.NewUser(t)
 				room := test.NewRoom(t, alice)

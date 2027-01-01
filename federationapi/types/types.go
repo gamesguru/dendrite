@@ -6,7 +6,17 @@
 
 package types
 
-import "github.com/gamesguru/gomatrixserverlib/spec"
+import (
+	"errors"
+
+	"github.com/gamesguru/gomatrixserverlib/spec"
+)
+
+// ErrMembershipSnapshotOvertaken reports that a membership snapshot was
+// overtaken by room output, or that an operation belongs to an older room
+// output stream incarnation. A snapshot must be read again before it replaces
+// joined hosts; output from an older incarnation must not change them.
+var ErrMembershipSnapshotOvertaken = errors.New("room output advanced past membership snapshot")
 
 const MSigningKeyUpdate = "m.signing_key_update" // TODO: move to gomatrixserverlib
 

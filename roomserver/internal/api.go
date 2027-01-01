@@ -31,6 +31,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
@@ -79,6 +80,39 @@ type RoomserverInternalAPI struct {
 	joinedDuringPartialState sync.Map
 	unPartialStatedHooksMu   sync.Mutex
 	unPartialStatedHooks     []func(ctx context.Context, roomID string)
+}
+
+// QueryMembershipsAtOutputPosition holds the room update lock while reading
+// the committed membership and the output stream position. Room updates publish
+// their output before releasing this lock.
+func (r *RoomserverInternalAPI) QueryMembershipsAtOutputPosition(
+	ctx context.Context, roomID string,
+	streamPosition func(context.Context) (string, uint64, error),
+) (api.QueryMembershipsForRoomResponse, string, uint64, error) {
+	var response api.QueryMembershipsForRoomResponse
+	info, err := r.DB.RoomInfo(ctx, roomID)
+	if err != nil {
+		return response, "", 0, err
+	}
+	if info == nil {
+		return response, "", 0, fmt.Errorf("unknown room %s", roomID)
+	}
+	updater, err := r.DB.GetRoomUpdater(ctx, info)
+	if err != nil {
+		return response, "", 0, err
+	}
+	defer updater.Rollback() //nolint:errcheck
+	events, err := updater.JoinedMemberships(ctx)
+	if err != nil {
+		return response, "", 0, err
+	}
+	for _, event := range events {
+		response.JoinEvents = append(response.JoinEvents, synctypes.ToClientEventDefault(func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+			return updater.UserIDForSender(ctx, roomID, senderID)
+		}, event))
+	}
+	incarnation, sequence, err := streamPosition(ctx)
+	return response, incarnation, sequence, err
 }
 
 func NewRoomserverAPI(
@@ -237,6 +271,12 @@ func (r *RoomserverInternalAPI) SetFederationAPI(fsAPI fsAPI.RoomserverFederatio
 		RSAPI: r,
 	}
 
+	// Repair legacy resync state before starting the input consumer. Otherwise
+	// new events could be authorized against a damaged extremity snapshot while
+	// the repair races in the background.
+	if err := r.RepairResyncedRooms(r.ProcessContext.Context()); err != nil {
+		logrus.WithError(err).Panic("failed to repair resynced room state before input startup")
+	}
 	if err := r.Start(); err != nil {
 		logrus.WithError(err).Panic("failed to start roomserver input API")
 	}
@@ -495,6 +535,18 @@ func (r *RoomserverInternalAPI) QueryAdminRoomReports(
 	ctx context.Context, from, limit uint64, backwards bool, userID, roomID string,
 ) ([]api.QueryAdminRoomReportsResponse, int64, error) {
 	return r.DB.QueryAdminRoomReports(ctx, from, limit, backwards, userID, roomID)
+}
+
+// InsertReportedUser stores a user report (MSC4260).
+func (r *RoomserverInternalAPI) InsertReportedUser(ctx context.Context, targetUserID, reportingUserID, reason string) (int64, error) {
+	return r.DB.InsertReportedUser(ctx, targetUserID, reportingUserID, reason)
+}
+
+// QueryAdminUserReports lists user reports for the admin API (MSC4260).
+func (r *RoomserverInternalAPI) QueryAdminUserReports(
+	ctx context.Context, from, limit uint64, backwards bool, userID, targetUserID string,
+) ([]api.QueryAdminUserReportsResponse, int64, error) {
+	return r.DB.QueryAdminUserReports(ctx, from, limit, backwards, userID, targetUserID)
 }
 
 // MSC3706 Partial State Join methods.

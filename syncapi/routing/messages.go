@@ -1474,7 +1474,7 @@ func (r *messagesReq) fillForwardGap(ctx context.Context, firstEventPosition typ
 		}
 		tried[extremitiesKey(map[string][]string{extremityID: prevs})] = struct{}{}
 		r.forwardBackfillRounds++
-		pdus, bfErr := r.backfill(r.roomID, map[string][]string{extremityID: prevs}, forwardBackfillBatch)
+		pdus, retryable, bfErr := r.backfill(r.roomID, map[string][]string{extremityID: prevs}, forwardBackfillBatch)
 		if bfErr != nil {
 			if ctx.Err() != nil {
 				return filled, bfErr
@@ -1498,6 +1498,11 @@ func (r *messagesReq) fillForwardGap(ctx context.Context, firstEventPosition typ
 			return filled, bfErr
 		}
 		if len(pdus) == 0 {
+			if retryable {
+				// An event was withheld because it could not be verified yet;
+				// keep the gap open instead of caching it as unfillable.
+				return filled, errForwardBackfillIncomplete
+			}
 			// Every server answered with no events for this gap. Remember the
 			// answer so later requests move on to the next gap instead of asking
 			// about the same unfillable one forever.
@@ -1522,6 +1527,9 @@ func (r *messagesReq) fillForwardGap(ctx context.Context, firstEventPosition typ
 		// otherwise every /messages request repeats the whole federation
 		// round until the remote starts returning 429.
 		if !r.forwardGapAdvanced(ctx, extremityID, prevs) {
+			if retryable {
+				return filled, errForwardBackfillIncomplete
+			}
 			util.GetLogger(ctx).WithField("room_id", r.roomID).
 				WithField("extremity", extremityID).
 				WithField("missing_parents", prevs).
@@ -1706,9 +1714,7 @@ func (r *messagesReq) handleEmptyEventsSlice() (
 				util.GetLogger(r.ctx).WithError(err).Debug("Backfill found no events on the attempted servers")
 				return []*rstypes.HeaderedEvent{}, nil
 			}
-			// A transient failure must not look like the end of history: the
-			// client would stop paginating and never retry the extremity.
-			util.GetLogger(r.ctx).WithError(err).Warn("Backfill failed; returning an error so the client can retry")
+			// A transient failure must not look like the end of history.
 			return nil, err
 		}
 		if incomplete {
@@ -1862,46 +1868,45 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 					return nil, bfErr
 				}
 				util.GetLogger(r.ctx).WithError(bfErr).Warn("Backfill at backward extremity failed")
-			} else {
-				if incomplete {
-					return nil, errBackwardBackfillIncomplete
+			}
+			if incomplete {
+				return nil, errBackwardBackfillIncomplete
+			}
+			// Backfilled events come from federation and are not pre-filtered
+			// by the database query, so apply the client's filter here too.
+			pdus = filterHeaderedEvents(pdus, r.filter)
+			pagePositions, posErr := r.topologyDepths(r.ctx, streamEvents)
+			if posErr != nil {
+				return nil, posErr
+			}
+			pageEndDepth := int64(math.MaxInt64)
+			for _, ev := range streamEvents {
+				if depth := pagePositions[ev.EventID()]; depth < pageEndDepth {
+					pageEndDepth = depth
 				}
-				// Backfilled events come from federation and are not pre-filtered
-				// by the database query, so apply the client's filter here too.
-				pdus = filterHeaderedEvents(pdus, r.filter)
-				pagePositions, posErr := r.topologyDepths(r.ctx, streamEvents)
-				if posErr != nil {
-					return nil, posErr
+			}
+			onPage := make(map[string]struct{}, len(streamEvents))
+			for _, ev := range streamEvents {
+				onPage[ev.EventID()] = struct{}{}
+			}
+			// The page can exceed the limit by the gap events kept here. A
+			// client tolerates a long page, and dropping them would skip them.
+			backfilledPositions, posErr := r.topologyDepthsForEvents(r.ctx, pdus)
+			if posErr != nil {
+				return nil, posErr
+			}
+			for _, ev := range pdus {
+				if backfilledPositions[ev.EventID()] < pageEndDepth {
+					continue
 				}
-				pageEndDepth := int64(math.MaxInt64)
-				for _, ev := range streamEvents {
-					if depth := pagePositions[ev.EventID()]; depth < pageEndDepth {
-						pageEndDepth = depth
-					}
+				if _, duplicate := onPage[ev.EventID()]; duplicate {
+					continue
 				}
-				onPage := make(map[string]struct{}, len(streamEvents))
-				for _, ev := range streamEvents {
-					onPage[ev.EventID()] = struct{}{}
-				}
-				// The page can exceed the limit by the gap events kept here. A
-				// client tolerates a long page, and dropping them would skip them.
-				backfilledPositions, posErr := r.topologyDepthsForEvents(r.ctx, pdus)
-				if posErr != nil {
-					return nil, posErr
-				}
-				for _, ev := range pdus {
-					if backfilledPositions[ev.EventID()] < pageEndDepth {
-						continue
-					}
-					if _, duplicate := onPage[ev.EventID()]; duplicate {
-						continue
-					}
-					onPage[ev.EventID()] = struct{}{}
-					backfilledAbovePageEnd = append(backfilledAbovePageEnd, ev)
-				}
-				if len(backfilledAbovePageEnd) > 0 {
-					r.didBackfill = true
-				}
+				onPage[ev.EventID()] = struct{}{}
+				backfilledAbovePageEnd = append(backfilledAbovePageEnd, ev)
+			}
+			if len(backfilledAbovePageEnd) > 0 {
+				r.didBackfill = true
 			}
 			break
 		}
@@ -1986,8 +1991,9 @@ func (r *messagesReq) handleNonEmptyEventsSlice(streamEvents []types.StreamEvent
 
 // backfillBackwardUntilComplete follows newly exposed backward extremities
 // within one request, so a bounded federation batch does not leave the cursor
-// below an unresolved gap. It returns incomplete when the round limit is
-// reached, or a later batch cannot be fetched after an earlier one exposed a
+// below an unresolved gap, unless the gap cannot be filled: a round that does
+// not move the frontier ends the attempt and is not reported as incomplete. It
+// returns incomplete when the round limit is reached, or a later batch cannot be fetched after an earlier one exposed a
 // missing parent.
 func (r *messagesReq) backfillBackwardUntilComplete(
 	backwardExtremities map[string][]string, page []types.StreamEvent, limit int,
@@ -1996,33 +2002,36 @@ func (r *messagesReq) backfillBackwardUntilComplete(
 	// A later round can redact an event an earlier round returned, so apply
 	// the collected redactions to everything accumulated before returning.
 	defer func() { r.applyBackfilledRedactionsToHeadered(events) }()
+	var retryable bool
 	for round := 0; round < maxBackwardBackfillRounds; round++ {
-		batch, backfillErr := r.backfill(r.roomID, backwardExtremities, limit)
+		var roundRetryable bool
+		batch, roundRetryable, backfillErr := r.backfill(r.roomID, backwardExtremities, limit)
+		retryable = retryable || roundRetryable
 		if backfillErr != nil {
 			if incomplete && isTerminalBackfillFailure(backfillErr) {
-				return events, false, nil
+				return events, retryable, nil
 			}
 			if errors.Is(backfillErr, errBackwardBackfillFetch) && incomplete {
 				// Events fetched in an earlier round are already stored, but the
 				// gap remains open. Keep the cursor in place for a retry.
 				return events, true, nil
 			}
-			return nil, false, backfillErr
+			return nil, retryable, backfillErr
 		}
 		if len(batch) == 0 {
-			return events, incomplete, nil
+			return events, incomplete || retryable, nil
 		}
 		events = append(events, batch...)
 		incomplete, err = r.backfillBatchHasMissingParents(page, events)
 		if err != nil || !incomplete {
-			return events, false, err
+			return events, retryable, err
 		}
 		if round == maxBackwardBackfillRounds-1 {
 			return events, true, nil
 		}
 		backwardExtremities, err = r.snapshot.BackwardExtremitiesForRoom(r.ctx, r.roomID)
 		if err != nil {
-			return nil, false, err
+			return nil, retryable, err
 		}
 		backwardExtremities = r.reachableBackwardExtremities(backwardExtremities)
 		if len(backwardExtremities) == 0 {
@@ -2031,16 +2040,20 @@ func (r *messagesReq) backfillBackwardUntilComplete(
 			return events, true, nil
 		}
 		if key := extremitiesKey(backwardExtremities); key == prevKey {
-			// The round stored events but the frontier did not move; repeating
-			// it would refetch the same batch.
+			// The frontier did not move, for example because the missing events
+			// fail authorization. Repeating the round would only refetch the
+			// same batch, so an empty page must be allowed to end instead of
+			// answering 429 forever. A retryable withheld event keeps the page
+			// incomplete so the cursor does not move past it.
 			util.GetLogger(r.ctx).WithField("room_id", r.roomID).
-				Warn("backfillBackwardUntilComplete: no progress, stopping")
-			return events, true, nil
+				WithField("retryable", retryable).
+				Warn("backfillBackwardUntilComplete: no progress, returning history with a gap")
+			return events, retryable, nil
 		} else {
 			prevKey = key
 		}
 	}
-	return events, incomplete, nil
+	return events, incomplete || retryable, nil
 }
 
 // extremitiesKey returns a stable identity for a backward extremity map.
@@ -2327,11 +2340,13 @@ func filterHeaderedEvents(events []*rstypes.HeaderedEvent, filter *synctypes.Roo
 // event, or if there is no remote homeserver to contact.
 // Returns an error if there was an issue with retrieving the list of servers in
 // the room or sending the request.
-func (r *messagesReq) backfill(roomID string, backwardsExtremities map[string][]string, limit int) ([]*rstypes.HeaderedEvent, error) {
+func (r *messagesReq) backfill(roomID string, backwardsExtremities map[string][]string, limit int) ([]*rstypes.HeaderedEvent, bool, error) {
 	if r.backfilledRedactedEvents == nil {
 		r.backfilledRedactedEvents = make(map[string]*rstypes.HeaderedEvent)
 	}
-	return backfillEvents(r.ctx, r.rsAPI, r.db, r.cfg.Matrix.ServerName, r.device.UserDomain(), roomID, backwardsExtremities, limit, r.backfilledRedactedEvents)
+	var status backfillStatus
+	events, err := backfillEventsTracked(r.ctx, r.rsAPI, r.db, r.cfg.Matrix.ServerName, r.device.UserDomain(), roomID, backwardsExtremities, limit, r.backfilledRedactedEvents, &status)
+	return events, status.retryable, err
 }
 
 func (r *messagesReq) applyBackfilledRedactions(events []types.StreamEvent) {
@@ -2373,7 +2388,22 @@ func backfillEvents(
 	ctx context.Context, rsAPI api.SyncRoomserverAPI, db storage.Database,
 	serverName, virtualHost spec.ServerName,
 	roomID string, backwardsExtremities map[string][]string, limit int,
+) ([]*rstypes.HeaderedEvent, error) {
+	return backfillEventsTracked(ctx, rsAPI, db, serverName, virtualHost, roomID, backwardsExtremities, limit, nil, nil)
+}
+
+type backfillStatus struct {
+	// retryable is set when the roomserver withheld an event because it could
+	// not verify it yet, so the cursor must not move past its gap.
+	retryable bool
+}
+
+func backfillEventsTracked(
+	ctx context.Context, rsAPI api.SyncRoomserverAPI, db storage.Database,
+	serverName, virtualHost spec.ServerName,
+	roomID string, backwardsExtremities map[string][]string, limit int,
 	redactedTargets map[string]*rstypes.HeaderedEvent,
+	status *backfillStatus,
 ) ([]*rstypes.HeaderedEvent, error) {
 	// Finish the backfill even if the client goes away, so the events are stored.
 	ctx = context.WithoutCancel(ctx)
@@ -2410,6 +2440,9 @@ func backfillEvents(
 	}
 	if len(res.Events) > 0 {
 		defaultTerminalBackfillCache.forget(cacheKey)
+	}
+	if status != nil {
+		status.retryable = len(res.RetryableEvents) > 0
 	}
 	if len(res.ExcludedEvents) > 0 {
 		// The events were stored but deliberately left out of the response.

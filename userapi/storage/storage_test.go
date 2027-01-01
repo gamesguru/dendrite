@@ -1108,6 +1108,66 @@ func TestDeviceKeysStreamIDGeneration(t *testing.T) {
 	})
 }
 
+func TestRefreshLocalDeviceKeys(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, clean := mustCreateKeyDatabase(t, dbType)
+		defer clean()
+		alice := "@alice:TestRefreshLocalDeviceKeys"
+
+		msgs := []api.DeviceMessage{
+			{
+				Type: api.TypeDeviceKeyUpdate,
+				DeviceKeys: &api.DeviceKeys{
+					DeviceID: "AAA", UserID: alice, DisplayName: "phone", KeyJSON: []byte(`{"key":"old"}`),
+				},
+			},
+			{
+				Type: api.TypeDeviceKeyUpdate,
+				DeviceKeys: &api.DeviceKeys{
+					DeviceID: "BBB", UserID: alice, DisplayName: "tablet", KeyJSON: []byte(`{"key":"tablet"}`),
+				},
+			},
+		}
+		MustNotError(t, db.StoreLocalDeviceKeys(ctx, msgs))
+
+		// Replace AAA's keys and delete BBB, leaving stale state which a later
+		// refresh must neither overwrite nor bring back.
+		replacement := []api.DeviceMessage{{
+			Type: api.TypeDeviceKeyUpdate,
+			DeviceKeys: &api.DeviceKeys{
+				DeviceID: "AAA", UserID: alice, DisplayName: "new phone", KeyJSON: []byte(`{"key":"new"}`),
+			},
+		}}
+		MustNotError(t, db.StoreLocalDeviceKeys(ctx, replacement))
+		MustNotError(t, db.DeleteDeviceKeys(ctx, alice, []gomatrixserverlib.KeyID{"BBB"}))
+
+		keys, err := db.RefreshLocalDeviceKeys(ctx, alice, []string{"AAA", "BBB", "MISSING"})
+		MustNotError(t, err)
+		if len(keys) != 1 {
+			t.Fatalf("RefreshLocalDeviceKeys: got %d keys, want 1", len(keys))
+		}
+		got := keys[0]
+		if got.DeviceID != "AAA" || string(got.KeyJSON) != `{"key":"new"}` || got.DisplayName != "new phone" {
+			t.Fatalf("RefreshLocalDeviceKeys: got device %q, display name %q, keys %s", got.DeviceID, got.DisplayName, got.KeyJSON)
+		}
+		if got.StreamID != 4 {
+			t.Fatalf("RefreshLocalDeviceKeys: got stream ID %d, want 4", got.StreamID)
+		}
+
+		allKeys, err := db.DeviceKeysForUser(ctx, alice, nil, true)
+		MustNotError(t, err)
+		if len(allKeys) != 1 || allKeys[0].DeviceID != "AAA" || allKeys[0].StreamID != 4 || string(allKeys[0].KeyJSON) != `{"key":"new"}` {
+			t.Fatalf("deleted device was restored or current keys changed: %+v", allKeys)
+		}
+
+		keys, err = db.RefreshLocalDeviceKeys(ctx, alice, nil)
+		MustNotError(t, err)
+		if len(keys) != 0 {
+			t.Fatalf("RefreshLocalDeviceKeys with no device IDs returned %d keys, want 0", len(keys))
+		}
+	})
+}
+
 func TestOneTimeKeys(t *testing.T) {
 	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
 		db, clean := mustCreateKeyDatabase(t, dbType)

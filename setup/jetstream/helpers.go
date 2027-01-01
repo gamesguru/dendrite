@@ -175,6 +175,13 @@ func redeliveryDelay(msg *nats.Msg) time.Duration {
 	return redeliveryBackoff(attempts)
 }
 
+// Redelivered reports whether msg was delivered before. The consumer may then
+// already have processed messages which come after it in the stream.
+func Redelivered(msg *nats.Msg) bool {
+	meta, err := msg.Metadata()
+	return err == nil && meta.NumDelivered > 1
+}
+
 // redeliveryBackoff doubles the base delay once per attempt, up to the cap.
 func redeliveryBackoff(attempts uint64) time.Duration {
 	delay := redeliveryBaseDelay

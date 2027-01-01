@@ -10,11 +10,13 @@ package input
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/getsentry/sentry-go"
 	"github.com/matrix-org/util"
+	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 
 	"codefloe.com/pat-s/zendrite/internal"
@@ -24,6 +26,241 @@ import (
 	"codefloe.com/pat-s/zendrite/roomserver/storage/shared"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
 )
+
+var errPublishedState = errors.New("downloaded state output may already have been published")
+
+// InstallDownloadedState fills missing state keys under the room updater.
+// The notification is an output-only carrier. Storing it as a new event would
+// make the next client event depend on a predecessor that peers cannot auth.
+func (r *Inputer) InstallDownloadedState(
+	ctx context.Context, roomInfo *types.RoomInfo, notification *types.HeaderedEvent, responses []api.DownloadedState,
+) (err error) {
+	producer := r.OutputProducer
+	stream, err := producer.JetStream.StreamInfo(producer.Topic, nats.Context(ctx))
+	if err != nil {
+		return fmt.Errorf("read repair output limits: %w", err)
+	}
+	limit := r.NATSClient.MaxPayload()
+	if stream.Config.MaxMsgSize > 0 {
+		limit = min(limit, int64(stream.Config.MaxMsgSize))
+	}
+
+	// SetLatestEvents updates its RoomInfo immediately. Keep that update
+	// private until the transaction has actually committed.
+	info := &types.RoomInfo{RoomNID: roomInfo.RoomNID, RoomVersion: roomInfo.RoomVersion}
+	info.SetStateSnapshotNID(roomInfo.StateSnapshotNID())
+	updater, err := r.DB.GetRoomUpdater(ctx, info)
+	if err != nil {
+		return err
+	}
+	var publishing, succeeded bool
+	defer func() {
+		sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+		if succeeded && err == nil {
+			roomInfo.SetStateSnapshotNID(info.StateSnapshotNID())
+			roomInfo.SetIsStub(false)
+		} else if publishing && err != nil {
+			err = errors.Join(errPublishedState, err)
+		}
+	}()
+	err = updater.WithRepairTransaction(func(tx *shared.RoomUpdater) error {
+		return r.applyDownloadedState(ctx, tx, info, notification, responses, limit, &publishing)
+	})
+	succeeded = err == nil
+	return err
+}
+
+func (r *Inputer) applyDownloadedState(
+	ctx context.Context,
+	updater *shared.RoomUpdater,
+	roomInfo *types.RoomInfo,
+	notification *types.HeaderedEvent,
+	responses []api.DownloadedState,
+	limit int64,
+	publishing *bool,
+) error {
+	// Read, merge and install the downloaded state under the same room
+	// updater ordering, so a newer committed value is never replaced and no
+	// second database connection is needed while the updater holds one.
+	// Keep the order of the queried extremities when combining their state.
+	byAnchor := make(map[string][]types.StateEntry, len(responses))
+	var downloaded []types.StateEntry
+	for _, response := range responses {
+		if len(response.EventIDs) == 0 {
+			continue
+		}
+		entries, loadErr := updater.StateEntriesForEventIDs(ctx, response.EventIDs, true)
+		if loadErr != nil {
+			return fmt.Errorf("load downloaded state at %s: %w", response.Anchor, loadErr)
+		}
+		byAnchor[response.Anchor] = entries
+		downloaded = append(downloaded, missingStateEntries(downloaded, entries)...)
+	}
+
+	latest := updater.LatestEvents()
+	if len(latest) == 0 {
+		return fmt.Errorf("room %s has no latest events", notification.RoomID())
+	}
+	resolver := state.NewStateResolution(updater, roomInfo, r.Queryer)
+	current, err := resolver.LoadStateAtSnapshot(ctx, updater.CurrentStateSnapshotNID())
+	if err != nil {
+		return err
+	}
+	missing := missingStateEntries(current, downloaded)
+	if len(missing) > 0 {
+		current = types.DeduplicateStateEntries(append(current, missing...))
+	}
+	// Membership changes are staged in the transaction to obtain the exact
+	// invite outputs. A rejected batch rolls them all back.
+	updates, _, err := r.updateMemberships(ctx, updater, nil, current)
+	if err != nil {
+		return err
+	}
+	// Send the full state even when this download filled no keys: a
+	// downstream component may have lost its copy of the room.
+	u := latestEventsUpdater{
+		ctx: ctx, updater: updater, latest: latest, added: current,
+		event: notification.PDU, lastEventIDSent: updater.LastEventIDSent(),
+		rewritesState: true, sendAsServer: api.DoNotSendToOtherServers,
+		historyVisibility: gomatrixserverlib.HistoryVisibilityJoined,
+	}
+	output, err := u.makeOutputNewRoomEvent()
+	if err != nil {
+		return err
+	}
+	messages, err := r.OutputProducer.PrepareRepair(notification.RoomID().String(), append(updates, *output), limit)
+	if err != nil {
+		return err
+	}
+
+	// Repair the before-state of the current extremities. Events may have been
+	// added while the state was fetched, so an extremity no longer needs to be
+	// the exact anchor we asked about: it can descend from one. Keep each
+	// branch tied to its own response so sibling state is not grafted onto it.
+	anchorDepth := make(map[string]int64, len(byAnchor))
+	if len(byAnchor) > 0 {
+		anchorIDs := make([]string, 0, len(byAnchor))
+		for anchor := range byAnchor {
+			anchorIDs = append(anchorIDs, anchor)
+		}
+		anchorEvents, loadErr := updater.EventsFromIDs(ctx, roomInfo, anchorIDs)
+		if loadErr != nil {
+			return fmt.Errorf("load downloaded state anchors: %w", loadErr)
+		}
+		for _, event := range anchorEvents {
+			if _, ok := byAnchor[event.EventID()]; ok {
+				anchorDepth[event.EventID()] = event.Depth()
+			}
+		}
+	}
+	var minAnchorDepth int64
+	haveAnchorDepth := false
+	for _, depth := range anchorDepth {
+		if !haveAnchorDepth || depth < minAnchorDepth {
+			minAnchorDepth, haveAnchorDepth = depth, true
+		}
+	}
+	for _, extremity := range latest {
+		if !haveAnchorDepth {
+			break
+		}
+		reachable, walkErr := downloadedStateAnchors(
+			ctx, updater, roomInfo, extremity.EventID, anchorDepth, minAnchorDepth,
+		)
+		if walkErr != nil {
+			return walkErr
+		}
+		var entries []types.StateEntry
+		for _, response := range responses {
+			if _, ok := reachable[response.Anchor]; !ok {
+				continue
+			}
+			entries = append(entries, missingStateEntries(entries, byAnchor[response.Anchor])...)
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		branch := []types.StateAtEventAndReference{extremity}
+		if _, _, err = repairExtremityState(ctx, updater, &resolver, roomInfo.RoomNID, branch, entries); err != nil {
+			return err
+		}
+	}
+	snapshot := updater.CurrentStateSnapshotNID()
+	if len(missing) > 0 {
+		snapshot, err = updater.AddState(ctx, roomInfo.RoomNID, current)
+		if err != nil {
+			return err
+		}
+	}
+	last, err := updater.StateAtEventIDs(ctx, []string{updater.LastEventIDSent()})
+	if err != nil {
+		return err
+	}
+	if len(last) != 1 {
+		return fmt.Errorf("missing last sent event in room %s", notification.RoomID())
+	}
+	if err = updater.SetLatestEvents(roomInfo.RoomNID, latest, last[0].EventNID, snapshot); err != nil {
+		return err
+	}
+	for i, msg := range messages {
+		*publishing = true
+		if _, err = r.OutputProducer.JetStream.PublishMsg(msg); err != nil {
+			// JetStream 10054 is a definite message-size rejection. Only a
+			// rejection of the first message rules out partial publication.
+			var apiErr *nats.APIError
+			if errors.Is(err, nats.ErrMaxPayload) || (errors.As(err, &apiErr) && apiErr.ErrorCode == 10054) {
+				*publishing = i > 0
+				return errors.Join(nats.ErrMaxPayload, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// downloadedStateAnchors returns the downloaded state anchors among the
+// ancestors of eventID. It stops at anchors and below the shallowest anchor,
+// since no event there can descend from one.
+func downloadedStateAnchors(
+	ctx context.Context,
+	updater *shared.RoomUpdater,
+	roomInfo *types.RoomInfo,
+	eventID string,
+	anchors map[string]int64,
+	minAnchorDepth int64,
+) (map[string]struct{}, error) {
+	seen := map[string]struct{}{eventID: {}}
+	queue := []string{eventID}
+	found := make(map[string]struct{})
+	for len(queue) > 0 {
+		events, err := updater.EventsFromIDs(ctx, roomInfo, queue)
+		if err != nil {
+			return nil, fmt.Errorf("updater.EventsFromIDs: %w", err)
+		}
+		queue = nil
+		for _, event := range events {
+			if _, ok := anchors[event.EventID()]; ok {
+				found[event.EventID()] = struct{}{}
+				continue
+			}
+			if event.Depth() <= minAnchorDepth {
+				continue
+			}
+			for _, prevID := range event.PrevEventIDs() {
+				if _, ok := anchors[prevID]; ok {
+					found[prevID] = struct{}{}
+					continue
+				}
+				if _, ok := seen[prevID]; ok {
+					continue
+				}
+				seen[prevID] = struct{}{}
+				queue = append(queue, prevID)
+			}
+		}
+	}
+	return found, nil
+}
 
 // updateLatestEvents updates the list of latest events for this room in the database and writes the
 // event to the output log.
@@ -241,6 +478,64 @@ func reconcileStateEpoch(ownKey types.StateKeyTuple, eventIsStateEvent bool, rem
 	return keepRemoved, keepAdded
 }
 
+// applyOwnKeyChange stores a state snapshot that is the current snapshot with
+// the triggering event's own state-key change applied, as decided by
+// reconcileStateEpoch. When there is nothing to apply the current snapshot is
+// returned unchanged.
+func (u *latestEventsUpdater) applyOwnKeyChange(
+	ctx context.Context, roomState *state.StateResolution, removed, added []types.StateEntry,
+) (types.StateSnapshotNID, error) {
+	if len(removed) == 0 && len(added) == 0 {
+		return u.oldStateNID, nil
+	}
+
+	// HAMT deltas replace entries by key, so when every removed key is replaced
+	// by an added entry the change can be stored as one delta.
+	replaced := make(map[types.StateKeyTuple]struct{}, len(added))
+	for _, e := range added {
+		replaced[e.StateKeyTuple] = struct{}{}
+	}
+	appendOnly := true
+	for _, e := range removed {
+		if _, ok := replaced[e.StateKeyTuple]; !ok {
+			appendOnly = false
+			break
+		}
+	}
+	// AddStateDelta may filter its changed entries in place, so hand it a copy.
+	delta := append([]types.StateEntry(nil), added...)
+
+	if appendOnly {
+		stateNID, err := u.updater.AddStateDelta(ctx, u.roomInfo.RoomNID, u.oldStateNID, delta)
+		if err == nil {
+			return stateNID, nil
+		}
+		if !errors.Is(err, types.ErrNoStateHAMT) {
+			return 0, fmt.Errorf("u.updater.AddStateDelta: %w", err)
+		}
+		// The previous snapshot predates HAMT storage, so fall back to
+		// rebuilding the full state below.
+	}
+
+	// A delta cannot drop a key outright, so rebuild the full resulting state.
+	current, err := roomState.LoadStateAtSnapshot(ctx, u.oldStateNID)
+	if err != nil {
+		return 0, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", err)
+	}
+	drop := make(map[types.StateKeyTuple]struct{}, len(removed))
+	for _, e := range removed {
+		drop[e.StateKeyTuple] = struct{}{}
+	}
+	full := make([]types.StateEntry, 0, len(current)+len(delta))
+	for _, e := range current {
+		if _, ok := drop[e.StateKeyTuple]; !ok {
+			full = append(full, e)
+		}
+	}
+	full = append(full, delta...)
+	return u.updater.AddState(ctx, u.roomInfo.RoomNID, types.DeduplicateStateEntries(full))
+}
+
 // removesCollateralMembers reports whether the removed state delta drops a
 // membership event for a state key other than ownKey (the triggering event's
 // own state-key tuple). After a partial-state resync a single event never
@@ -397,8 +692,14 @@ func (u *latestEventsUpdater) latestState() error {
 
 				// Keep the current (resync-authoritative) state snapshot, but
 				// still apply the triggering event's own state-key change so
-				// its membership row is not left frozen.
-				u.newStateNID = u.oldStateNID
+				// its membership row is not left frozen. The change must land
+				// in the stored snapshot as well as the output delta: soft-fail
+				// auth checks read the snapshot, so a join reported downstream
+				// but missing here leaves the sender "not in room" (#535).
+				u.newStateNID, err = u.applyOwnKeyChange(ctx, &roomState, keepRemoved, keepAdded)
+				if err != nil {
+					return fmt.Errorf("u.applyOwnKeyChange: %w", err)
+				}
 				u.removed = keepRemoved
 				u.added = keepAdded
 				return nil

@@ -38,15 +38,14 @@ func GetUserDevices(
 		}
 	}
 
+	// Only the cross-signing keys are needed: the device keys already include
+	// their signatures.
 	sigReq := &api.QuerySignaturesRequest{
 		TargetIDs: map[string][]gomatrixserverlib.KeyID{
 			userID: {},
 		},
 	}
 	sigRes := &api.QuerySignaturesResponse{}
-	for _, dev := range res.Devices {
-		sigReq.TargetIDs[userID] = append(sigReq.TargetIDs[userID], gomatrixserverlib.KeyID(dev.DeviceID))
-	}
 	keyAPI.QuerySignatures(req.Context(), sigReq, sigRes)
 
 	response := fclient.RespUserDevices{
@@ -75,29 +74,11 @@ func GetUserDevices(
 			displayName = gjson.GetBytes(dev.DeviceKeys.KeyJSON, "unsigned.device_display_name").Str
 		}
 
-		device := fclient.RespUserDevice{
+		response.Devices = append(response.Devices, fclient.RespUserDevice{
 			DeviceID:    dev.DeviceID,
 			DisplayName: displayName,
 			Keys:        key,
-		}
-
-		if targetUser, ok := sigRes.Signatures[userID]; ok {
-			if targetKey, ok := targetUser[gomatrixserverlib.KeyID(dev.DeviceID)]; ok {
-				for sourceUserID, forSourceUser := range targetKey {
-					for sourceKeyID, sourceKey := range forSourceUser {
-						if device.Keys.Signatures == nil {
-							device.Keys.Signatures = map[string]map[gomatrixserverlib.KeyID]spec.Base64Bytes{}
-						}
-						if _, ok := device.Keys.Signatures[sourceUserID]; !ok {
-							device.Keys.Signatures[sourceUserID] = map[gomatrixserverlib.KeyID]spec.Base64Bytes{}
-						}
-						device.Keys.Signatures[sourceUserID][sourceKeyID] = sourceKey
-					}
-				}
-			}
-		}
-
-		response.Devices = append(response.Devices, device)
+		})
 	}
 
 	return util.JSONResponse{

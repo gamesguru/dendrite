@@ -8,7 +8,10 @@ package input
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -154,6 +157,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 	var newlyRejected []string
 	var newlyAccepted []*acceptedWindowEvent
 	recomputed := false
+	recomputeIncomplete := false
 	if len(anchorStateIDs) > 0 {
 		var skipped []string
 		recomputed, skipped, newlyRejected, newlyAccepted, err = r.recomputeStateSinceJoin(ctx, updater, &roomState, roomInfo, anchorStateIDs)
@@ -168,6 +172,7 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 				Warn("Could not recompute the state of every event received during the partial state; using the fetched state")
 			recomputed = false
 		}
+		recomputeIncomplete = !recomputed
 	}
 	var oldStateEntries []types.StateEntry
 	oldStateEntries, err = roomState.LoadStateAtSnapshot(ctx, oldStateNID)
@@ -385,12 +390,46 @@ func (r *Inputer) UpdateStateAfterResync(ctx context.Context, roomID string, sta
 		return false, nil, fmt.Errorf("updater.SetLatestEvents: %w", err)
 	}
 
+	// The resync only replaces the room's current state. The latest events still
+	// carry the partial state they were stored with, and every later event's
+	// state is calculated from them, so fill in what they are missing.
+	// Otherwise each recalculation drops resync-only members again.
+	// When the snapshot was computed from the latest events, recomputeStateSinceJoin
+	// already gave each of them its state with the full room state, and the fetched
+	// state would only bring back what that recomputation replaced or rejected.
+	var repairSkipped int
+	if !computedFromLatest {
+		// The updater's latest events still carry the state NIDs they had when it
+		// was opened; recomputeStateSinceJoin may have stored new ones since.
+		var current []types.StateAtEventAndReference
+		current, err = refreshLatestEventStates(ctx, updater, latestEvents)
+		if err != nil {
+			return false, nil, err
+		}
+		var repaired int
+		repaired, repairSkipped, err = repairExtremityState(ctx, updater, &roomState, roomInfo.RoomNID, current, stateEntries)
+		if err != nil {
+			return false, nil, fmt.Errorf("repairExtremityState: %w", err)
+		}
+		if repaired > 0 {
+			logger.WithField("repaired_extremities", repaired).Info("Filled in partial state at forward extremities")
+		}
+	}
+
 	// MSC3706 State Epoch Fix: Record the state snapshot NID after resync completes.
 	// This marks the current state as the "authoritative" state from the partial state resync.
 	// When processing events later, we use this to detect and suppress state regressions
 	// caused by out-of-order events that reference older positions in the DAG.
 	if err = updater.UpdateResyncStateNID(roomInfo.RoomNID, newStateNID); err != nil {
 		return false, nil, fmt.Errorf("updater.UpdateResyncStateNID: %w", err)
+	}
+	// The migration trigger flags the room when resync_state_nid changes.
+	// Clearing here is intentional and must stay after UpdateResyncStateNID,
+	// in the same transaction, or the room stays flagged forever.
+	if repairSkipped == 0 && !recomputeIncomplete {
+		if err = updater.ClearResyncRepairPending(roomInfo.RoomNID); err != nil {
+			return false, nil, fmt.Errorf("updater.ClearResyncRepairPending: %w", err)
+		}
 	}
 
 	logger.WithField("resync_state_nid", newStateNID).Debug("Recorded resync state NID to prevent state regressions")
@@ -563,6 +602,215 @@ func overlappingOldMembers(remoteState, oldState []types.StateEntry) []types.Sta
 		}
 	}
 	return out
+}
+
+// How often RepairResyncedRooms tries a room, and how long it waits between tries.
+const (
+	resyncRepairAttempts   = 3
+	resyncRepairRetryDelay = 100 * time.Millisecond
+)
+
+// RepairResyncedRooms repairs the forward extremity state of rooms that
+// completed a partial state resync before UpdateStateAfterResync repaired it
+// itself. The guard against state regressions kept their current state
+// correct, so it is what the extremities are filled in from. Each room is
+// repaired once; a failure leaves it flagged for the next start.
+func (r *Inputer) RepairResyncedRooms(ctx context.Context) error {
+	roomNIDs, err := r.DB.ResyncRepairPendingRooms(ctx)
+	if err != nil {
+		return fmt.Errorf("list rooms awaiting resync repair: %w", err)
+	}
+	if len(roomNIDs) == 0 {
+		return nil
+	}
+	repairedRooms := 0
+	for _, roomNID := range roomNIDs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var repaired int
+		var rerr error
+		for attempt := 0; attempt < resyncRepairAttempts; attempt++ {
+			repaired, rerr = r.repairResyncedRoom(ctx, roomNID)
+			if rerr == nil {
+				break
+			}
+			if attempt < resyncRepairAttempts-1 {
+				time.Sleep(resyncRepairRetryDelay)
+			}
+		}
+		if rerr != nil {
+			// Leave the marker set so the next start tries again, but do not
+			// let one room stop the whole server from starting.
+			logrus.WithError(rerr).WithField("room_nid", roomNID).Warn("Failed to repair forward extremities of resynced room; leaving it flagged")
+			continue
+		}
+		if repaired > 0 {
+			repairedRooms++
+		}
+	}
+	logrus.WithFields(logrus.Fields{
+		"rooms":          len(roomNIDs),
+		"repaired_rooms": repairedRooms,
+	}).Info("Repaired forward extremities of previously resynced rooms")
+	return nil
+}
+
+// repairResyncedRoom fills in the state before the room's forward extremities
+// from its current state and clears its repair flag, returning how many
+// extremities it changed.
+func (r *Inputer) repairResyncedRoom(ctx context.Context, roomNID types.RoomNID) (repaired int, err error) {
+	roomInfo, err := r.DB.RoomInfoByNID(ctx, roomNID)
+	if err != nil {
+		return 0, fmt.Errorf("r.DB.RoomInfoByNID: %w", err)
+	}
+	if roomInfo == nil || roomInfo.IsStub() {
+		return 0, nil
+	}
+	// A room back in partial state has a resync of its own coming, which
+	// repairs the extremities from complete state; its current state is
+	// partial now, so it must not be used.
+	partial, err := r.DB.IsRoomPartialState(ctx, roomNID)
+	if err != nil {
+		return 0, fmt.Errorf("r.DB.IsRoomPartialState: %w", err)
+	}
+
+	var succeeded bool
+	updater, err := r.DB.GetRoomUpdater(ctx, roomInfo)
+	if err != nil {
+		return 0, fmt.Errorf("r.DB.GetRoomUpdater: %w", err)
+	}
+	defer sqlutil.EndTransactionWithCheck(updater, &succeeded, &err)
+
+	if partial {
+		// A new resync will repair this room from its fetched state. Leave the
+		// marker set until that resync commits.
+		succeeded = true
+		return 0, nil
+	}
+	roomState := state.NewStateResolution(updater, roomInfo, r.Queryer)
+	resyncStateNID, err := updater.SelectResyncStateNID(roomNID)
+	if err != nil {
+		return 0, fmt.Errorf("updater.SelectResyncStateNID: %w", err)
+	}
+	var resyncState []types.StateEntry
+	resyncState, err = roomState.LoadStateAtSnapshot(ctx, resyncStateNID)
+	if err != nil {
+		return 0, fmt.Errorf("roomState.LoadStateAtSnapshot (resync state): %w", err)
+	}
+	var skipped int
+	repaired, skipped, err = repairExtremityState(ctx, updater, &roomState, roomNID, updater.LatestEvents(), resyncState)
+	if err != nil {
+		return 0, fmt.Errorf("repairExtremityState: %w", err)
+	}
+	if skipped > 0 {
+		// An extremity with no before-state snapshot cannot be repaired from
+		// the resync state without inventing state for an unknown branch.
+		logrus.WithFields(logrus.Fields{
+			"room_nid": roomNID,
+			"skipped":  skipped,
+		}).Warn("Leaving resynced room flagged: extremities with unknown prior state")
+		succeeded = true
+		return repaired, nil
+	}
+	if err = updater.ClearResyncRepairPending(roomNID); err != nil {
+		return 0, fmt.Errorf("updater.ClearResyncRepairPending: %w", err)
+	}
+	succeeded = true
+	return repaired, nil
+}
+
+// refreshLatestEventStates returns latest with each event's before-state NID
+// read again from the events table, within the updater's transaction.
+func refreshLatestEventStates(
+	ctx context.Context, updater *shared.RoomUpdater, latest []types.StateAtEventAndReference,
+) ([]types.StateAtEventAndReference, error) {
+	ids := latestEventIDsFromUpdater(latest)
+	states, err := updater.StateAtEventIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("updater.StateAtEventIDs: %w", err)
+	}
+	byNID := make(map[types.EventNID]types.StateSnapshotNID, len(states))
+	for i := range states {
+		byNID[states[i].EventNID] = states[i].BeforeStateSnapshotNID
+	}
+	out := slices.Clone(latest)
+	for i := range out {
+		if nid, ok := byNID[out[i].EventNID]; ok {
+			out[i].BeforeStateSnapshotNID = nid
+		}
+	}
+	return out, nil
+}
+
+// repairExtremityState fills in the state stored before each forward extremity
+// with the resync state entries for keys it lacks, and returns how many
+// extremities it changed. Keys the extremity already has are kept, since they
+// can be newer than the resync state.
+func repairExtremityState(
+	ctx context.Context, updater *shared.RoomUpdater, roomState *state.StateResolution,
+	roomNID types.RoomNID, latestEvents []types.StateAtEventAndReference, resyncState []types.StateEntry,
+) (repaired, skipped int, err error) {
+	for _, latest := range latestEvents {
+		if latest.BeforeStateSnapshotNID == 0 {
+			// We do not know this extremity's prior state, so copying the
+			// resync state into it would invent a branch state.
+			skipped++
+			continue
+		}
+		have, lerr := roomState.LoadStateAtSnapshot(ctx, latest.BeforeStateSnapshotNID)
+		if lerr != nil {
+			return repaired, skipped, fmt.Errorf("roomState.LoadStateAtSnapshot: %w", lerr)
+		}
+		missing := missingStateEntries(have, resyncState)
+		if latest.IsStateEvent() {
+			// A source snapshot may contain the extremity's post-event value.
+			// Never add that value to its before-state.
+			missing = withoutStateTuple(missing, latest.StateKeyTuple)
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		stateNID, err := updater.AddStateDelta(ctx, roomNID, latest.BeforeStateSnapshotNID, missing)
+		if errors.Is(err, types.ErrNoStateHAMT) {
+			full := append(append([]types.StateEntry(nil), have...), missing...)
+			stateNID, err = updater.AddState(ctx, roomNID, types.DeduplicateStateEntries(full))
+		}
+		if err != nil {
+			return repaired, skipped, fmt.Errorf("updater.AddState: %w", err)
+		}
+		if err = updater.SetState(ctx, latest.EventNID, stateNID); err != nil {
+			return repaired, skipped, fmt.Errorf("updater.SetState: %w", err)
+		}
+		repaired++
+	}
+	return repaired, skipped, nil
+}
+
+func withoutStateTuple(entries []types.StateEntry, excluded types.StateKeyTuple) []types.StateEntry {
+	out := entries[:0]
+	for _, entry := range entries {
+		if entry.StateKeyTuple != excluded {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// missingStateEntries returns the entries of resyncState whose state keys do
+// not appear in have.
+func missingStateEntries(have, resyncState []types.StateEntry) []types.StateEntry {
+	keys := make(map[types.StateKeyTuple]struct{}, len(have))
+	for _, e := range have {
+		keys[e.StateKeyTuple] = struct{}{}
+	}
+	var missing []types.StateEntry
+	for _, e := range resyncState {
+		if _, ok := keys[e.StateKeyTuple]; !ok {
+			missing = append(missing, e)
+		}
+	}
+	return missing
 }
 
 // reconcileResyncMembers merges membership state for a partial-state resync.
