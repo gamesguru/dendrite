@@ -425,12 +425,25 @@ func (d *Database) AddStateDelta(
 	return d.addStateDelta(ctx, nil, roomNID, parent, changed)
 }
 
+// writeRetryingBusy runs a write which reads before it writes. SQLite can refuse
+// to upgrade the lock of such a transaction at once, ignoring the busy timeout,
+// when another connection commits in between. Without a transaction of the
+// caller's, it is safe to retry the whole write.
+func (d *Database) writeRetryingBusy(ctx context.Context, txn *sql.Tx, f func(txn *sql.Tx) error) error {
+	if txn != nil {
+		return d.Writer.Do(d.DB, txn, f)
+	}
+	return sqlutil.RetrySQLiteBusy(ctx, sqlutil.SQLiteLockRetryPolicy, func() error {
+		return d.Writer.Do(d.DB, nil, f)
+	})
+}
+
 func (d *Database) addState(
 	ctx context.Context, txn *sql.Tx,
 	roomNID types.RoomNID,
 	state []types.StateEntry,
 ) (stateNID types.StateSnapshotNID, err error) {
-	err = d.Writer.Do(d.DB, txn, func(txn *sql.Tx) error {
+	err = d.writeRetryingBusy(ctx, txn, func(txn *sql.Tx) error {
 		// The HAMT root is the snapshot's identity as well as its content:
 		// identical state produces identical roots and therefore one row.
 		persisted, err := d.buildStateHAMT(ctx, txn, roomNID, state)
@@ -2546,6 +2559,10 @@ func (d *Database) SelectUserRoomPublicKey(ctx context.Context, userID spec.User
 
 // SelectUserIDsForPublicKeys returns a map from roomID -> map from senderKey -> userID.
 func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys map[spec.RoomID][]ed25519.PublicKey) (result map[spec.RoomID]map[string]string, err error) {
+	return d.selectUserIDsForPublicKeys(ctx, nil, publicKeys)
+}
+
+func (d *Database) selectUserIDsForPublicKeys(ctx context.Context, txn *sql.Tx, publicKeys map[spec.RoomID][]ed25519.PublicKey) (result map[spec.RoomID]map[string]string, err error) {
 	result = make(map[spec.RoomID]map[string]string, len(publicKeys))
 
 	// map all roomIDs to roomNIDs
@@ -2554,7 +2571,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 	for roomID, keys := range publicKeys {
 		roomNID, ok := d.Cache.GetRoomServerRoomNID(roomID.String())
 		if !ok {
-			roomInfo, rErr := d.roomInfo(ctx, nil, roomID.String())
+			roomInfo, rErr := d.roomInfo(ctx, txn, roomID.String())
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -2570,7 +2587,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 	}
 
 	// get the user room key pars
-	userRoomKeyPairMap, sErr := d.UserRoomKeyTable.BulkSelectUserNIDs(ctx, nil, query)
+	userRoomKeyPairMap, sErr := d.UserRoomKeyTable.BulkSelectUserNIDs(ctx, txn, query)
 	if sErr != nil {
 		return nil, sErr
 	}
@@ -2579,7 +2596,7 @@ func (d *Database) SelectUserIDsForPublicKeys(ctx context.Context, publicKeys ma
 		nids = append(nids, nid.EventStateKeyNID)
 	}
 	// get the userIDs
-	nidMap, seErr := d.EventStateKeys(ctx, nids)
+	nidMap, seErr := d.eventStateKeys(ctx, txn, nids)
 	if seErr != nil {
 		return nil, seErr
 	}

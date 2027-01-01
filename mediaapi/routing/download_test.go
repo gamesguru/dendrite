@@ -284,6 +284,12 @@ func (unreadableMediaStore) Open(context.Context, types.Base64Hash) (io.ReadClos
 	return io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)), 10, nil
 }
 
+type emptyMediaStore struct{ interruptedMediaStore }
+
+func (emptyMediaStore) Open(context.Context, types.Base64Hash) (io.ReadCloser, types.FileSizeBytes, error) {
+	return io.NopCloser(strings.NewReader("")), 0, nil
+}
+
 // A file which fails on its first read has sent nothing yet, so the client gets
 // an error response without the headers of the file.
 func TestUnreadableMediaRespondsWithError(t *testing.T) {
@@ -298,6 +304,17 @@ func TestUnreadableMediaRespondsWithError(t *testing.T) {
 		require.Empty(t, rec.Header().Get("Content-Disposition"))
 		require.True(t, json.Valid(rec.Body.Bytes()))
 	}
+}
+
+func TestEmptyTruncatedMediaRespondsWithError(t *testing.T) {
+	cfg := &config.MediaAPI{Matrix: &config.Global{ServerName: "local"}}
+	req := httptest.NewRequest(http.MethodGet, "/_matrix/media/v3/download/remote/media", nil)
+	rec := httptest.NewRecorder()
+	Download(rec, req, "remote", "media", cfg, cachedMediaDatabase{}, emptyMediaStore{},
+		DownloadClients{}, nil, nil, nil, nil, false, "", false, nil, nil, nil)
+	require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+	require.Empty(t, rec.Header().Get("Content-Length"))
+	require.True(t, json.Valid(rec.Body.Bytes()))
 }
 
 func TestInterruptedFederationMediaAbortsConnection(t *testing.T) {

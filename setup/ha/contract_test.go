@@ -56,7 +56,7 @@ func TestRepairOutboxUpgradeAndRollbackPaths(t *testing.T) {
 	current := Release()
 	require.Equal(t, 42, current.UpgradeFrom)
 	require.Equal(t, 42, current.RollbackTo)
-	require.Equal(t, 42, current.Level)
+	require.Equal(t, 43, current.Level)
 	for _, level := range []int{18, 33, 38, 39, 41} {
 		prior := Recorded{Fingerprint: "deployment", Protocol: 1, Level: level, Floor: level}
 		require.ErrorIs(t, current.Admit("deployment", prior), ErrIncompatibleBuild)

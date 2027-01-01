@@ -704,6 +704,7 @@ index syncapi_peeks | syncapi_peeks_room_id_idx | CREATE INDEX syncapi_peeks_roo
 index syncapi_peeks | syncapi_peeks_room_id_user_id_device_id_key | CREATE UNIQUE INDEX syncapi_peeks_room_id_user_id_device_id_key ON public.syncapi_peeks USING btree (room_id, user_id, device_id)
 index syncapi_peeks | syncapi_peeks_user_id_device_id_idx | CREATE INDEX syncapi_peeks_user_id_device_id_idx ON public.syncapi_peeks USING btree (user_id, device_id)
 index syncapi_presence | presence_presences_unique | CREATE UNIQUE INDEX presence_presences_unique ON public.syncapi_presence USING btree (user_id)
+index syncapi_presence | syncapi_presence_last_active_ts | CREATE INDEX syncapi_presence_last_active_ts ON public.syncapi_presence USING btree (last_active_ts)
 index syncapi_presence | syncapi_presence_pkey | CREATE UNIQUE INDEX syncapi_presence_pkey ON public.syncapi_presence USING btree (id)
 index syncapi_presence | syncapi_presence_user_id | CREATE INDEX syncapi_presence_user_id ON public.syncapi_presence USING btree (user_id)
 index syncapi_receipts | syncapi_receipts_pkey | CREATE UNIQUE INDEX syncapi_receipts_pkey ON public.syncapi_receipts USING btree (id)

@@ -1045,10 +1045,18 @@ func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context,
 		delay := postCommitRetryInitialDelay
 		for attempt := 0; ; attempt++ {
 			if !hasProcess && attempt >= maxPostCommitRetriesNoProcess {
-				logger.Errorf("Failed to %s after %d attempts", name, attempt)
 				a.postCommitRetryMu.Lock()
+				if a.postCommitRetries[key] != generation {
+					// A newer committed change arrived during this retry run.
+					// Give it its own attempts before giving up.
+					a.postCommitRetryMu.Unlock()
+					attempt = -1
+					delay = postCommitRetryInitialDelay
+					continue
+				}
 				delete(a.postCommitRetries, key)
 				a.postCommitRetryMu.Unlock()
+				logger.Errorf("Failed to %s after %d attempts", name, attempt)
 				return
 			}
 			if attempt > 0 {

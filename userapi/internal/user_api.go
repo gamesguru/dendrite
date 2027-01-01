@@ -49,6 +49,8 @@ import (
 // unread badge after the client marks it read.
 const notificationRefreshTimeout = 10 * time.Second
 
+const deviceRenameTimeout = 30 * time.Second
+
 type UserInternalAPI struct {
 	DB                storage.UserDatabase
 	KeyDatabase       storage.KeyDatabase
@@ -588,7 +590,7 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 	}
 	// Other servers may already have been told the new name, so finish the rename
 	// even if the client disconnected.
-	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceRenameTimeout)
 	defer cancel()
 	if err = a.DB.UpdateDevice(updateCtx, localpart, domain, req.DeviceID, req.DisplayName); err != nil {
 		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")

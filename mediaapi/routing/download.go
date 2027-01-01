@@ -771,7 +771,7 @@ func (r *downloadRequest) respondFromStore(
 	// Read the start of the file before describing it in the headers, so that an
 	// unreadable file can still be answered with a fallback or a JSON error.
 	body := bufio.NewReader(responseFile)
-	if _, err = body.Peek(1); err != nil && !errors.Is(err, io.EOF) {
+	if _, err = body.Peek(1); err != nil && (!errors.Is(err, io.EOF) || responseMetadata.FileSizeBytes != 0) {
 		w.Header().Del("Content-Disposition")
 		return nil, fmt.Errorf("read media file: %w", err)
 	}

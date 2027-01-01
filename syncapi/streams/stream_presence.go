@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gamesguru/gomatrixserverlib"
 	"github.com/gamesguru/gomatrixserverlib/spec"
 	"github.com/tidwall/gjson"
 
@@ -112,21 +113,13 @@ func (p *PresenceStreamProvider) CompleteSync(
 	to := p.LatestPosition(ctx)
 	const activeWindow = 5 * time.Minute
 	since := spec.AsTimestamp(time.Now().Add(-activeWindow))
-	var presences map[string]*types.PresenceInternal
-	var err error
-	if bounded, ok := snapshot.(interface {
-		ActivePresenceForUser(context.Context, spec.Timestamp, string, []string) (map[string]*types.PresenceInternal, error)
-	}); ok && p.notifier != nil {
-		servers := p.notifier.PartialStateServersForUser(ctx, req.Device.UserID)
-		presences, err = bounded.ActivePresenceForUser(ctx, since, req.Device.UserID, servers)
-	} else {
-		presences, err = snapshot.ActivePresence(ctx, since)
-	}
+	partialServers := p.notifier.PartialStateServersForUser(ctx, req.Device.UserID)
+	presences, err := snapshot.ActivePresenceForUser(ctx, since, req.Device.UserID, partialServers)
 	if err != nil {
 		req.Log.WithError(err).Error("loading active presence failed")
 		return 0
 	}
-	return p.sendPresence(ctx, snapshot, req, presences, 0, to, true)
+	return p.sendPresence(ctx, snapshot, req, presences, 0, to, true, partialServers)
 }
 
 func (p *PresenceStreamProvider) IncrementalSync(
@@ -158,12 +151,12 @@ func (p *PresenceStreamProvider) IncrementalSync(
 		to = min(to, lastRead)
 	}
 
-	return p.sendPresence(ctx, snapshot, req, presences, from, to, false)
+	return p.sendPresence(ctx, snapshot, req, presences, from, to, false, nil)
 }
 
-func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal, from, to types.StreamPosition, complete bool) types.StreamPosition {
+func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal, from, to types.StreamPosition, complete bool, partialServers []string) types.StreamPosition {
 	device := [2]string{req.Device.UserID, req.Device.ID}
-	getPresenceForUsers, err := p.getNeededUsersFromRequest(ctx, snapshot, req, presences)
+	getPresenceForUsers, snapshotShared, err := p.getNeededUsersFromRequest(ctx, snapshot, req, presences)
 	if err != nil {
 		req.Log.WithError(err).Error("getNeededUsersFromRequest failed")
 		return from
@@ -227,14 +220,26 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 		}
 	})
 	sharedUsers := p.notifier.SharedUsersForCandidates(req.Device.UserID, presenceUsers)
-	partialStateSharedUsers := p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)
+	var partialStateSharedUsers map[string]struct{}
+	if complete {
+		partialStateSharedUsers = make(map[string]struct{})
+		for _, userID := range presenceUsers {
+			_, domain, err := gomatrixserverlib.SplitID('@', userID)
+			if err == nil && slices.Contains(partialServers, string(domain)) {
+				partialStateSharedUsers[userID] = struct{}{}
+			}
+		}
+	} else {
+		partialStateSharedUsers = p.notifier.PartialStateSharedUsersForCandidates(ctx, req.Device.UserID, presenceUsers)
+	}
 
 	var pending []string
 	lastPos := from
 	for _, presence := range ordered {
 		// Ignore users we don't share a room with
 		if req.Device.UserID != presence.UserID {
-			if _, shared := sharedUsers[presence.UserID]; !shared {
+			_, snapshotJoined := snapshotShared[presence.UserID]
+			if _, shared := sharedUsers[presence.UserID]; !shared && !snapshotJoined {
 				if _, partialStateShared := partialStateSharedUsers[presence.UserID]; !partialStateShared {
 					continue
 				}
@@ -309,8 +314,9 @@ func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot stor
 	return lastPos
 }
 
-func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal) ([]string, error) {
+func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal) ([]string, map[string]struct{}, error) {
 	getPresenceForUsers := []string{}
+	joinedUsers := make(map[string]struct{})
 	// Add presence for users which newly joined a room
 	for userID := range req.MembershipChanges {
 		if _, ok := presences[userID]; ok {
@@ -322,16 +328,17 @@ func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, 
 	// add newly joined rooms user presences
 	newlyJoined := joinedRooms(req.Response, req.Device.UserID)
 	if len(newlyJoined) == 0 {
-		return getPresenceForUsers, nil
+		return getPresenceForUsers, joinedUsers, nil
 	}
 
 	roomUsers, err := snapshot.AllJoinedUsersInRoom(ctx, newlyJoined)
 	if err != nil {
-		return getPresenceForUsers, fmt.Errorf("unable to load joined users: %w", err)
+		return getPresenceForUsers, nil, fmt.Errorf("unable to load joined users: %w", err)
 	}
 	for _, roomID := range newlyJoined {
 		users := roomUsers[roomID]
 		for i := range users {
+			joinedUsers[users[i]] = struct{}{}
 			// we already got a presence from this user
 			if _, ok := presences[users[i]]; ok {
 				continue
@@ -339,7 +346,7 @@ func (p *PresenceStreamProvider) getNeededUsersFromRequest(ctx context.Context, 
 			getPresenceForUsers = append(getPresenceForUsers, users[i])
 		}
 	}
-	return getPresenceForUsers, nil
+	return getPresenceForUsers, joinedUsers, nil
 }
 
 func joinedRooms(res *types.Response, userID string) []string {

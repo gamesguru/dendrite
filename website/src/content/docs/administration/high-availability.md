@@ -327,10 +327,13 @@ only if both still report zero pending and zero unacknowledged messages. If work
 remains, restart the old build and repeat the drain and checks. Those
 builds may have restored joins before join progress existed. A level-41 writer
 does not update the incarnation record, so rollback stops at level 42 as well.
+Level 43 indexes presence by last activity. It is additive, so it supports
+rolling upgrades from level 42 and rolls back to it.
 
 Before switching from a build with the repair outbox:
 
-1. Pause incoming traffic and repair jobs. Keep the old owner running, but
+1. Pause incoming traffic and repair jobs, and wait for all active repair
+   requests to finish. Keep the old owner running, but
    pause delivery to both `OutputRoomEvent` consumers and wait for in-flight
    handlers to finish. Retain the stream and durable consumer state while
    capturing the inventory; do not delete consumers or acknowledge messages.
@@ -365,7 +368,37 @@ Before switching from a build with the repair outbox:
    rooms added during handover. If more work appeared, restart the old build
    and repeat the drain before resetting compatibility. Keep the saved notices
    until recovery is complete.
-4. Using both saved outbox rows and stream messages, compare the
+4. Independently inventory all active rows in `syncapi_invite_events` and all
+   current local-user invites in `roomserver_invites` and room membership,
+   including rooms with no sync events. Compare invite event IDs and current
+   membership across the two stores, even for rooms with no saved notice: a
+   legacy repair may have been acknowledged before maintenance. Include any
+   mismatches in reconciliation; do not infer that an invite is current solely
+   from a sync row. For example, list the sync side with:
+
+   ```sql
+   SELECT room_id, target_user_id, event_id FROM syncapi_invite_events WHERE deleted = false;
+   ```
+
+   List roomserver invite records and their current membership in the
+   roomserver database (which may be separate):
+
+   ```sql
+   SELECT r.room_id, k.event_state_key AS target_user_id, i.invite_event_id,
+          i.retired, m.membership_nid, m.target_local
+   FROM roomserver_invites i
+   JOIN roomserver_rooms r ON r.room_nid = i.room_nid
+   JOIN roomserver_event_state_keys k ON k.event_state_key_nid = i.target_nid
+   LEFT JOIN roomserver_membership m ON m.room_nid = i.room_nid AND m.target_nid = i.target_nid;
+   ```
+
+   Identify local targets (including missing membership rows), resolve pseudo
+   IDs as necessary, and verify the membership against current
+   room state before replaying anything. Include retired roomserver invite
+   records that remain active in sync; include current roomserver invites
+   absent from sync.
+
+   Also use both saved outbox rows and stream messages to compare the
    legacy outbox `repaired_state.retire_invite_events` and
    `repaired_state.new_invite_events` fields, and the singular
    `new_invite_event` / `retire_invite_event` stream messages, with the
@@ -381,11 +414,14 @@ Before switching from a build with the repair outbox:
    `type: "new_invite_event"` with a singular `new_invite_event` object
    containing `room_version` and the invite `event`. A current state rewrite is
    `type: "new_room_event"` with `new_room_event.rewrites_state` set to `true`
-   and its `adds_state_event_ids` listing the full state. Set the room and
-   event-type headers, but not the HA generation header, which marks messages
+   and its `adds_state_event_ids` listing the full state. Set the
+   `room_id` header to the room ID and the `output_room_event_type` header to
+   the JSON `type` value, but omit the HA generation header, which marks messages
    published by an owner. Preserve event IDs and ordering.
    Do not replay an obsolete invite or retire a later invite. Wait for both
-   consumers to drain again, stop the old writers, and verify the affected
+   consumers to drain again, stop the old writers, and check both consumers
+   again for zero pending and zero unacknowledged messages. If work remains,
+   restart the old build and repeat the drain and checks. Verify the affected
    invite lists before reopening traffic; if the messages cannot be safely reconciled, stop the
    upgrade and seek operator assistance.
 5. With all old writers stopped, and only after confirming the outbox is empty

@@ -26,6 +26,36 @@ type presenceSnapshot struct {
 	storage.DatabaseTransaction
 	updates map[string]*types.PresenceInternal
 	current map[string]*types.PresenceInternal
+	joined  map[string][]string
+}
+
+func (s presenceSnapshot) AllJoinedUsersInRoom(context.Context, []string) (map[string][]string, error) {
+	return s.joined, nil
+}
+
+func (s presenceSnapshot) ActivePresenceForUser(context.Context, spec.Timestamp, string, []string) (map[string]*types.PresenceInternal, error) {
+	return s.updates, nil
+}
+
+func TestCompletePresenceUsesSnapshotMembership(t *testing.T) {
+	const local, remote, room = "@local:test", "@remote:example.org", "!room:test"
+	n := notifier.NewNotifier(nil)
+	provider := &PresenceStreamProvider{notifier: n}
+	req := &types.SyncRequest{Device: &userapi.Device{UserID: local}, Response: types.NewResponse()}
+	req.Filter.Presence.Limit = 10
+	joined := types.NewJoinResponse()
+	stateKey := local
+	joined.State.Events = append(joined.State.Events, synctypes.ClientEvent{
+		Type: spec.MRoomMember, StateKey: &stateKey, Content: spec.RawJSON(`{"membership":"join"}`),
+	})
+	req.Response.Rooms.Join[room] = joined
+	page := presenceSnapshot{
+		updates: map[string]*types.PresenceInternal{remote: {UserID: remote, ClientFields: types.PresenceClientResponse{Presence: "online"}}},
+		joined:  map[string][]string{room: {local, remote}},
+	}
+	provider.CompleteSync(t.Context(), page, req)
+	require.Len(t, req.Response.Presence.Events, 1)
+	require.Equal(t, remote, req.Response.Presence.Events[0].Sender)
 }
 
 func (s presenceSnapshot) PresenceAfter(context.Context, types.StreamPosition, synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {

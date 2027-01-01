@@ -481,7 +481,7 @@ func (d *Database) addStateDelta(
 	ctx context.Context, txn *sql.Tx, roomNID types.RoomNID,
 	parentNID types.StateSnapshotNID, changed []types.StateEntry,
 ) (stateNID types.StateSnapshotNID, err error) {
-	err = d.Writer.Do(d.DB, txn, func(txn *sql.Tx) error {
+	err = d.writeRetryingBusy(ctx, txn, func(txn *sql.Tx) error {
 		// Keep purge's exclusive mark-and-sweep out for the entire read,
 		// mutation, and root publication. Locking only while inserting nodes
 		// would still let a purge delete a parent node between these steps.

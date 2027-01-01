@@ -128,12 +128,14 @@ var release = Contract{
 // earlier requires an offline upgrade after draining OutputRoomEvent, because
 // those builds may have restored joins before progress existed. A level-41
 // writer does not update the incarnation record, so rollback stops at level
-// 42 as well.
+// 42 as well. Level 43 indexes presence by last activity; older builds ignore
+// it, so it upgrades from and rolls back to level 42.
 const (
 	repairOutboxRemovalLevel = 40
 	joinProgressLevel        = 41
 	joinIncarnationLevel     = 42
-	releaseLevel             = joinIncarnationLevel
+	presenceIndexLevel       = 43
+	releaseLevel             = presenceIndexLevel
 	upgradeFromLevel         = joinIncarnationLevel
 	rollbackToLevel          = joinIncarnationLevel
 )

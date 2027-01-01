@@ -2,11 +2,13 @@ package shared
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
 
 	"github.com/gamesguru/gomatrixserverlib"
+	"github.com/gamesguru/gomatrixserverlib/spec"
 
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 	"codefloe.com/pat-s/zendrite/roomserver/types"
@@ -151,6 +153,37 @@ func (u *RoomUpdater) Events(ctx context.Context, _ gomatrixserverlib.RoomVersio
 		return nil, types.ErrorInvalidRoomInfo
 	}
 	return u.d.events(ctx, u.txn, u.roomInfo.RoomVersion, eventNIDs)
+}
+
+// JoinedMemberships reads membership events through the updater transaction.
+func (u *RoomUpdater) JoinedMemberships(ctx context.Context) ([]types.Event, error) {
+	if u.roomInfo == nil {
+		return nil, types.ErrorInvalidRoomInfo
+	}
+	nids, err := u.d.getMembershipEventNIDsForRoom(ctx, u.txn, u.roomInfo.RoomNID, true, false)
+	if err != nil {
+		return nil, err
+	}
+	return u.d.events(ctx, u.txn, u.roomInfo.RoomVersion, nids)
+}
+
+// UserIDForSender resolves pseudo IDs using the same transaction as the room snapshot.
+func (u *RoomUpdater) UserIDForSender(ctx context.Context, roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+	if userID, err := spec.NewUserID(string(senderID), true); err == nil {
+		return userID, nil
+	}
+	var key spec.Base64Bytes
+	if err := key.Decode(string(senderID)); err != nil {
+		return nil, err
+	}
+	users, err := u.d.selectUserIDsForPublicKeys(ctx, u.txn, map[spec.RoomID][]ed25519.PublicKey{roomID: {ed25519.PublicKey(key)}})
+	if err != nil {
+		return nil, err
+	}
+	if userID := users[roomID][string(senderID)]; userID != "" {
+		return spec.NewUserID(userID, true)
+	}
+	return nil, nil
 }
 
 func (u *RoomUpdater) SnapshotNIDFromEventID(

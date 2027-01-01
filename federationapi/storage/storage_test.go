@@ -113,6 +113,37 @@ func TestUpdateRoomRemovedStateEvents(t *testing.T) {
 	})
 }
 
+func TestRestoreJoinedHostsIgnoresCoveredOutput(t *testing.T) {
+	test.WithAllDatabases(t, func(t *testing.T, dbType test.DBType) {
+		db, closeDB := mustCreateFederationDatabase(t, dbType)
+		defer closeDB()
+		streamDB, ok := db.(interface {
+			RestoreJoinedHosts(context.Context, string, []types.JoinedHost, string, uint64) error
+			UpdateRoomFromStream(context.Context, string, []types.JoinedHost, []string, []string, bool, uint64, string) ([]types.JoinedHost, error)
+			RewriteRoomFromStream(context.Context, string, string, []types.JoinedHost, uint64, string) ([]types.JoinedHost, error)
+		})
+		require.True(t, ok)
+		ctx := t.Context()
+		const roomID = "!restore:test"
+		const incarnation = "2027-01-01T00:00:00Z"
+		restored := types.JoinedHost{MemberEventID: "$restored", ServerName: "restored.example"}
+		old := types.JoinedHost{MemberEventID: "$old", ServerName: "old.example"}
+		newer := types.JoinedHost{MemberEventID: "$new", ServerName: "new.example"}
+		require.NoError(t, streamDB.RestoreJoinedHosts(ctx, roomID, []types.JoinedHost{restored}, incarnation, 10))
+		hosts, err := streamDB.UpdateRoomFromStream(ctx, roomID, []types.JoinedHost{old}, nil, nil, false, 9, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{restored}, hosts, "covered output must still receive the current destinations")
+		hosts, err = streamDB.RewriteRoomFromStream(ctx, roomID, "$rewrite", []types.JoinedHost{old}, 10, incarnation)
+		require.NoError(t, err)
+		require.Equal(t, []types.JoinedHost{restored}, hosts)
+		_, err = streamDB.UpdateRoomFromStream(ctx, roomID, []types.JoinedHost{newer}, nil, nil, false, 11, incarnation)
+		require.NoError(t, err)
+		hosts, err = db.GetJoinedHosts(ctx, roomID)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []types.JoinedHost{restored, newer}, hosts)
+	})
+}
+
 func TestExpireEDUs(t *testing.T) {
 	expireEDUTypes := map[string]time.Duration{
 		spec.MReceipt: 0,

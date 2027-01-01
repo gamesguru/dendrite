@@ -70,7 +70,7 @@ func TestRoomMediaFallbackStalledBodyTimesOut(t *testing.T) {
 		Logger:        util.GetLogger(request.Context()),
 		origin:        "local",
 	}
-	ctx, cancel := context.WithCancel(request.Context())
+	ctx, cancel := context.WithCancel(request.Context()) //nolint:forbidigo // The test explicitly cancels a stalled request.
 	defer cancel()
 	request = request.WithContext(ctx)
 	done := make(chan any, 1)

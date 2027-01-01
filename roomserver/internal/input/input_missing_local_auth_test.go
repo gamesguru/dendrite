@@ -70,5 +70,18 @@ func TestLocalStateAfterEventHasFullAuthChain(t *testing.T) {
 				require.True(t, have[id], "auth event %s of %s %s is missing", id, ev.Type(), ev.EventID())
 			}
 		}
+		stateIDs := make(map[string]bool, len(stateEvents))
+		for _, ev := range stateEvents {
+			stateIDs[ev.EventID()] = true
+		}
+		for _, ev := range authEvents {
+			if !stateIDs[ev.EventID()] {
+				ok, stored := input.LookupStateWithCachedAuthForTest(ctx, internalAPI.Inputer, roomInfo, kick.EventID(), ev)
+				require.True(t, ok)
+				require.False(t, stored, "a cache hit does not establish that the cached copy is stored")
+				return
+			}
+		}
+		t.Fatal("expected an auth event outside the current state")
 	})
 }

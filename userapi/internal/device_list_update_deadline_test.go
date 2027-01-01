@@ -100,3 +100,49 @@ func TestAbandonedStaleMarksDoNotFloodTheDatabase(t *testing.T) {
 	}, 5*time.Second, 5*time.Millisecond, "every list must still be marked stale")
 	require.LessOrEqual(t, db.atOnce.Load(), int32(maxConcurrentStaleMarks))
 }
+
+func TestManualUpdatesCoalesceBlockedStaleMark(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	updater, db := newBlockedStaleUpdater(t, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- updater.ManualUpdate(ctx, "remote.test", userID) }()
+	require.Eventually(t, func() bool { return db.writing.Load() == 1 }, time.Second, time.Millisecond)
+	require.ErrorIs(t, <-first, context.DeadlineExceeded)
+	for range 100 {
+		require.ErrorIs(t, updater.ManualUpdate(ctx, "remote.test", userID), context.DeadlineExceeded)
+	}
+	require.EqualValues(t, 1, db.writing.Load(), "repeated callers must reuse the outstanding write")
+	close(db.release)
+	require.Eventually(t, func() bool { return db.isStale(userID) }, time.Second, time.Millisecond)
+	require.EqualValues(t, "remote.test", <-updater.workerChans[0])
+	updater.clearChannel(userID)
+}
+
+// A caller which shares an earlier caller's write still waits for the devices,
+// even if the earlier caller has given up.
+func TestManualUpdateSharingAWriteWaitsForTheFetch(t *testing.T) {
+	const userID = "@elsie:remote.test"
+	updater, db := newBlockedStaleUpdater(t, 2)
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	require.ErrorIs(t, updater.ManualUpdate(expired, "remote.test", userID), context.DeadlineExceeded)
+	require.Eventually(t, func() bool { return db.writing.Load() == 1 }, time.Second, time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { done <- updater.ManualUpdate(t.Context(), "remote.test", userID) }()
+	select {
+	case err := <-done:
+		t.Fatalf("returned before the list was marked stale: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(db.release)
+	select {
+	case err := <-done:
+		t.Fatalf("returned before the devices were fetched: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	updater.clearChannel(userID)
+	require.NoError(t, <-done)
+}

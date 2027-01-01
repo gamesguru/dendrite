@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS syncapi_presence (
 	CONSTRAINT presence_presences_unique UNIQUE (user_id)
 );
 CREATE INDEX IF NOT EXISTS syncapi_presence_user_id ON syncapi_presence(user_id);
+CREATE INDEX IF NOT EXISTS syncapi_presence_last_active_ts ON syncapi_presence(last_active_ts);
 `
 
 const upsertPresenceSQL = "" +

@@ -27,6 +27,7 @@ import (
 	"codefloe.com/pat-s/zendrite/federationapi/storage/shared/receipt"
 	"codefloe.com/pat-s/zendrite/federationapi/storage/tables"
 	"codefloe.com/pat-s/zendrite/federationapi/types"
+	"codefloe.com/pat-s/zendrite/internal"
 	"codefloe.com/pat-s/zendrite/internal/caching"
 	"codefloe.com/pat-s/zendrite/internal/sqlutil"
 )
@@ -35,16 +36,20 @@ const (
 	maxRetainedRetiredServerKeys = 3000
 	notaryCursorTimestampSize    = 8
 
-	// latestRewriteMarker is the join progress row holding the position of the
+	// The rewrite marker is the join progress row holding the position of the
 	// last replacement of all of a room's joined hosts. It cannot collide with
 	// a Matrix event ID, which starts with $.
 	latestRewriteMarker = "rewrite:latest"
 
-	// latestMembershipMarker likewise holds the position of the last output
+	// The restore marker distinguishes snapshots from ordinary rewrites: a
+	// delayed delta may still need applying after a rewrite, but not a restore.
+	latestRestoreMarker = "restore:latest"
+
+	// The membership marker likewise holds the position of the last output
 	// which changed the joined hosts of a room.
 	latestMembershipMarker = "members:latest"
 
-	// removedJoinPrefix precedes the event ID of a removed join in the row
+	// The removed-join prefix precedes the event ID of a removed join in the row
 	// holding the position of its removal, which a redelivered rewrite must
 	// not undo. These rows last until all hosts are replaced at a later position.
 	// Do not limit their number: a rewrite delivered after a dropped row would
@@ -104,23 +109,23 @@ func (d *Database) RestoreJoinedHosts(ctx context.Context, roomID string, hosts 
 	return err
 }
 
-func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, roomID, incarnation string, sequence uint64) (uint64, error) {
+func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, roomID, incarnation string, sequence uint64) error {
 	// Insert first so SQLite takes its write lock before reading, instead of
 	// starting a read transaction that must be upgraded later.
 	result, err := txn.ExecContext(ctx,
 		`INSERT INTO federationsender_room_stream_progress (room_id,stream_incarnation,stream_seq) VALUES ($1,$2,$3) ON CONFLICT (room_id) DO NOTHING`,
 		roomID, incarnation, sequence)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if inserted != 0 {
 		// Old join-progress rows cannot be compared with this stream.
 		_, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID)
-		return sequence, err
+		return err
 	}
 	// Lock the existing row before comparing and updating it. PostgreSQL needs
 	// FOR UPDATE to serialize concurrent writers; SQLite does not support it.
@@ -131,29 +136,29 @@ func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, ro
 	var previous string
 	var previousSeq uint64
 	if err = txn.QueryRowContext(ctx, query, roomID).Scan(&previous, &previousSeq); err != nil {
-		return 0, err
+		return err
 	}
 	switch {
 	case previous != incarnation:
 		previousTime, previousErr := time.Parse(time.RFC3339Nano, previous)
 		currentTime, currentErr := time.Parse(time.RFC3339Nano, incarnation)
 		if previousErr == nil && currentErr == nil && currentTime.Before(previousTime) {
-			return 0, fmt.Errorf("%w: stale room output stream incarnation %s (current %s)", types.ErrMembershipSnapshotOvertaken, incarnation, previous)
+			return fmt.Errorf("%w: stale room output stream incarnation %s (current %s)", types.ErrMembershipSnapshotOvertaken, incarnation, previous)
 		}
 		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
-			return 0, err
+			return err
 		}
 		_, err = txn.ExecContext(ctx,
 			`UPDATE federationsender_room_stream_progress SET stream_incarnation=$1,stream_seq=$2 WHERE room_id=$3`,
 			incarnation, sequence, roomID)
-		return sequence, err
+		return err
 	case sequence > previousSeq:
 		_, err = txn.ExecContext(ctx,
 			`UPDATE federationsender_room_stream_progress SET stream_seq=$1 WHERE room_id=$2`,
 			sequence, roomID)
-		return sequence, err
+		return err
 	default:
-		return previousSeq, nil
+		return nil
 	}
 }
 
@@ -180,7 +185,7 @@ func removedJoins(ctx context.Context, txn *sql.Tx, roomID string) (map[string]b
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close() //nolint:errcheck // rows.Err reports read failures.
+	defer internal.CloseAndLogIfError(ctx, rows, "removedJoins: failed to close rows")
 	removed := make(map[string]bool)
 	for rows.Next() {
 		var id string
@@ -206,7 +211,7 @@ func (d *Database) updateRoom(
 			recordJoinProgress := false
 			switch {
 			case restore:
-				if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
+				if err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
 					return fmt.Errorf("record restored room stream progress: %w", err)
 				}
 				// Other output may have been consumed since the snapshot, as is
@@ -223,7 +228,7 @@ func (d *Database) updateRoom(
 				joinSequence = sequence + 1
 				recordJoinProgress = true
 			case sequence > 0:
-				_, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
+				err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
 				if errors.Is(err, types.ErrMembershipSnapshotOvertaken) {
 					// Output of a stream which has been replaced since. The hosts
 					// already reflect the newer stream, so only report them: the
@@ -234,13 +239,17 @@ func (d *Database) updateRoom(
 				if err != nil {
 					return fmt.Errorf("record room stream progress: %w", err)
 				}
-				if rewriteID != "" {
-					// Only a later replacement of all hosts makes this one
-					// obsolete. Later ordinary events change some hosts only, so
-					// a rewrite they overtook still has to be applied.
+				if rewriteID != "" || len(addHosts) > 0 || len(removeHosts) > 0 {
+					// A newer replacement makes an old rewrite obsolete. Only a
+					// restore covers ordinary deltas: an ordinary rewrite may be
+					// delivered before a delta that still needs applying.
+					marker := latestRewriteMarker
+					if rewriteID == "" {
+						marker = latestRestoreMarker
+					}
 					var overtaken bool
 					err = txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
-					WHERE room_id=$1 AND event_id=$2 AND stream_seq >= $3)`, roomID, latestRewriteMarker, sequence).Scan(&overtaken)
+					WHERE room_id=$1 AND event_id=$2 AND stream_seq >= $3)`, roomID, marker, sequence).Scan(&overtaken)
 					if err != nil {
 						return fmt.Errorf("read latest rewrite position: %w", err)
 					}
@@ -310,6 +319,11 @@ func (d *Database) updateRoom(
 				if restore || (rewriteID != "" && sequence > 0) {
 					if err = recordPosition(latestRewriteMarker, sequence); err != nil {
 						return err
+					}
+					if restore {
+						if err = recordPosition(latestRestoreMarker, sequence); err != nil {
+							return err
+						}
 					}
 					// Rewrites before this one are obsolete from now on, and so
 					// are the removals which only they could undo.

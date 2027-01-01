@@ -100,7 +100,9 @@ type DeviceListUpdater struct {
 	updateGeneration map[string]uint64
 
 	// staleMarks limits how many lists are marked stale at the same time.
-	staleMarks chan struct{}
+	staleMarks    chan struct{}
+	manualMarksMu sync.Mutex
+	manualMarks   map[string]*manualStaleMark
 
 	db          DeviceListUpdaterDatabase
 	api         DeviceListUpdaterAPI
@@ -132,6 +134,12 @@ type DeviceListUpdater struct {
 	// that room's servers were only partly known, so some may have missed it.
 	pendingLocalLists      map[string]map[string]uint64
 	pendingLocalGeneration uint64
+}
+
+type manualStaleMark struct {
+	marked   chan struct{}
+	notified chan struct{}
+	err      error
 }
 
 // DeviceListUpdaterDatabase is the subset of functionality from storage.Database required for the updater.
@@ -303,7 +311,52 @@ func (u *DeviceListUpdater) ManualUpdate(ctx context.Context, serverName spec.Se
 	// supersede a fetch that is already in flight. Discarding that fetch would
 	// start a second one (and, in QueryKeys, a direct /keys/query) for the same
 	// answer. Callers which do know of a newer change use InvalidateAndUpdate.
-	return u.markStaleAndNotify(ctx, userID, false)
+	u.manualMarksMu.Lock()
+	if u.manualMarks == nil {
+		u.manualMarks = make(map[string]*manualStaleMark)
+	}
+	work := u.manualMarks[userID]
+	started := false
+	if work == nil {
+		started = true
+		work = &manualStaleMark{marked: make(chan struct{}), notified: make(chan struct{})}
+		u.manualMarks[userID] = work
+		if !u.process.Go(func() {
+			work.err = u.markStale(u.process.Context(), userID, false) //nolint:contextcheck // persistence must outlive the caller
+			close(work.marked)
+			u.manualMarksMu.Lock()
+			delete(u.manualMarks, userID)
+			u.manualMarksMu.Unlock()
+			defer close(work.notified)
+			if work.err == nil {
+				u.notifyWorkers(ctx, userID)
+			}
+		}) {
+			delete(u.manualMarks, userID)
+			u.manualMarksMu.Unlock()
+			if err := u.process.Context().Err(); err != nil {
+				return err
+			}
+			return errors.New("device list updater is shutting down")
+		}
+	}
+	u.manualMarksMu.Unlock()
+	select {
+	case <-work.marked:
+		if work.err != nil {
+			return fmt.Errorf("failed to mark device list for %s as stale: %w", userID, work.err)
+		}
+	case <-ctx.Done():
+		return fmt.Errorf("still marking device list for %s as stale: %w", userID, ctx.Err())
+	}
+	if started {
+		<-work.notified
+	} else {
+		// Only the write is shared. The caller which started it may have run out
+		// of time and not wait for the fetch, so wait for it here.
+		u.notifyWorkers(ctx, userID)
+	}
+	return nil
 }
 
 // InvalidateAndUpdate is ManualUpdate for a caller which has learnt that the
@@ -1161,14 +1214,14 @@ func (u *DeviceListUpdater) generation(userID string) uint64 {
 // and verify the fetch generation before calling this method.
 func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error {
 	ctx := u.process.Context() // Persistence outlives individual requests, but not ownership.
-	keys := make([]api.DeviceMessage, len(res.Devices))
-	for i, device := range res.Devices {
+	keys := make([]api.DeviceMessage, 0, len(res.Devices))
+	for _, device := range res.Devices {
 		keyJSON, err := json.Marshal(device.Keys)
 		if err != nil {
 			util.GetLogger(ctx).WithField("keys", device.Keys).Error("failed to marshal keys, skipping device")
 			continue
 		}
-		keys[i] = api.DeviceMessage{
+		keys = append(keys, api.DeviceMessage{
 			Type:     api.TypeDeviceKeyUpdate,
 			StreamID: res.StreamID,
 			DeviceKeys: &api.DeviceKeys{
@@ -1177,7 +1230,7 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 				UserID:      res.UserID,
 				KeyJSON:     keyJSON,
 			},
-		}
+		})
 	}
 
 	deviceCount := len(keys)

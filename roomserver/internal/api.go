@@ -31,6 +31,7 @@ import (
 	"codefloe.com/pat-s/zendrite/setup/config"
 	"codefloe.com/pat-s/zendrite/setup/jetstream"
 	"codefloe.com/pat-s/zendrite/setup/process"
+	"codefloe.com/pat-s/zendrite/syncapi/synctypes"
 	userapi "codefloe.com/pat-s/zendrite/userapi/api"
 )
 
@@ -101,8 +102,14 @@ func (r *RoomserverInternalAPI) QueryMembershipsAtOutputPosition(
 		return response, "", 0, err
 	}
 	defer updater.Rollback() //nolint:errcheck
-	if err = r.QueryMembershipsForRoom(ctx, &api.QueryMembershipsForRoomRequest{RoomID: roomID, JoinedOnly: true}, &response); err != nil {
+	events, err := updater.JoinedMemberships(ctx)
+	if err != nil {
 		return response, "", 0, err
+	}
+	for _, event := range events {
+		response.JoinEvents = append(response.JoinEvents, synctypes.ToClientEventDefault(func(roomID spec.RoomID, senderID spec.SenderID) (*spec.UserID, error) {
+			return updater.UserIDForSender(ctx, roomID, senderID)
+		}, event))
 	}
 	incarnation, sequence, err := streamPosition(ctx)
 	return response, incarnation, sequence, err
