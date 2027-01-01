@@ -502,7 +502,11 @@ func (d *Database) WriteEventWithRewrite(
 		for _, event := range addStateEvents {
 			if wanted[event.EventID()] {
 				filteredStateEvents = append(filteredStateEvents, event)
+				delete(wanted, event.EventID())
 			}
+		}
+		if len(wanted) > 0 {
+			return fmt.Errorf("%w: %d missing for %s", types.ErrStateEventsNotLoaded, len(wanted), ev.EventID())
 		}
 		err = d.writeEventTx(ctx, txn, ev, filteredStateEvents,
 			msg.AddsStateEventIDs, msg.RemovesStateEventIDs, msg.TransactionID,

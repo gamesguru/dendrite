@@ -1616,7 +1616,17 @@ func (w *PartialStateWorker) applyState(
 // refreshJoinedHosts replaces the joined hosts of a room with the servers of its
 // joined members, as known from the room's current state.
 func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID string) error {
-	const maxSnapshotAttempts = 3
+	const (
+		maxSnapshotAttempts = 3
+		streamStateTimeout  = 5 * time.Second
+	)
+	// The position is read while the room is locked against updates. Limit each
+	// attempt, so that a NATS outage is waited out below without the lock.
+	streamState := func(ctx context.Context) (string, uint64, error) {
+		stateCtx, cancel := context.WithTimeout(ctx, streamStateTimeout)
+		defer cancel()
+		return w.fedAPI.outputStreamState(stateCtx)
+	}
 	for attempt := 0; attempt < maxSnapshotAttempts; attempt++ {
 		var res roomserverAPI.QueryMembershipsForRoomResponse
 		var incarnation string
@@ -1625,7 +1635,21 @@ func (w *PartialStateWorker) refreshJoinedHosts(ctx context.Context, roomID stri
 			QueryMembershipsAtOutputPosition(context.Context, string, func(context.Context) (string, uint64, error)) (roomserverAPI.QueryMembershipsForRoomResponse, string, uint64, error)
 		}); ok {
 			var err error
-			res, incarnation, streamSeq, err = reader.QueryMembershipsAtOutputPosition(ctx, roomID, w.fedAPI.outputStreamState)
+			res, incarnation, streamSeq, err = reader.QueryMembershipsAtOutputPosition(ctx, roomID, streamState)
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				// The complete state is already applied, so keep waiting for
+				// NATS rather than fetching all of it again.
+				logrus.WithError(err).WithField("room_id", roomID).Warn("Waiting for the output stream to refresh the joined hosts")
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				attempt--
+				continue
+			}
 			if err != nil {
 				return fmt.Errorf("capture membership and output position: %w", err)
 			}

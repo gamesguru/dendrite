@@ -351,25 +351,39 @@ func (s *OutputRoomEventConsumer) onRedactEvent(
 	})
 }
 
-func (s *OutputRoomEventConsumer) onNewRoomEvent(
-	ctx context.Context, msg api.OutputNewRoomEvent,
-) error {
-	ev := msg.Event
-
-	// Create a root span for tracing message handling
-	trace, ctx := zendriteInternal.StartTask(ctx, "SyncAPI.onNewRoomEvent")
-	defer trace.EndTask()
-	trace.SetTag("room_id", ev.RoomID().String())
-	trace.SetTag("event_id", ev.EventID())
-	trace.SetTag("event_type", ev.Type())
-	if ev.StateKey() != nil {
-		trace.SetTag("state_key", *ev.StateKey())
+// rewriteAdditions returns the state events of a rewrite which are not in the
+// room's current state yet, so that an event rewriting the state of a large
+// room does not load all of it. It is only an estimate of what to load: the
+// write compares the states again in its own transaction.
+func (s *OutputRoomEventConsumer) rewriteAdditions(ctx context.Context, msg *api.OutputNewRoomEvent) ([]string, error) {
+	applied, err := s.db.HasStateDelta(ctx, msg.Event.EventID())
+	if err != nil {
+		return nil, fmt.Errorf("s.db.HasStateDelta: %w", err)
 	}
+	if applied {
+		return nil, nil
+	}
+	current, err := s.db.CurrentStateEventIDs(ctx, msg.Event.RoomID().String())
+	if err != nil {
+		return nil, fmt.Errorf("s.db.CurrentStateEventIDs: %w", err)
+	}
+	have := make(map[string]bool, len(current))
+	for _, eventID := range current {
+		have[eventID] = true
+	}
+	adds := make([]string, 0)
+	for _, eventID := range msg.AddsStateEventIDs {
+		if !have[eventID] {
+			adds = append(adds, eventID)
+		}
+	}
+	return adds, nil
+}
 
-	started := time.Now()
-	// A rewrite can become an empty delta on redelivery. Always reconcile
-	// the notifier against the committed state for the original rewrite.
-	rewritesState := msg.RewritesState
+// loadAddedState returns the events of the state which msg adds, and prepares
+// them and the event itself for clients.
+func (s *OutputRoomEventConsumer) loadAddedState(ctx context.Context, msg *api.OutputNewRoomEvent) ([]*rstypes.HeaderedEvent, error) {
+	ev := msg.Event
 	addsStateEvents, missingEventIDs := msg.NeededStateEventIDs()
 
 	// Work out the list of events we need to find out about. Either
@@ -385,7 +399,7 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	if len(missingEventIDs) > 0 {
 		alreadyKnown, err := s.db.Events(ctx, missingEventIDs)
 		if err != nil {
-			return fmt.Errorf("s.db.Events: %w", err)
+			return nil, fmt.Errorf("s.db.Events: %w", err)
 		}
 		for _, knownEvent := range alreadyKnown {
 			knownEventIDs[knownEvent.EventID()] = true
@@ -411,7 +425,7 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 		}
 		eventsRes := &api.QueryEventsByIDResponse{}
 		if err := s.rsAPI.QueryEventsByID(ctx, eventsReq, eventsRes); err != nil {
-			return fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
+			return nil, fmt.Errorf("s.rsAPI.QueryEventsByID: %w", err)
 		}
 		for _, event := range eventsRes.Events {
 			addsStateEvents = append(addsStateEvents, event)
@@ -423,12 +437,44 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 		// also doesn't know about, but let's just be sure.
 		for eventID, found := range knownEventIDs {
 			if !found {
-				return fmt.Errorf("event %s is missing", eventID)
+				return nil, fmt.Errorf("event %s is missing", eventID)
 			}
 		}
 	}
 
-	err := s.updateStateEvents(ctx, append([]*rstypes.HeaderedEvent{ev}, addsStateEvents...))
+	if err := s.updateStateEvents(ctx, append([]*rstypes.HeaderedEvent{ev}, addsStateEvents...)); err != nil {
+		return nil, err
+	}
+	return addsStateEvents, nil
+}
+
+func (s *OutputRoomEventConsumer) onNewRoomEvent(
+	ctx context.Context, msg api.OutputNewRoomEvent,
+) error {
+	ev := msg.Event
+
+	// Create a root span for tracing message handling
+	trace, ctx := zendriteInternal.StartTask(ctx, "SyncAPI.onNewRoomEvent")
+	defer trace.EndTask()
+	trace.SetTag("room_id", ev.RoomID().String())
+	trace.SetTag("event_id", ev.EventID())
+	trace.SetTag("event_type", ev.Type())
+	if ev.StateKey() != nil {
+		trace.SetTag("state_key", *ev.StateKey())
+	}
+
+	started := time.Now()
+	// A rewrite can become an empty delta on redelivery. Always reconcile
+	// the notifier against the committed state for the original rewrite.
+	rewritesState := msg.RewritesState
+	load := msg
+	if rewritesState {
+		var err error
+		if load.AddsStateEventIDs, err = s.rewriteAdditions(ctx, &msg); err != nil {
+			return err
+		}
+	}
+	addsStateEvents, err := s.loadAddedState(ctx, &load)
 	if err != nil {
 		return err
 	}
@@ -478,6 +524,15 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 		if msg.RewritesState {
 			attempt := msg
 			pduPos, err = s.db.WriteEventWithRewrite(ctx, &attempt, addsStateEvents, excludeNewEventFromSync(&attempt), noBackfill...)
+			if errors.Is(err, types.ErrStateEventsNotLoaded) {
+				// The room's state changed since it was compared above, so
+				// load all of the rewrite's state and write it again.
+				if addsStateEvents, err = s.loadAddedState(ctx, &msg); err != nil {
+					return fmt.Errorf("%w: %w", types.ErrStateEventsNotLoaded, err)
+				}
+				attempt = msg
+				pduPos, err = s.db.WriteEventWithRewrite(ctx, &attempt, addsStateEvents, excludeNewEventFromSync(&attempt), noBackfill...)
+			}
 			if err == nil {
 				msg = attempt
 			}
@@ -502,6 +557,11 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 			// Nothing was written, so redelivery recalculates the prev events
 			// to purge instead of leaving a false marker behind.
 			log.WithField("event_id", ev.EventID()).WithError(err).Warn("Failed to look up the prev events of the event, returning it for redelivery")
+			return fmt.Errorf("write new event %s: %w", ev.EventID(), err)
+		}
+		if errors.Is(err, types.ErrStateEventsNotLoaded) {
+			// Nothing was written, so redelivery can load the state again.
+			log.WithField("event_id", ev.EventID()).WithError(err).Warn("Failed to load the state added by the event, returning it for redelivery")
 			return fmt.Errorf("write new event %s: %w", ev.EventID(), err)
 		}
 		// panic rather than continue with an inconsistent database

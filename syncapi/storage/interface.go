@@ -210,7 +210,8 @@ type Database interface {
 	) (types.StreamPosition, error)
 	// WriteEventWithRewrite writes an output room event whose state rewrite is
 	// compared with the current state and applied under the same room-serialized
-	// transaction.
+	// transaction. It writes nothing and returns types.ErrStateEventsNotLoaded if
+	// addStateEvents lacks an event which the rewrite adds to the current state.
 	WriteEventWithRewrite(ctx context.Context, msg *api.OutputNewRoomEvent,
 		addStateEvents []*rstypes.HeaderedEvent, excludeFromSync bool,
 		purgePrevEventIDs ...string,

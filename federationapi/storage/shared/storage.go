@@ -47,12 +47,10 @@ const (
 	// removedJoinPrefix precedes the event ID of a removed join in the row
 	// holding the position of its removal, which a redelivered rewrite must
 	// not undo. These rows last until all hosts are replaced at a later position.
+	// Do not limit their number: a rewrite delivered after a dropped row would
+	// bring back the server which left. There is at most one for each row of
+	// federationsender_removed_state_events, which is not limited either.
 	removedJoinPrefix = "removed:"
-
-	// maxRetainedRemovedJoins bounds removal tombstones to the recovery window
-	// in which a delayed rewrite can still be delivered. Current joins keep
-	// their own progress rows independently.
-	maxRetainedRemovedJoins = 1024
 )
 
 type Database struct {
@@ -394,14 +392,6 @@ func (d *Database) updateRoom(
 					}
 					if sequence > 0 {
 						if err = recordPosition(removedJoinPrefix+eventID, sequence); err != nil {
-							return err
-						}
-						if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress
-						WHERE room_id=$1 AND event_id LIKE $2 AND event_id NOT IN (
-							SELECT event_id FROM federationsender_join_progress
-							WHERE room_id=$1 AND event_id LIKE $2
-							ORDER BY stream_seq DESC LIMIT $3
-						)`, roomID, removedJoinPrefix+"%", maxRetainedRemovedJoins); err != nil {
 							return err
 						}
 					}
