@@ -7,6 +7,7 @@
 package routing
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -767,6 +768,14 @@ func (r *downloadRequest) respondFromStore(
 	}
 	defer responseFile.Close()
 
+	// Read the start of the file before describing it in the headers, so that an
+	// unreadable file can still be answered with a fallback or a JSON error.
+	body := bufio.NewReader(responseFile)
+	if _, err = body.Peek(1); err != nil && !errors.Is(err, io.EOF) {
+		w.Header().Del("Content-Disposition")
+		return nil, fmt.Errorf("read media file: %w", err)
+	}
+
 	contentType := responseContentType(responseMetadata)
 	w.Header().Set("Content-Type", string(contentType))
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(responseMetadata.FileSizeBytes), 10))
@@ -775,12 +784,12 @@ func (r *downloadRequest) respondFromStore(
 
 	if !r.multipartResponse {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
-		if _, err = io.Copy(w, responseFile); err != nil {
+		if _, err = io.Copy(w, body); err != nil {
 			return nil, fmt.Errorf("io.Copy: %w", err)
 		}
 	} else {
 		var written int64
-		written, err = multipartResponse(w, string(contentType), responseFile)
+		written, err = multipartResponse(w, string(contentType), body)
 		if err != nil {
 			return nil, err
 		}

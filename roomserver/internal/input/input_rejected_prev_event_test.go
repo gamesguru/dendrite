@@ -6,8 +6,6 @@
 package input_test
 
 import (
-	"database/sql"
-	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -133,9 +131,6 @@ func TestRemoteStateAfterRejectedPrevEventLeavesItOut(t *testing.T) {
 			info, err := internalAPI.DB.RoomInfo(ctx, room.ID)
 			require.NoError(t, err)
 			isRejected, err := internalAPI.DB.IsEventRejected(ctx, info.RoomNID, ev.EventID())
-			if errors.Is(err, sql.ErrNoRows) {
-				return true // not stored at all
-			}
 			require.NoError(t, err)
 			return isRejected
 		}
@@ -151,9 +146,8 @@ func TestRemoteStateAfterRejectedPrevEventLeavesItOut(t *testing.T) {
 		require.True(t, rejected(rejoin))
 
 		before := federation.stateHits.Load()
-		if err := send(api.KindNew, live); err != nil {
-			require.True(t, api.IsInputRejected(err), "the live event failed: %v", err)
-		}
+		require.NoError(t, send(api.KindNew, live))
+		require.False(t, rejected(live), "a live descendant must not be rejected solely for following a rejected event")
 		require.Greater(t, federation.stateHits.Load(), before)
 		require.True(t, rejected(message), "a banned user's message must be rejected")
 	})

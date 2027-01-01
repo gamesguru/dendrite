@@ -1201,7 +1201,7 @@ func (r *Queryer) QueryMediaReferences(
 			if len(matchingEventIDs) == 0 {
 				continue
 			}
-			visible, err := r.mediaReferencesVisibleToUser(ctx, roomInfo, roomID, *userID, matchingEventIDs)
+			visible, err := r.mediaReferencesVisibleToUser(ctx, roomInfo, roomID, *userID, matchingEventIDs, eventJSONs)
 			if err != nil {
 				util.GetLogger(ctx).WithError(err).WithField("room_id", roomID).Warn("QueryMediaReferences: failed to check event visibility")
 				continue
@@ -1246,6 +1246,7 @@ func (r *Queryer) stateIncomplete(ctx context.Context, info *types.RoomInfo) boo
 // the user is currently joined to the room.
 func (r *Queryer) mediaReferencesVisibleToUser(
 	ctx context.Context, roomInfo *types.RoomInfo, roomID string, userID spec.UserID, eventIDs []string,
+	eventJSONs map[string][]byte,
 ) (bool, error) {
 	parsedRoomID, err := spec.NewRoomID(roomID)
 	if err != nil {
@@ -1279,11 +1280,12 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 	for _, eventID := range eventIDs {
 		nid, haveSnapshot := snapshotOf[eventID]
 		visibility, cached := visibilityBySnapshot[nid]
-		if !haveSnapshot || !cached {
+		if !haveSnapshot || nid == 0 || !cached {
 			// Only complete before-state can establish that the room used
-			// the default shared visibility.
+			// the default shared visibility. A create event legitimately has
+			// no before-state snapshot and used the shared default itself.
 			visibility = gomatrixserverlib.HistoryVisibilityJoined
-			if haveSnapshot && nid != 0 && !incomplete {
+			if isCreateEvent(eventJSONs[eventID]) || (!incomplete && haveSnapshot && nid != 0) {
 				visibility = gomatrixserverlib.HistoryVisibilityShared
 			}
 			state, err := r.DB.GetHistoryVisibilityState(ctx, roomInfo, eventID, string(userID.Domain()))
@@ -1299,7 +1301,7 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 					break
 				}
 			}
-			if haveSnapshot {
+			if haveSnapshot && nid != 0 {
 				visibilityBySnapshot[nid] = visibility
 			}
 		}
@@ -1324,6 +1326,17 @@ func (r *Queryer) mediaReferencesVisibleToUser(
 		}
 	}
 	return false, nil
+}
+
+func isCreateEvent(eventJSON []byte) bool {
+	var header struct {
+		Type     string  `json:"type"`
+		StateKey *string `json:"state_key"`
+	}
+	if err := json.Unmarshal(eventJSON, &header); err != nil {
+		return false
+	}
+	return header.Type == spec.MRoomCreate && header.StateKey != nil && *header.StateKey == ""
 }
 
 type mediaURIReferenceMatcher struct {

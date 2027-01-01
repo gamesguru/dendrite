@@ -30,6 +30,9 @@ func (r *FederationInternalAPI) PerformDirectoryLookup(
 	request *api.PerformDirectoryLookupRequest,
 	response *api.PerformDirectoryLookupResponse,
 ) (err error) {
+	if limited := r.rateLimitError(request.ServerName); limited != nil {
+		return limited
+	}
 	if !r.shouldAttemptDirectFederation(request.ServerName) { //nolint:contextcheck
 		return fmt.Errorf("relay servers have no meaningful response for directory lookup")
 	}
@@ -41,6 +44,9 @@ func (r *FederationInternalAPI) PerformDirectoryLookup(
 		request.RoomAlias,
 	)
 	if err != nil {
+		if limited := r.recordRateLimit(request.ServerName, err); limited != nil {
+			return limited
+		}
 		failBlacklistableError(err, r.statistics.ForServer(request.ServerName)) //nolint:contextcheck
 		return err
 	}

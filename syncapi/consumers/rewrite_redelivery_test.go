@@ -42,6 +42,20 @@ func (d *failingReloadDatabase) WriteEvent(
 ) (types.StreamPosition, error) {
 	pos, err := d.Database.WriteEvent(ctx, ev, addStateEvents, addStateEventIDs, removeStateEventIDs,
 		transactionID, excludeFromSync, historyVisibility, purgePrevEventIDs...)
+	d.afterWrite(err)
+	return pos, err
+}
+
+func (d *failingReloadDatabase) WriteEventWithRewrite(
+	ctx context.Context, msg *api.OutputNewRoomEvent, addStateEvents []*rstypes.HeaderedEvent,
+	excludeFromSync bool, purgePrevEventIDs ...string,
+) (types.StreamPosition, error) {
+	pos, err := d.Database.WriteEventWithRewrite(ctx, msg, addStateEvents, excludeFromSync, purgePrevEventIDs...)
+	d.afterWrite(err)
+	return pos, err
+}
+
+func (d *failingReloadDatabase) afterWrite(err error) {
 	if err == nil && d.failed {
 		d.once.Do(func() {
 			if d.cancel != nil {
@@ -49,7 +63,6 @@ func (d *failingReloadDatabase) WriteEvent(
 			}
 		})
 	}
-	return pos, err
 }
 
 type rewriteRoomserverAPI struct {

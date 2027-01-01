@@ -38,10 +38,21 @@ type joinedHostStore struct {
 	hosts    map[string]spec.ServerName
 	removed  map[string]bool
 	progress map[string]uint64
+	rewrites map[string]bool
 }
 
-func (s *joinedHostStore) RewriteRoom(ctx context.Context, roomID, _ string, hosts []types.JoinedHost, sequence uint64) ([]types.JoinedHost, error) {
-	return s.UpdateRoom(ctx, roomID, hosts, nil, nil, true, sequence)
+func (s *joinedHostStore) RewriteRoom(ctx context.Context, roomID, eventID string, hosts []types.JoinedHost, sequence uint64) ([]types.JoinedHost, error) {
+	if s.rewrites[eventID] {
+		return s.GetJoinedHosts(ctx, roomID)
+	}
+	old, err := s.UpdateRoom(ctx, roomID, hosts, nil, nil, true, sequence)
+	if err == nil {
+		if s.rewrites == nil {
+			s.rewrites = make(map[string]bool)
+		}
+		s.rewrites[eventID] = true
+	}
+	return old, err
 }
 
 func (s *joinedHostStore) UpdateRoom(_ context.Context, _ string, add []types.JoinedHost, remove, keepRemoved []string, purge bool, sequence uint64) (old []types.JoinedHost, err error) {
@@ -229,6 +240,7 @@ func TestRedeliveredJoinKeepsLaterMemberships(t *testing.T) {
 		db.hosts = map[string]spec.ServerName{creatorJoinID: "test", otherJoin.EventID(): "other.example"}
 		db.removed = nil
 		db.progress = nil
+		db.rewrites = nil
 	}
 
 	// The user joined, changed their name and left before the join is retried.

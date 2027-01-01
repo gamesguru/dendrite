@@ -524,7 +524,9 @@ func (s *OutputRoomEventConsumer) outputStreamIncarnation(ctx context.Context) (
 }
 
 // overtakenRewrite preserves later joins only if their output has already
-// been consumed. Absence from current state alone cannot prove a removal.
+// been consumed. Absence from current state alone cannot prove a removal: the
+// store keeps the position of each removal and leaves out the joins of the
+// rewrite which later output removed.
 func (s *OutputRoomEventConsumer) overtakenRewrite(roomID string, rewritten []types.JoinedHost) ([]types.JoinedHost, error) {
 	events, err := s.currentMemberships(roomID, nil, true)
 	if err != nil {

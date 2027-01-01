@@ -785,6 +785,9 @@ func (t *missingStateReq) lookupStateAfterEventLocally(ctx context.Context, even
 		if len(found) == 0 {
 			break
 		}
+		for _, ev := range found {
+			t.hadEvent(ev.EventID())
+		}
 		res.AuthEvents = append(res.AuthEvents, found...)
 		nextAuthIDs := make([][]string, 0, len(found))
 		for _, ev := range found {
@@ -1592,6 +1595,9 @@ func (t *missingStateReq) lookupEvent(ctx context.Context, roomVersion gomatrixs
 				// so verify the stored JSON itself and keep it only as a last resort.
 				storedPrunedFallback = events[0].PDU
 			} else {
+				// A pruned copy is not marked, so that a full one fetched
+				// below is still stored.
+				t.hadEvent(missingEventID)
 				return events[0].PDU, nil
 			}
 		}

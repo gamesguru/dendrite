@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gamesguru/gomatrixserverlib"
@@ -33,6 +34,25 @@ import (
 const (
 	maxRetainedRetiredServerKeys = 3000
 	notaryCursorTimestampSize    = 8
+
+	// latestRewriteMarker is the join progress row holding the position of the
+	// last replacement of all of a room's joined hosts. It cannot collide with
+	// a Matrix event ID, which starts with $.
+	latestRewriteMarker = "rewrite:latest"
+
+	// latestMembershipMarker likewise holds the position of the last output
+	// which changed the joined hosts of a room.
+	latestMembershipMarker = "members:latest"
+
+	// removedJoinPrefix precedes the event ID of a removed join in the row
+	// holding the position of its removal, which a redelivered rewrite must
+	// not undo. These rows last until all hosts are replaced at a later position.
+	removedJoinPrefix = "removed:"
+
+	// maxRetainedRemovedJoins bounds removal tombstones to the recovery window
+	// in which a delayed rewrite can still be delivered. Current joins keep
+	// their own progress rows independently.
+	maxRetainedRemovedJoins = 1024
 )
 
 type Database struct {
@@ -117,6 +137,11 @@ func (d *Database) recordRoomStreamProgress(ctx context.Context, txn *sql.Tx, ro
 	}
 	switch {
 	case previous != incarnation:
+		previousTime, previousErr := time.Parse(time.RFC3339Nano, previous)
+		currentTime, currentErr := time.Parse(time.RFC3339Nano, incarnation)
+		if previousErr == nil && currentErr == nil && currentTime.Before(previousTime) {
+			return 0, fmt.Errorf("%w: stale room output stream incarnation %s (current %s)", types.ErrMembershipSnapshotOvertaken, incarnation, previous)
+		}
 		if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1`, roomID); err != nil {
 			return 0, err
 		}
@@ -149,6 +174,26 @@ func (d *Database) restoredJoinPosition(ctx context.Context, txn *sql.Tx, roomID
 	return sequence + 1, true, nil
 }
 
+// removedJoins returns the joins of a room whose removal is still recorded.
+func removedJoins(ctx context.Context, txn *sql.Tx, roomID string) (map[string]bool, error) {
+	rows, err := txn.QueryContext(ctx,
+		`SELECT event_id FROM federationsender_join_progress WHERE room_id=$1 AND event_id LIKE $2`,
+		roomID, removedJoinPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck // rows.Err reports read failures.
+	removed := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		removed[strings.TrimPrefix(id, removedJoinPrefix)] = true
+	}
+	return removed, rows.Err()
+}
+
 func (d *Database) updateRoom(
 	ctx context.Context,
 	roomID string,
@@ -163,15 +208,48 @@ func (d *Database) updateRoom(
 			recordJoinProgress := false
 			switch {
 			case restore:
-				effective, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
-				if err != nil {
+				if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
 					return fmt.Errorf("record restored room stream progress: %w", err)
 				}
-				joinSequence = effective + 1
+				// Other output may have been consumed since the snapshot, as is
+				// usual in a busy room. Only a membership change makes it old.
+				var overtaken bool
+				err := txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
+				WHERE room_id=$1 AND event_id=$2 AND stream_seq > $3)`, roomID, latestMembershipMarker, sequence).Scan(&overtaken)
+				if err != nil {
+					return fmt.Errorf("read latest membership position: %w", err)
+				}
+				if overtaken {
+					return fmt.Errorf("%w: memberships changed after %d", types.ErrMembershipSnapshotOvertaken, sequence)
+				}
+				joinSequence = sequence + 1
 				recordJoinProgress = true
 			case sequence > 0:
-				if _, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence); err != nil {
+				_, err := d.recordRoomStreamProgress(ctx, txn, roomID, incarnation, sequence)
+				if errors.Is(err, types.ErrMembershipSnapshotOvertaken) {
+					// Output of a stream which has been replaced since. The hosts
+					// already reflect the newer stream, so only report them: the
+					// event itself may still have to be sent.
+					joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
+					return err
+				}
+				if err != nil {
 					return fmt.Errorf("record room stream progress: %w", err)
+				}
+				if rewriteID != "" {
+					// Only a later replacement of all hosts makes this one
+					// obsolete. Later ordinary events change some hosts only, so
+					// a rewrite they overtook still has to be applied.
+					var overtaken bool
+					err = txn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM federationsender_join_progress
+					WHERE room_id=$1 AND event_id=$2 AND stream_seq >= $3)`, roomID, latestRewriteMarker, sequence).Scan(&overtaken)
+					if err != nil {
+						return fmt.Errorf("read latest rewrite position: %w", err)
+					}
+					if overtaken {
+						joinedHosts, err = d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
+						return err
+					}
 				}
 				joinSequence = sequence
 				recordJoinProgress = true
@@ -185,14 +263,29 @@ func (d *Database) updateRoom(
 			}
 			// Record the output that installed each join in the same transaction.
 			// A later restoration can overtake a retried leave, even across restarts.
+			forgetJoin := func(id string) error {
+				_, err := txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress WHERE room_id=$1 AND event_id=$2`, roomID, id)
+				return err
+			}
+			recordPosition := func(id string, position uint64) error {
+				_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
+				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
+				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, position)
+				return err
+			}
 			recordJoin := func(id string) error {
 				if !recordJoinProgress {
 					return nil
 				}
-				_, err := txn.ExecContext(ctx, `INSERT INTO federationsender_join_progress (room_id,event_id,stream_seq)
-				VALUES ($1,$2,$3) ON CONFLICT (room_id,event_id) DO UPDATE SET stream_seq=excluded.stream_seq
-				WHERE federationsender_join_progress.stream_seq < excluded.stream_seq`, roomID, id, joinSequence)
-				return err
+				if err := forgetJoin(removedJoinPrefix + id); err != nil {
+					return err
+				}
+				return recordPosition(id, joinSequence)
+			}
+			if !restore && sequence > 0 && (rewriteID != "" || len(addHosts) > 0 || len(removeHosts) > 0) {
+				if err := recordPosition(latestMembershipMarker, sequence); err != nil {
+					return err
+				}
 			}
 			if purgeRoomFirst {
 				oldHosts, err := d.FederationJoinedHosts.SelectJoinedHostsWithTx(ctx, txn, roomID)
@@ -215,6 +308,21 @@ func (d *Database) updateRoom(
 						return err
 					}
 				}
+				removedLater := make(map[string]bool)
+				if restore || (rewriteID != "" && sequence > 0) {
+					if err = recordPosition(latestRewriteMarker, sequence); err != nil {
+						return err
+					}
+					// Rewrites before this one are obsolete from now on, and so
+					// are the removals which only they could undo.
+					if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress
+					WHERE room_id=$1 AND event_id LIKE $2 AND stream_seq <= $3`, roomID, removedJoinPrefix+"%", sequence); err != nil {
+						return err
+					}
+					if removedLater, err = removedJoins(ctx, txn, roomID); err != nil {
+						return err
+					}
+				}
 				if err = d.FederationJoinedHosts.DeleteJoinedHostsForRoom(ctx, txn, roomID); err != nil {
 					return fmt.Errorf("d.FederationJoinedHosts.DeleteJoinedHosts: %w", err)
 				}
@@ -229,15 +337,21 @@ func (d *Database) updateRoom(
 					if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, oldHost.MemberEventID); err != nil {
 						return err
 					}
+					if err = forgetJoin(oldHost.MemberEventID); err != nil {
+						return err
+					}
 				}
 				for _, add := range addHosts {
+					if removedLater[add.MemberEventID] {
+						// A later applied removal supersedes a redelivered rewrite.
+						continue
+					}
 					if slices.Contains(keepRemoved, add.MemberEventID) {
 						removed, err := d.FederationJoinedHosts.IsRemovedStateEvent(ctx, txn, roomID, add.MemberEventID)
 						if err != nil {
 							return err
 						}
 						if removed {
-							// A later applied removal supersedes a redelivered rewrite.
 							continue
 						}
 					}
@@ -274,6 +388,22 @@ func (d *Database) updateRoom(
 					removals = append(removals, eventID)
 					if err = d.FederationJoinedHosts.InsertRemovedStateEvent(ctx, txn, roomID, eventID); err != nil {
 						return err
+					}
+					if err = forgetJoin(eventID); err != nil {
+						return err
+					}
+					if sequence > 0 {
+						if err = recordPosition(removedJoinPrefix+eventID, sequence); err != nil {
+							return err
+						}
+						if _, err = txn.ExecContext(ctx, `DELETE FROM federationsender_join_progress
+						WHERE room_id=$1 AND event_id LIKE $2 AND event_id NOT IN (
+							SELECT event_id FROM federationsender_join_progress
+							WHERE room_id=$1 AND event_id LIKE $2
+							ORDER BY stream_seq DESC LIMIT $3
+						)`, roomID, removedJoinPrefix+"%", maxRetainedRemovedJoins); err != nil {
+							return err
+						}
 					}
 				}
 				for _, add := range addHosts {

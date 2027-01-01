@@ -397,8 +397,18 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 }
 
 func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID string) (bool, error) {
+	return s.HasStateDeltaTx(ctx, nil, eventID)
+}
+
+func (s *outputRoomEventsStatements) HasStateDeltaTx(ctx context.Context, txn *sql.Tx, eventID string) (bool, error) {
 	var applied bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND "+hasStateDeltaSQL+")", eventID).Scan(&applied)
+	query := "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND " + hasStateDeltaSQL + ")"
+	var err error
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	}
 	return applied, err
 }
 

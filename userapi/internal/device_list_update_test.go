@@ -177,6 +177,9 @@ func (d *mockDeviceListUpdaterDatabase) isStale(userID string) bool {
 // StoreRemoteDeviceKeys persists the given keys. Keys with the same user ID and device ID will be replaced. An empty KeyJSON removes the key
 // for this (user, device). Does not modify the stream ID for keys.
 func (d *mockDeviceListUpdaterDatabase) StoreRemoteDeviceKeys(ctx context.Context, keys []api.DeviceMessage, clear []string) error {
+	for _, userID := range clear {
+		delete(d.localKeys, userID)
+	}
 	d.storedKeys = append(d.storedKeys, keys...)
 	return nil
 }
@@ -1185,7 +1188,10 @@ func TestDeviceListUpdater_UnPartialStatedDropsListsOfThoseNoLongerJoined(t *tes
 
 func TestDeviceListUpdaterEmptyRemoteListAnnouncesDeletion(t *testing.T) {
 	const userID = "@derek:remote.test"
-	db := &mockDeviceListUpdaterDatabase{staleUsers: map[string]bool{userID: true}}
+	db := &mockDeviceListUpdaterDatabase{
+		staleUsers: map[string]bool{userID: true},
+		localKeys:  map[string][]api.DeviceMessage{userID: {{DeviceKeys: &api.DeviceKeys{UserID: userID, DeviceID: "old", KeyJSON: []byte(`{}`)}}}},
+	}
 	producer := &mockKeyChangeProducer{}
 	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, producer, nil, 1, nil, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
 
@@ -1195,7 +1201,9 @@ func TestDeviceListUpdaterEmptyRemoteListAnnouncesDeletion(t *testing.T) {
 	require.Equal(t, userID, event.UserID)
 	require.NotNil(t, event.DeviceKeys)
 	require.Equal(t, userID, event.UserID)
+	require.Equal(t, "old", event.DeviceID)
 	require.Empty(t, event.KeyJSON)
 	require.EqualValues(t, 3, event.StreamID)
 	require.False(t, db.isStale(userID))
+	require.Empty(t, db.localKeys[userID], "the old cached devices must be cleared")
 }

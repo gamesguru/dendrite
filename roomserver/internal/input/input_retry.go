@@ -132,9 +132,15 @@ func (w *worker) installDownloadedState(ctx context.Context, msg *nats.Msg, inpu
 			break
 		}
 		// A smaller broker limit can block recovery of an earlier partial
-		// publication. Report the failure but keep the durable input outstanding.
+		// publication, so keep the durable input outstanding if one may have
+		// happened: in an earlier delivery or attempt, or in this one, for which
+		// InstallDownloadedState attaches errPublishedState. An oversized batch
+		// rejected on the first attempt must fail instead of retrying forever.
 		if errors.Is(err, nats.ErrMaxPayload) {
-			return errors.Join(errPublishedState, err)
+			if recovering {
+				return errors.Join(errPublishedState, err)
+			}
+			return err
 		}
 		if !recovering && !errors.Is(err, errPublishedState) {
 			return err

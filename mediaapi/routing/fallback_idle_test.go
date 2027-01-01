@@ -70,11 +70,21 @@ func TestRoomMediaFallbackStalledBodyTimesOut(t *testing.T) {
 		Logger:        util.GetLogger(request.Context()),
 		origin:        "local",
 	}
-	start := time.Now()
-	require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+	ctx, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	request = request.WithContext(ctx)
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
 		r.tryRoomMediaFallback(request, response, nil, client, roomserver, federation, callGuestTokenAPI{})
-	})
-	require.Less(t, time.Since(start), time.Second, "the stalled body must not hold the request open")
+	}()
+	select {
+	case recovered := <-done:
+		require.Equal(t, http.ErrAbortHandler, recovered)
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("the stalled body held the request open")
+	}
 	// The first chunk was streamed before the stall.
 	data, err := io.ReadAll(response.Result().Body)
 	require.NoError(t, err)

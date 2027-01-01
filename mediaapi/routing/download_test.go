@@ -3,6 +3,7 @@ package routing
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -275,6 +276,28 @@ func TestInterruptedMediaResponseDoesNotStartFallback(t *testing.T) {
 		roomserver, mediaReferenceFederation{}, callGuestTokenAPI{})
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "first", rec.Body.String())
+}
+
+type unreadableMediaStore struct{ interruptedMediaStore }
+
+func (unreadableMediaStore) Open(context.Context, types.Base64Hash) (io.ReadCloser, types.FileSizeBytes, error) {
+	return io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)), 10, nil
+}
+
+// A file which fails on its first read has sent nothing yet, so the client gets
+// an error response without the headers of the file.
+func TestUnreadableMediaRespondsWithError(t *testing.T) {
+	cfg := &config.MediaAPI{Matrix: &config.Global{ServerName: "local"}}
+	for _, federation := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, "/_matrix/media/v3/download/remote/media", nil)
+		rec := httptest.NewRecorder()
+		Download(rec, req, "remote", "media", cfg, cachedMediaDatabase{}, unreadableMediaStore{},
+			DownloadClients{}, nil, nil, nil, nil, false, "", federation, nil, nil, nil)
+		require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+		require.Empty(t, rec.Header().Get("Content-Length"))
+		require.Empty(t, rec.Header().Get("Content-Disposition"))
+		require.True(t, json.Valid(rec.Body.Bytes()))
+	}
 }
 
 func TestInterruptedFederationMediaAbortsConnection(t *testing.T) {

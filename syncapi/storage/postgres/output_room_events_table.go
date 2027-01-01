@@ -84,10 +84,12 @@ CREATE INDEX IF NOT EXISTS syncapi_output_room_events_recent_events_idx ON synca
 // Rewrites written before that marker existed also used two empty arrays, but
 // live ones were not excluded from sync and state downloads use the local
 // download event type. Do not mistake an old backfill for an applied rewrite.
-const hasStateDeltaSQL = `(cardinality(syncapi_output_room_events.add_state_ids) > 0 OR cardinality(syncapi_output_room_events.remove_state_ids) > 0
+var hasStateDeltaSQL = `(cardinality(syncapi_output_room_events.add_state_ids) > 0 OR cardinality(syncapi_output_room_events.remove_state_ids) > 0
 	OR (syncapi_output_room_events.add_state_ids IS NOT NULL AND syncapi_output_room_events.remove_state_ids IS NULL)
 	OR (syncapi_output_room_events.add_state_ids IS NOT NULL AND syncapi_output_room_events.remove_state_ids IS NOT NULL
-		AND (syncapi_output_room_events.exclude_from_sync = FALSE OR syncapi_output_room_events.type = 'org.matrix.zendrite.state_download')))`
+		AND (syncapi_output_room_events.exclude_from_sync = FALSE OR syncapi_output_room_events.type = 'org.matrix.zendrite.state_download')
+		AND (syncapi_output_room_events.type = 'org.matrix.zendrite.state_download' OR (` +
+	nulSafeJSONB("syncapi_output_room_events.headered_event_json") + ` -> 'state_key') IS NOT NULL)))`
 
 // The exclusion marker is decided by the first write of an event and is kept
 // on conflict. A backfill write replaying an event that is already live must
@@ -95,7 +97,7 @@ const hasStateDeltaSQL = `(cardinality(syncapi_output_room_events.add_state_ids)
 // when a gap is filled with /get_missing_events) must not clear the marker:
 // the marker is also what keeps backfilled history reachable from the stream
 // token used as /messages prev_batch.
-const insertEventSQL = "" +
+var insertEventSQL = "" +
 	"INSERT INTO syncapi_output_room_events (" +
 	"room_id, event_id, headered_event_json, type, sender, contains_url, add_state_ids, remove_state_ids, session_id, transaction_id, exclude_from_sync, history_visibility, origin_server_ts" +
 	") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
@@ -184,7 +186,7 @@ const sanitizeEscapeSQL = `'\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})'`
 // JSONB. The JSONB type rejects the \u0000 escape and lone surrogate escapes
 // that valid event content can contain, and one such row must not make a
 // guarded update fail. Those escapes are replaced by U+FFFD first; the result
-// is used only to inspect the top-level redaction marker.
+// is used only to inspect top-level keys, never stored.
 func nulSafeJSONB(expr string) string {
 	return "(CASE WHEN " + expr + " LIKE '%\\\\u%'" +
 		" THEN regexp_replace(" + expr + ", " + sanitizeEscapeSQL + ", '\\\\uFFFD', 'g')" +
@@ -540,8 +542,18 @@ func (s *outputRoomEventsStatements) SelectMaxEventID(
 }
 
 func (s *outputRoomEventsStatements) HasStateDelta(ctx context.Context, eventID string) (bool, error) {
+	return s.HasStateDeltaTx(ctx, nil, eventID)
+}
+
+func (s *outputRoomEventsStatements) HasStateDeltaTx(ctx context.Context, txn *sql.Tx, eventID string) (bool, error) {
 	var applied bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND "+hasStateDeltaSQL+")", eventID).Scan(&applied)
+	query := "SELECT EXISTS (SELECT 1 FROM syncapi_output_room_events WHERE event_id = $1 AND " + hasStateDeltaSQL + ")"
+	var err error
+	if txn != nil {
+		err = txn.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	} else {
+		err = s.db.QueryRowContext(ctx, query, eventID).Scan(&applied)
+	}
 	return applied, err
 }
 

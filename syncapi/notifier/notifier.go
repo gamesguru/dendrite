@@ -381,6 +381,29 @@ func (n *Notifier) PartialStateSharedUsersForCandidates(ctx context.Context, use
 	return shared
 }
 
+// PartialStateServersForUser returns the server domains which can share
+// presence with a user while their room's membership remains incomplete.
+func (n *Notifier) PartialStateServersForUser(ctx context.Context, userID string) []string {
+	rooms := n.partialStateRoomServers(ctx)
+	n.lock.RLock()
+	defer n.lock.RUnlock()
+	seen := make(map[string]struct{})
+	for roomID, servers := range rooms {
+		users := n.roomIDToJoinedUsers[roomID]
+		if users == nil || !users.isIn(userID) {
+			continue
+		}
+		for _, server := range servers {
+			seen[server] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(seen))
+	for server := range seen {
+		result = append(result, server)
+	}
+	return result
+}
+
 // partialStateServerQuerier is implemented by the roomserver API, which can tell
 // which servers are known to be in a room that only has partial state.
 type partialStateServerQuerier interface {

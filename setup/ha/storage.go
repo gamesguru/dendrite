@@ -132,7 +132,11 @@ func readCompatibility(ctx context.Context, conn querier) (Recorded, error) {
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &pgErr) && pgErr.Code == undefinedTable:
-		return Recorded{}, nil
+		var recorded Recorded
+		if err = conn.QueryRow(ctx, "SELECT to_regclass('roomserver_repair_output') IS NOT NULL").Scan(&recorded.legacyRepairOutbox); err != nil {
+			return Recorded{}, fmt.Errorf("check legacy room repair outbox: %w", err)
+		}
+		return recorded, nil
 	case err != nil:
 		return Recorded{}, fmt.Errorf("read HA compatibility record: %w", err)
 	}

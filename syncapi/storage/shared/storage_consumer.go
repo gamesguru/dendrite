@@ -458,6 +458,106 @@ func (d *Database) WriteOldEvent(
 	return d.writeEvent(ctx, ev, nil, nil, nil, nil, false, historyVisibility, classifier, purgePrevEventIDs...)
 }
 
+// WriteEventWithRewrite applies a state-rewriting room event and evaluates
+// its delta against the room's current state under the same room-serialized
+// transaction, so a newer state event cannot commit between the comparison
+// and the write.
+func (d *Database) WriteEventWithRewrite(
+	ctx context.Context,
+	msg *api.OutputNewRoomEvent,
+	addStateEvents []*rstypes.HeaderedEvent,
+	excludeFromSync bool,
+	purgePrevEventIDs ...string,
+) (pduPosition types.StreamPosition, returnErr error) {
+	ev := msg.Event
+	roomID := ev.RoomID().String()
+	returnErr = d.Writer.Do(d.DB, nil, func(txn *sql.Tx) error {
+		var err error
+		if err = d.Topology.LockRoomTopology(ctx, txn, roomID); err != nil {
+			return fmt.Errorf("d.Topology.LockRoomTopology: %w", err)
+		}
+		if msg.RewritesState {
+			applied, err := d.OutputEvents.HasStateDeltaTx(ctx, txn, ev.EventID())
+			if err != nil {
+				return fmt.Errorf("d.OutputEvents.HasStateDeltaTx: %w", err)
+			}
+			current, err := d.CurrentRoomState.SelectRoomStateEventIDs(ctx, txn, roomID)
+			if err != nil {
+				return fmt.Errorf("d.CurrentRoomState.SelectRoomStateEventIDs: %w", err)
+			}
+			applyStateRewrite(msg, applied, current)
+			if msg.RewritesState {
+				// A full rewrite with no state to diff against (for example a
+				// federated join) replaces the stored state.
+				if err = d.CurrentRoomState.DeleteRoomStateForRoom(ctx, txn, roomID); err != nil {
+					return fmt.Errorf("d.CurrentRoomState.DeleteRoomStateForRoom: %w", err)
+				}
+			}
+		}
+		wanted := make(map[string]bool, len(msg.AddsStateEventIDs))
+		for _, eventID := range msg.AddsStateEventIDs {
+			wanted[eventID] = true
+		}
+		filteredStateEvents := make([]*rstypes.HeaderedEvent, 0, len(msg.AddsStateEventIDs))
+		for _, event := range addStateEvents {
+			if wanted[event.EventID()] {
+				filteredStateEvents = append(filteredStateEvents, event)
+			}
+		}
+		err = d.writeEventTx(ctx, txn, ev, filteredStateEvents,
+			msg.AddsStateEventIDs, msg.RemovesStateEventIDs, msg.TransactionID,
+			excludeFromSync, msg.HistoryVisibility, nil, &pduPosition, purgePrevEventIDs...)
+		return err
+	})
+	return pduPosition, returnErr
+}
+
+func applyStateRewrite(msg *api.OutputNewRoomEvent, applied bool, current []string) {
+	if applied {
+		msg.AddsStateEventIDs = nil
+		msg.RemovesStateEventIDs = nil
+		msg.RewritesState = false
+		return
+	}
+	if len(current) == 0 {
+		// Nothing to compare with, as on a federated join: keep the rewrite.
+		return
+	}
+	have := make(map[string]bool, len(current))
+	for _, eventID := range current {
+		have[eventID] = true
+	}
+	next := make(map[string]bool, len(msg.AddsStateEventIDs))
+	adds := make([]string, 0)
+	for _, eventID := range msg.AddsStateEventIDs {
+		next[eventID] = true
+		if !have[eventID] {
+			adds = append(adds, eventID)
+		}
+	}
+	removes := make([]string, 0)
+	for _, eventID := range current {
+		if !next[eventID] {
+			removes = append(removes, eventID)
+		}
+	}
+	logrus.WithFields(logrus.Fields{
+		"room_id":    msg.Event.RoomID().String(),
+		"event_id":   msg.Event.EventID(),
+		"rewrites":   len(msg.AddsStateEventIDs),
+		"adds_state": len(adds),
+		"removes":    len(removes),
+	}).Debug("Writing a state rewrite as the difference from the current sync API state")
+	msg.AddsStateEventIDs = adds
+	msg.RemovesStateEventIDs = removes
+	// Record an empty rewrite too. A later delivery must not turn it into
+	// a nonempty delta after the room has moved on.
+	if len(adds) == 0 && len(removes) == 0 {
+		msg.RemovesStateEventIDs = nil
+	}
+	msg.RewritesState = false
+}
+
 func (d *Database) writeEvent(
 	ctx context.Context,
 	ev *rstypes.HeaderedEvent,
@@ -474,6 +574,28 @@ func (d *Database) writeEvent(
 		if err = d.Topology.LockRoomTopology(ctx, txn, ev.RoomID().String()); err != nil {
 			return fmt.Errorf("d.Topology.LockRoomTopology: %w", err)
 		}
+		err = d.writeEventTx(ctx, txn, ev, addStateEvents, addStateEventIDs, removeStateEventIDs,
+			transactionID, excludeFromSync, historyVisibility, classifier, &pduPosition, purgePrevEventIDs...)
+		return err
+	})
+	return pduPosition, returnErr
+}
+
+func (d *Database) writeEventTx(
+	ctx context.Context,
+	txn *sql.Tx,
+	ev *rstypes.HeaderedEvent,
+	addStateEvents []*rstypes.HeaderedEvent,
+	addStateEventIDs, removeStateEventIDs []string,
+	transactionID *api.TransactionID,
+	excludeFromSync bool,
+	historyVisibility gomatrixserverlib.HistoryVisibility,
+	classifier tables.EventSyncClassifier,
+	pduPosition *types.StreamPosition,
+	purgePrevEventIDs ...string,
+) error {
+	{
+		var err error
 		if classifier != nil {
 			state := &DatabaseTransaction{Database: d, ctx: ctx, txn: txn}
 			if excludeFromSync, err = classifier(ctx, state); err != nil {
@@ -497,7 +619,7 @@ func (d *Database) writeEvent(
 		if err != nil {
 			return fmt.Errorf("d.OutputEvents.InsertEvent: %w", err)
 		}
-		pduPosition = pos
+		*pduPosition = pos
 		if previous != 0 && previous != pos {
 			if err = d.Topology.DeleteEventFromTopology(ctx, txn, ev.EventID()); err != nil {
 				return err
@@ -562,10 +684,8 @@ func (d *Database) writeEvent(
 		for i := range addStateEvents {
 			addStateEvents[i].Visibility = historyVisibility
 		}
-		return d.updateRoomState(ctx, txn, removeStateEventIDs, addStateEvents, pduPosition, topoPosition)
-	})
-
-	return pduPosition, returnErr
+		return d.updateRoomState(ctx, txn, removeStateEventIDs, addStateEvents, *pduPosition, topoPosition)
+	}
 }
 
 func (d *Database) UpdateUnredactedEventJSON(ctx context.Context, eventID string, expectedJSON []byte, event *rstypes.HeaderedEvent) (written bool, err error) {

@@ -53,6 +53,7 @@ type Peeks interface {
 
 type Events interface {
 	HasStateDelta(ctx context.Context, eventID string) (bool, error)
+	HasStateDeltaTx(ctx context.Context, txn *sql.Tx, eventID string) (bool, error)
 	SelectEventsByTimestamp(ctx context.Context, txn *sql.Tx, roomID string, timestamp int64, afterID types.StreamPosition, backwards bool, limit int) ([]types.StreamEvent, error)
 	SelectStateInRange(ctx context.Context, txn *sql.Tx, r types.Range, stateFilter *synctypes.StateFilter, roomIDs []string) (map[string]map[string]bool, map[string]types.StreamEvent, error)
 	SelectMaxEventID(ctx context.Context, txn *sql.Tx) (id int64, err error)
@@ -60,7 +61,8 @@ type Events interface {
 	// stream position. When the event already exists without an applied state
 	// delta, a write carrying state replaces that delta and moves the event to
 	// a new stream position. written reports whether the row was inserted or
-	// moved; false means the existing row already had its state delta applied.
+	// moved; false means this call neither inserted nor moved the row, including
+	// duplicate timeline-only writes and rows with an applied state delta.
 	InsertEvent(
 		ctx context.Context, txn *sql.Tx,
 		event *rstypes.HeaderedEvent,

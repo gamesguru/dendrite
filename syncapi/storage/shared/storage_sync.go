@@ -849,6 +849,18 @@ func (d *DatabaseTransaction) ActivePresence(ctx context.Context, since spec.Tim
 	return d.Presence.GetActivePresence(ctx, d.txn, since)
 }
 
+// ActivePresenceForUser restricts a complete sync to known shared members and
+// servers participating in its partial-state rooms.
+func (d *DatabaseTransaction) ActivePresenceForUser(ctx context.Context, since spec.Timestamp, userID string, partialServers []string) (map[string]*types.PresenceInternal, error) {
+	table, ok := d.Presence.(interface {
+		GetActivePresenceForUser(context.Context, *sql.Tx, spec.Timestamp, string, []string) (map[string]*types.PresenceInternal, error)
+	})
+	if !ok {
+		return d.Presence.GetActivePresence(ctx, d.txn, since)
+	}
+	return table.GetActivePresenceForUser(ctx, d.txn, since, userID, partialServers)
+}
+
 func (d *DatabaseTransaction) PresenceAfter(ctx context.Context, after types.StreamPosition, filter synctypes.EventFilter) (map[string]*types.PresenceInternal, error) {
 	return d.Presence.GetPresenceAfter(ctx, d.txn, after, filter)
 }

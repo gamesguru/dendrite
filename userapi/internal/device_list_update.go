@@ -1180,6 +1180,26 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 		}
 	}
 
+	// Load the cached snapshot before replacing it so an empty response can
+	// announce a deletion for each device that disappeared rather than a
+	// deletion for the invalid empty device ID.
+	var removed []api.DeviceMessage
+	if len(keys) == 0 {
+		existing, loadErr := u.db.DeviceKeysForUser(ctx, res.UserID, nil, true)
+		if loadErr != nil {
+			return fmt.Errorf("failed to load previous device keys: %w", loadErr)
+		}
+		for _, device := range existing {
+			if len(device.KeyJSON) == 0 || device.DeviceID == "" {
+				continue
+			}
+			removed = append(removed, api.DeviceMessage{
+				Type:       api.TypeDeviceKeyUpdate,
+				StreamID:   res.StreamID,
+				DeviceKeys: &api.DeviceKeys{UserID: res.UserID, DeviceID: device.DeviceID},
+			})
+		}
+	}
 	err := u.db.StoreRemoteDeviceKeys(ctx, keys, []string{res.UserID})
 	if err != nil {
 		return fmt.Errorf("failed to store remote device keys: %w", err)
@@ -1187,9 +1207,14 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	// A full stale-list refresh is our recovery path after missing updates, so
 	// shared users should be prompted to re-check this user's device list even
 	// if the final snapshot happens to match what was already cached locally.
-	// An empty list still has to announce that the user's devices are gone.
 	announcements := keys
 	if len(announcements) == 0 {
+		announcements = removed
+	}
+	if len(announcements) == 0 {
+		// Nothing was cached, but clients must still re-check the user's list.
+		// The sync API only uses the user ID of this update, and it is not sent
+		// to other servers because the user is remote.
 		announcements = []api.DeviceMessage{{
 			Type:       api.TypeDeviceKeyUpdate,
 			StreamID:   res.StreamID,

@@ -981,7 +981,7 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 			cancel()
 			if noteErr != nil {
 				util.GetLogger(ctx).WithError(noteErr).Warn("Failed to note local device change; retrying")
-				a.retryPostCommitAnnouncement(ctx, "note local device change", func(retryCtx context.Context) error {
+				a.retryPostCommitAnnouncement(ctx, req.UserID, "note local device change", func(retryCtx context.Context) error {
 					if err := updater.NoteLocalDeviceChange(retryCtx, req.UserID); err != nil {
 						return err
 					}
@@ -997,7 +997,7 @@ func (a *UserInternalAPI) uploadLocalDeviceKeys(ctx context.Context, req *api.Pe
 		err = a.KeyChangeProducer.ProduceSignedKeyChanges(ctx, announcements)
 		if err != nil {
 			util.GetLogger(ctx).Errorf("Failed to emitDeviceKeyChanges: %s", err)
-			a.retryPostCommitAnnouncement(ctx, "announce device key changes", func(retryCtx context.Context) error {
+			a.retryPostCommitAnnouncement(ctx, req.UserID, "announce device key changes", func(retryCtx context.Context) error {
 				return a.announceCurrentDeviceKeys(retryCtx, req.UserID)
 			})
 		}
@@ -1019,7 +1019,18 @@ const (
 // key change committed. The keys are already stored, so an identical client
 // retry is a no-op and cannot recreate the announcement; keep retrying with
 // bounded per-attempt contexts until it succeeds or the process stops.
-func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context, name string, announce func(context.Context) error) {
+func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context, userID, name string, announce func(context.Context) error) {
+	key := userID + "\x00" + name
+	a.postCommitRetryMu.Lock()
+	if a.postCommitRetries == nil {
+		a.postCommitRetries = make(map[string]uint64)
+	}
+	generation, running := a.postCommitRetries[key]
+	a.postCommitRetries[key] = generation + 1
+	a.postCommitRetryMu.Unlock()
+	if running {
+		return
+	}
 	parent := context.WithoutCancel(callerCtx)
 	hasProcess := false
 	if a.Updater != nil && a.Updater.process != nil {
@@ -1032,6 +1043,9 @@ func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context,
 		for attempt := 0; ; attempt++ {
 			if !hasProcess && attempt >= maxPostCommitRetriesNoProcess {
 				logger.Errorf("Failed to %s after %d attempts", name, attempt)
+				a.postCommitRetryMu.Lock()
+				delete(a.postCommitRetries, key)
+				a.postCommitRetryMu.Unlock()
 				return
 			}
 			if attempt > 0 {
@@ -1039,19 +1053,35 @@ func (a *UserInternalAPI) retryPostCommitAnnouncement(callerCtx context.Context,
 				select {
 				case <-parent.Done():
 					timer.Stop()
+					a.postCommitRetryMu.Lock()
+					delete(a.postCommitRetries, key)
+					a.postCommitRetryMu.Unlock()
 					return
 				case <-timer.C:
 				}
 				delay = min(delay*postCommitRetryBackoff, postCommitRetryMaxDelay)
 			}
 			if parent.Err() != nil {
+				a.postCommitRetryMu.Lock()
+				delete(a.postCommitRetries, key)
+				a.postCommitRetryMu.Unlock()
 				return
 			}
+			a.postCommitRetryMu.Lock()
+			generation = a.postCommitRetries[key]
+			a.postCommitRetryMu.Unlock()
 			ctx, cancel := context.WithTimeout(parent, postCommitAnnouncementTimeout)
 			err := announce(ctx)
 			cancel()
 			if err == nil {
-				return
+				a.postCommitRetryMu.Lock()
+				if a.postCommitRetries[key] == generation {
+					delete(a.postCommitRetries, key)
+					a.postCommitRetryMu.Unlock()
+					return
+				}
+				a.postCommitRetryMu.Unlock()
+				continue
 			}
 			logger.WithError(err).Warnf("Failed to %s; retrying", name)
 		}

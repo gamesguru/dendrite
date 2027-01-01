@@ -34,7 +34,8 @@ func TestLegacyRepairOutboxRefusesRollingUpgrade(t *testing.T) {
 		{name: "earlier level 40 build", level: 40, floor: 38, outbox: true, refused: true},
 		{name: "already reconciled", level: 40, floor: 40, outbox: true, refused: true},
 		{name: "earlier level 41 build", level: 41, floor: 41, refused: true},
-		{name: "record reset by the offline procedure", outbox: true},
+		{name: "record reset before draining the outbox", outbox: true, refused: true},
+		{name: "offline procedure removed the drained outbox"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dsn, cleanup := test.PrepareDBConnectionString(t, test.DBTypePostgres)
@@ -66,8 +67,10 @@ func TestLegacyRepairOutboxRefusesRollingUpgrade(t *testing.T) {
 			if tc.refused {
 				require.ErrorIs(t, standbyErr, ErrIncompatibleBuild)
 				require.ErrorIs(t, activateErr, ErrIncompatibleBuild)
-				require.NoError(t, conn.QueryRow(t.Context(), "SELECT level, floor FROM zendrite_ha_compatibility").Scan(&level, &floor))
-				require.Equal(t, []int{tc.level, tc.floor}, []int{level, floor}, "a refused activation must not rewrite the record")
+				if tc.level > 0 {
+					require.NoError(t, conn.QueryRow(t.Context(), "SELECT level, floor FROM zendrite_ha_compatibility").Scan(&level, &floor))
+					require.Equal(t, []int{tc.level, tc.floor}, []int{level, floor}, "a refused activation must not rewrite the record")
+				}
 				return
 			}
 			require.NoError(t, standbyErr)

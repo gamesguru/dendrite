@@ -235,6 +235,9 @@ func (r Recorded) Empty() bool { return r.Fingerprint == "" }
 // covers every schema change made so far. A build at the recorded level or
 // between the floor and it is a rollback that the recorded builds allow.
 func (c Contract) Admit(fingerprint string, recorded Recorded) error {
+	if c.Level >= repairOutboxRemovalLevel && recorded.legacyRepairOutbox && recorded.Floor < repairOutboxRemovalLevel {
+		return fmt.Errorf("%w: legacy room repair outbox found, drain repair output, reconcile invites and then drop roomserver_repair_output before upgrading", ErrIncompatibleBuild)
+	}
 	if recorded.Empty() {
 		return nil
 	}
@@ -249,9 +252,6 @@ func (c Contract) Admit(fingerprint string, recorded Recorded) error {
 	}
 	if c.Level < recorded.Floor {
 		return fmt.Errorf("%w: this build is at level %d, and the deployment's storage no longer supports levels below %d", ErrIncompatibleBuild, c.Level, recorded.Floor)
-	}
-	if c.Level >= repairOutboxRemovalLevel && recorded.legacyRepairOutbox && recorded.Floor < repairOutboxRemovalLevel {
-		return fmt.Errorf("%w: legacy room repair outbox found, drain repair output and reconcile invites before upgrading", ErrIncompatibleBuild)
 	}
 	if c.Level > recorded.Level && c.UpgradeFrom > recorded.Level {
 		return fmt.Errorf("%w: this build upgrades only from level %d or later, and the deployment is at level %d", ErrIncompatibleBuild, c.UpgradeFrom, recorded.Level)

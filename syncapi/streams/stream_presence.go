@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"hash/maphash"
 	"slices"
 	"sync"
 	"time"
@@ -31,7 +30,8 @@ type PresenceStreamProvider struct {
 	cache sync.Map
 	// Overflow snapshots have no incremental cursor. Retain only user IDs
 	// and recheck both current presence and room sharing on the next sync.
-	pendingLocks sync.Map // stripe -> chan struct{}
+	locksMu      sync.Mutex
+	pendingLocks map[[2]string]*presenceDeviceLock
 	pending      sync.Map // [2]string{user, device} -> []string
 	notifier     *notifier.Notifier
 }
@@ -58,26 +58,43 @@ func (p *PresenceStreamProvider) HasPending(userID, deviceID string) bool {
 	return ok
 }
 
-var presenceSeed = maphash.MakeSeed()
+type presenceDeviceLock struct {
+	semaphore chan struct{}
+	users     int
+}
 
-// Serialize the snapshot read and queue replacement for each device.
+// Serialize each device independently and discard idle locks.
 //
 //nolint:contextcheck // The request context controls cancellation when it is available.
 func (p *PresenceStreamProvider) lockDevice(ctx context.Context, req *types.SyncRequest) (func(), bool) {
 	if req.Context != nil {
 		ctx = req.Context
 	}
-	const lockStripes = 128
-	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % lockStripes
-	value, _ := p.pendingLocks.LoadOrStore(index, make(chan struct{}, 1))
-	lock, ok := value.(chan struct{})
-	if !ok {
-		panic("invalid presence lock type")
+	key := [2]string{req.Device.UserID, req.Device.ID}
+	p.locksMu.Lock()
+	if p.pendingLocks == nil {
+		p.pendingLocks = make(map[[2]string]*presenceDeviceLock)
+	}
+	lock := p.pendingLocks[key]
+	if lock == nil {
+		lock = &presenceDeviceLock{semaphore: make(chan struct{}, 1)}
+		p.pendingLocks[key] = lock
+	}
+	lock.users++
+	p.locksMu.Unlock()
+	release := func() {
+		p.locksMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(p.pendingLocks, key)
+		}
+		p.locksMu.Unlock()
 	}
 	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, true
+	case lock.semaphore <- struct{}{}:
+		return func() { <-lock.semaphore; release() }, true
 	case <-ctx.Done():
+		release()
 		return nil, false
 	}
 }
@@ -94,7 +111,17 @@ func (p *PresenceStreamProvider) CompleteSync(
 	defer unlock()
 	to := p.LatestPosition(ctx)
 	const activeWindow = 5 * time.Minute
-	presences, err := snapshot.ActivePresence(ctx, spec.AsTimestamp(time.Now().Add(-activeWindow)))
+	since := spec.AsTimestamp(time.Now().Add(-activeWindow))
+	var presences map[string]*types.PresenceInternal
+	var err error
+	if bounded, ok := snapshot.(interface {
+		ActivePresenceForUser(context.Context, spec.Timestamp, string, []string) (map[string]*types.PresenceInternal, error)
+	}); ok && p.notifier != nil {
+		servers := p.notifier.PartialStateServersForUser(ctx, req.Device.UserID)
+		presences, err = bounded.ActivePresenceForUser(ctx, since, req.Device.UserID, servers)
+	} else {
+		presences, err = snapshot.ActivePresence(ctx, since)
+	}
 	if err != nil {
 		req.Log.WithError(err).Error("loading active presence failed")
 		return 0
@@ -136,25 +163,23 @@ func (p *PresenceStreamProvider) IncrementalSync(
 
 func (p *PresenceStreamProvider) sendPresence(ctx context.Context, snapshot storage.DatabaseTransaction, req *types.SyncRequest, presences map[string]*types.PresenceInternal, from, to types.StreamPosition, complete bool) types.StreamPosition {
 	device := [2]string{req.Device.UserID, req.Device.ID}
-	var getPresenceForUsers []string
-	var err error
-	deferred := make(map[string]bool)
-	if !complete {
-		getPresenceForUsers, err = p.getNeededUsersFromRequest(ctx, snapshot, req, presences)
-		if ids, ok := p.pending.Load(device); ok {
-			if pendingIDs, ok := ids.([]string); ok {
-				for _, id := range pendingIDs {
-					deferred[id] = true
-					if _, exists := presences[id]; !exists {
-						getPresenceForUsers = append(getPresenceForUsers, id)
-					}
-				}
-			}
-		}
-	}
+	getPresenceForUsers, err := p.getNeededUsersFromRequest(ctx, snapshot, req, presences)
 	if err != nil {
 		req.Log.WithError(err).Error("getNeededUsersFromRequest failed")
 		return from
+	}
+	deferred := make(map[string]bool)
+	if !complete {
+		var pendingIDs []string
+		if ids, ok := p.pending.Load(device); ok {
+			pendingIDs, _ = ids.([]string)
+		}
+		for _, id := range pendingIDs {
+			deferred[id] = true
+			if _, exists := presences[id]; !exists {
+				getPresenceForUsers = append(getPresenceForUsers, id)
+			}
+		}
 	}
 
 	// Got no presence between range and no presence to get from the database

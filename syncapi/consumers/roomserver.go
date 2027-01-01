@@ -326,71 +326,6 @@ func (s *OutputRoomEventConsumer) producePushEvent(msg *nats.Msg) error {
 	return nil
 }
 
-// rewriteAsStateDelta turns an event that rewrites a room's state into the
-// difference from the state the sync API already has for the room, if any.
-// The event's state change is written to the stream, and incremental syncs
-// load every state event it lists: with the full state of a large room, that
-// made each such event cost a sync the whole room state, again and again,
-// although almost none of it had changed.
-func (s *OutputRoomEventConsumer) rewriteAsStateDelta(ctx context.Context, msg *api.OutputNewRoomEvent) error {
-	// If an earlier delivery already committed this rewrite, applying its
-	// snapshot again would remove state changes that committed later. Leave
-	// the stored state alone; the caller still reloads the joined users and
-	// reconciles the notifier from the current state for the redelivery.
-	applied, err := s.db.HasStateDelta(ctx, msg.Event.EventID())
-	if err != nil {
-		return fmt.Errorf("s.db.HasStateDelta: %w", err)
-	}
-	if applied {
-		msg.AddsStateEventIDs = nil
-		msg.RemovesStateEventIDs = nil
-		msg.RewritesState = false
-		return nil
-	}
-	current, err := s.db.CurrentStateEventIDs(ctx, msg.Event.RoomID().String())
-	if err != nil {
-		return fmt.Errorf("s.db.CurrentStateEventIDs: %w", err)
-	}
-	if len(current) == 0 {
-		// Nothing to compare with, as on a federated join: keep the rewrite.
-		return nil
-	}
-	have := make(map[string]bool, len(current))
-	for _, eventID := range current {
-		have[eventID] = true
-	}
-	next := make(map[string]bool, len(msg.AddsStateEventIDs))
-	adds := make([]string, 0)
-	for _, eventID := range msg.AddsStateEventIDs {
-		next[eventID] = true
-		if !have[eventID] {
-			adds = append(adds, eventID)
-		}
-	}
-	removes := make([]string, 0)
-	for _, eventID := range current {
-		if !next[eventID] {
-			removes = append(removes, eventID)
-		}
-	}
-	log.WithFields(log.Fields{
-		"room_id":    msg.Event.RoomID().String(),
-		"event_id":   msg.Event.EventID(),
-		"rewrites":   len(msg.AddsStateEventIDs),
-		"adds_state": len(adds),
-		"removes":    len(removes),
-	}).Debug("Writing a state rewrite as the difference from the current sync API state")
-	msg.AddsStateEventIDs = adds
-	msg.RemovesStateEventIDs = removes
-	// Record an empty rewrite too. A later delivery must not turn it into
-	// a nonempty delta after the room has moved on.
-	if len(adds) == 0 && len(removes) == 0 {
-		msg.RemovesStateEventIDs = nil
-	}
-	msg.RewritesState = false
-	return nil
-}
-
 func (s *OutputRoomEventConsumer) onRedactEvent(
 	ctx context.Context, msg api.OutputRedactedEvent,
 ) error {
@@ -435,11 +370,6 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	// A rewrite can become an empty delta on redelivery. Always reconcile
 	// the notifier against the committed state for the original rewrite.
 	rewritesState := msg.RewritesState
-	if rewritesState {
-		if err := s.rewriteAsStateDelta(ctx, &msg); err != nil {
-			return err
-		}
-	}
 	addsStateEvents, missingEventIDs := msg.NeededStateEventIDs()
 
 	// Work out the list of events we need to find out about. Either
@@ -504,14 +434,12 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	}
 	prepared := time.Now()
 
-	if msg.RewritesState {
-		// A RewritesState event replaces the room's entire current state in the
-		// sync API: purge, then repopulate from AddsStateEventIDs below. This is
-		// legitimate for federated joins, partial-state joins (which carry the
-		// small partial member set until the background resync repopulates the
-		// full one) and admin state downloads. Log it at debug with the resulting
-		// member count so a suspicious rewrite (e.g. a stale small state landing
-		// after a resync) remains traceable without adding noise (issue #247).
+	if rewritesState {
+		// A RewritesState event can replace the room's entire current state in
+		// the sync API. It is legitimate for federated joins, partial-state joins
+		// (which carry the small partial member set until the background resync
+		// repopulates the full one) and admin state downloads. Log it at debug with
+		// the resulting member count so a suspicious rewrite remains traceable.
 		memberAdds := 0
 		for _, se := range addsStateEvents {
 			if se.Type() == "m.room.member" {
@@ -526,9 +454,6 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 			"member_adds": memberAdds,
 			"trace":       "current_state_rewrite",
 		}).Debug("Rewriting sync API current room state (purge + repopulate)")
-		if err = s.db.PurgeRoomState(ctx, ev.RoomID().String()); err != nil {
-			return fmt.Errorf("s.db.PurgeRoom: %w", err)
-		}
 	}
 
 	userID, err := s.rsAPI.QueryUserIDForSender(ctx, ev.RoomID(), ev.SenderID())
@@ -548,6 +473,14 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 	err = sqlutil.RetryTransient(ctx, "sync API write of "+ev.EventID(), func() (err error) {
 		noBackfill, err := s.rejectedPrevEventIDs(ctx, ev)
 		if err != nil {
+			return err
+		}
+		if msg.RewritesState {
+			attempt := msg
+			pduPos, err = s.db.WriteEventWithRewrite(ctx, &attempt, addsStateEvents, excludeNewEventFromSync(&attempt), noBackfill...)
+			if err == nil {
+				msg = attempt
+			}
 			return err
 		}
 		pduPos, err = s.db.WriteEvent(ctx, ev, addsStateEvents, msg.AddsStateEventIDs, msg.RemovesStateEventIDs, msg.TransactionID, excludeNewEventFromSync(&msg), msg.HistoryVisibility, noBackfill...)
@@ -644,6 +577,7 @@ func (s *OutputRoomEventConsumer) onNewRoomEvent(
 			}
 			current, lookupErr := s.db.NewDatabaseReader(ctx).GetStateEvent(ctx, roomID, ev.Type(), stateKey)
 			if lookupErr != nil {
+				notifyRegion.EndRegion()
 				return fmt.Errorf("check current membership for %s: %w", ev.EventID(), lookupErr)
 			}
 			if current == nil || current.EventID() != ev.EventID() {

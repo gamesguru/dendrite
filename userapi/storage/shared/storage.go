@@ -1556,10 +1556,17 @@ func (d *KeyDatabase) ClaimKeys(ctx context.Context, userToDeviceToAlgorithm map
 }
 
 func (d *KeyDatabase) StoreKeyChange(ctx context.Context, userID string) (id int64, err error) {
-	err = d.Writer.Do(nil, nil, func(_ *sql.Tx) error {
+	write := func(_ *sql.Tx) error {
 		id, err = d.KeyChangesTable.InsertKeyChange(ctx, userID)
 		return err
-	})
+	}
+	if writer, ok := d.Writer.(interface {
+		DoContext(context.Context, *sql.DB, *sql.Tx, func(*sql.Tx) error) error
+	}); ok {
+		err = writer.DoContext(ctx, nil, nil, write)
+	} else {
+		err = d.Writer.Do(nil, nil, write)
+	}
 	return
 }
 

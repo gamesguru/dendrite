@@ -81,6 +81,33 @@ type RoomserverInternalAPI struct {
 	unPartialStatedHooks     []func(ctx context.Context, roomID string)
 }
 
+// QueryMembershipsAtOutputPosition holds the room update lock while reading
+// the committed membership and the output stream position. Room updates publish
+// their output before releasing this lock.
+func (r *RoomserverInternalAPI) QueryMembershipsAtOutputPosition(
+	ctx context.Context, roomID string,
+	streamPosition func(context.Context) (string, uint64, error),
+) (api.QueryMembershipsForRoomResponse, string, uint64, error) {
+	var response api.QueryMembershipsForRoomResponse
+	info, err := r.DB.RoomInfo(ctx, roomID)
+	if err != nil {
+		return response, "", 0, err
+	}
+	if info == nil {
+		return response, "", 0, fmt.Errorf("unknown room %s", roomID)
+	}
+	updater, err := r.DB.GetRoomUpdater(ctx, info)
+	if err != nil {
+		return response, "", 0, err
+	}
+	defer updater.Rollback() //nolint:errcheck
+	if err = r.QueryMembershipsForRoom(ctx, &api.QueryMembershipsForRoomRequest{RoomID: roomID, JoinedOnly: true}, &response); err != nil {
+		return response, "", 0, err
+	}
+	incarnation, sequence, err := streamPosition(ctx)
+	return response, incarnation, sequence, err
+}
+
 func NewRoomserverAPI(
 	processContext *process.ProcessContext, zendriteCfg *config.Zendrite, roomserverDB storage.Database,
 	js nats.JetStreamContext, nc *nats.Conn, caches caching.RoomServerCaches, enableMetrics bool,

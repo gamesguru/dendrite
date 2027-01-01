@@ -70,6 +70,9 @@ type UserInternalAPI struct {
 	// localDeviceKeys has a lock for each local user, see lockLocalDeviceKeys.
 	localDeviceKeys sync.Map
 
+	postCommitRetryMu sync.Mutex
+	postCommitRetries map[string]uint64
+
 	RegisteredUsersGauge prometheus.Gauge
 }
 
@@ -585,7 +588,9 @@ func (a *UserInternalAPI) PerformDeviceUpdate(ctx context.Context, req *api.Perf
 	}
 	// Other servers may already have been told the new name, so finish the rename
 	// even if the client disconnected.
-	if err = a.DB.UpdateDevice(context.WithoutCancel(ctx), localpart, domain, req.DeviceID, req.DisplayName); err != nil {
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err = a.DB.UpdateDevice(updateCtx, localpart, domain, req.DeviceID, req.DisplayName); err != nil {
 		util.GetLogger(ctx).WithError(err).Error("deviceDB.UpdateDevice failed")
 		return err
 	}

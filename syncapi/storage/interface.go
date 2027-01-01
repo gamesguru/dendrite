@@ -208,6 +208,13 @@ type Database interface {
 		addStateEventIDs []string, removeStateEventIDs []string, transactionID *api.TransactionID, excludeFromSync bool,
 		historyVisibility gomatrixserverlib.HistoryVisibility, purgePrevEventIDs ...string,
 	) (types.StreamPosition, error)
+	// WriteEventWithRewrite writes an output room event whose state rewrite is
+	// compared with the current state and applied under the same room-serialized
+	// transaction.
+	WriteEventWithRewrite(ctx context.Context, msg *api.OutputNewRoomEvent,
+		addStateEvents []*rstypes.HeaderedEvent, excludeFromSync bool,
+		purgePrevEventIDs ...string,
+	) (types.StreamPosition, error)
 	// WriteOldEvent classifies an old event inside the transaction that stores
 	// its stream and topology positions. The classifier runs again on retries.
 	// Classification failures are wrapped with tables.ErrEventSyncClassification
