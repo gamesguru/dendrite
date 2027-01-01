@@ -61,13 +61,19 @@ func (p *PresenceStreamProvider) HasPending(userID, deviceID string) bool {
 var presenceSeed = maphash.MakeSeed()
 
 // Serialize the snapshot read and queue replacement for each device.
+//
+//nolint:contextcheck // The request context controls cancellation when it is available.
 func (p *PresenceStreamProvider) lockDevice(ctx context.Context, req *types.SyncRequest) (func(), bool) {
 	if req.Context != nil {
 		ctx = req.Context
 	}
-	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % 128
+	const lockStripes = 128
+	index := maphash.Comparable(presenceSeed, [2]string{req.Device.UserID, req.Device.ID}) % lockStripes
 	value, _ := p.pendingLocks.LoadOrStore(index, make(chan struct{}, 1))
-	lock := value.(chan struct{})
+	lock, ok := value.(chan struct{})
+	if !ok {
+		panic("invalid presence lock type")
+	}
 	select {
 	case lock <- struct{}{}:
 		return func() { <-lock }, true

@@ -351,7 +351,8 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 			return fmt.Errorf("read OutputRoomEvent stream incarnation: %w", err)
 		}
 	}
-	if rewritesState {
+	switch {
+	case rewritesState:
 		if redelivered {
 			later, lookupErr := s.overtakenRewrite(roomID, addsJoinedHosts)
 			if lookupErr != nil {
@@ -366,9 +367,9 @@ func (s *OutputRoomEventConsumer) processMessage(ore api.OutputNewRoomEvent, rew
 		} else {
 			oldJoinedHosts, err = s.db.RewriteRoom(s.ctx, roomID, ore.Event.EventID(), addsJoinedHosts, sequence)
 		}
-	} else if streamScoped {
+	case streamScoped:
 		oldJoinedHosts, err = streamDB.UpdateRoomFromStream(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false, sequence, incarnation)
-	} else {
+	default:
 		oldJoinedHosts, err = s.db.UpdateRoom(s.ctx, roomID, addsJoinedHosts, removeJoinedHostIDs, keepRemovedIDs, false, sequence)
 	}
 	if err != nil {
