@@ -1180,20 +1180,21 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 		}
 	}
 
-	// Load the cached snapshot before replacing it so an empty response can
-	// announce a deletion for each device that disappeared rather than a
-	// deletion for the invalid empty device ID.
-	var removed []api.DeviceMessage
-	if len(keys) == 0 {
+	deviceCount := len(keys)
+	if deviceCount == 0 {
+		// The user has no devices left. Keep an empty row for each cached device,
+		// as for a single deleted device, so that the deletions are announced
+		// again if announcing them fails below. If nothing was cached, nothing
+		// changed: announcing it would only repeat the user's join to clients.
 		existing, loadErr := u.db.DeviceKeysForUser(ctx, res.UserID, nil, true)
 		if loadErr != nil {
 			return fmt.Errorf("failed to load previous device keys: %w", loadErr)
 		}
 		for _, device := range existing {
-			if len(device.KeyJSON) == 0 || device.DeviceID == "" {
+			if device.DeviceID == "" {
 				continue
 			}
-			removed = append(removed, api.DeviceMessage{
+			keys = append(keys, api.DeviceMessage{
 				Type:       api.TypeDeviceKeyUpdate,
 				StreamID:   res.StreamID,
 				DeviceKeys: &api.DeviceKeys{UserID: res.UserID, DeviceID: device.DeviceID},
@@ -1207,21 +1208,7 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	// A full stale-list refresh is our recovery path after missing updates, so
 	// shared users should be prompted to re-check this user's device list even
 	// if the final snapshot happens to match what was already cached locally.
-	announcements := keys
-	if len(announcements) == 0 {
-		announcements = removed
-	}
-	if len(announcements) == 0 {
-		// Nothing was cached, but clients must still re-check the user's list.
-		// The sync API only uses the user ID of this update, and it is not sent
-		// to other servers because the user is remote.
-		announcements = []api.DeviceMessage{{
-			Type:       api.TypeDeviceKeyUpdate,
-			StreamID:   res.StreamID,
-			DeviceKeys: &api.DeviceKeys{UserID: res.UserID},
-		}}
-	}
-	err = u.producer.ProduceKeyChanges(announcements)
+	err = u.producer.ProduceKeyChanges(keys)
 	if err != nil {
 		return fmt.Errorf("failed to emit key changes for fresh device list: %w", err)
 	}
@@ -1231,7 +1218,7 @@ func (u *DeviceListUpdater) updateDeviceList(res *fclient.RespUserDevices) error
 	}
 	util.GetLogger(ctx).WithFields(logrus.Fields{
 		"user_id":      res.UserID,
-		"device_count": len(keys),
+		"device_count": deviceCount,
 		"stream_id":    res.StreamID,
 	}).Trace("DeviceListUpdater announced fresh device list")
 	return nil

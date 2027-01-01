@@ -1206,4 +1206,20 @@ func TestDeviceListUpdaterEmptyRemoteListAnnouncesDeletion(t *testing.T) {
 	require.EqualValues(t, 3, event.StreamID)
 	require.False(t, db.isStale(userID))
 	require.Empty(t, db.localKeys[userID], "the old cached devices must be cleared")
+	require.Len(t, db.storedKeys, 1, "the deletion is kept in case announcing it has to be retried")
+	require.Equal(t, "old", db.storedKeys[0].DeviceID)
+	require.Empty(t, db.storedKeys[0].KeyJSON)
+}
+
+// A user who never uploaded device keys has an empty device list. Fetching it
+// changes nothing, so clients are not told again after the user's join.
+func TestDeviceListUpdaterEmptyRemoteListWithoutCachedDevicesIsNotAnnounced(t *testing.T) {
+	const userID = "@derek:remote.test"
+	db := &mockDeviceListUpdaterDatabase{staleUsers: map[string]bool{userID: true}}
+	producer := &mockKeyChangeProducer{}
+	updater := NewDeviceListUpdater(process.NewProcessContextWithParent(t.Context()), db, &mockDeviceListUpdaterAPI{}, producer, nil, 1, nil, "local.test", caching.DisableMetrics, testIsBlacklistedOrBackingOff)
+
+	require.NoError(t, updater.updateDeviceList(&fclient.RespUserDevices{UserID: userID, StreamID: 0}))
+	require.Empty(t, producer.events)
+	require.False(t, db.isStale(userID))
 }
